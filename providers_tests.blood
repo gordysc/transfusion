@@ -54,7 +54,7 @@ test "object storage picker and provider fields render" {
         let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
         defer scene.close()
         let app = Desktop { use_s3: true }
-        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        let form = ui.key("window").child("frame").child("panes").child("connection").child("details").child("form")
         act(mut app, .ShowProviders)?
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)

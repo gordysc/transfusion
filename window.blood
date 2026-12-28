@@ -173,6 +173,13 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
 }
 
 priv fn draw(s: Desktop, mut v: ui.View<Event>) {
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        draw_frame(s, mut v)
+        if s.file_menu is .Some(menu) { file_menu(s, menu, mut v) }
+    }
+}
+
+priv fn draw_frame(s: Desktop, mut v: ui.View<Event>) {
     let divider = paint(mut v, rule())
     let online = !s.remote.path.is_empty()
     let narrow = v.width() < 780.0

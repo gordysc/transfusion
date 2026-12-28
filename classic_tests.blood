@@ -47,7 +47,7 @@ test "FTP and WebDAV forms expose transport choices and login fields" {
         let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
         defer scene.close()
         let app = Desktop {}
-        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        let form = ui.key("window").child("frame").child("panes").child("connection").child("details").child("form")
         for scheme in ["ftp", "ftps", "ftpsi", "http", "https"] {
             act(mut app, .Classic { scheme: scheme.clone() })?
             scene.invalidate()

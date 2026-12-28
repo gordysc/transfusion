@@ -1,0 +1,78 @@
+namespace transfusion
+
+@derive(Copy)
+priv enum FileMenu { Header, Context { x: f32, y: f32 } }
+
+priv fn file_actions(p: Pane) -> Vec<FileAction> {
+    let actions: Vec<FileAction> = []
+    let single = p.selected.len() == 1 && !p.items[p.selected[0]].folder && !p.items[p.selected[0]].link
+    if single { actions = [.Rename, .Move, .Duplicate] }
+    if p.path.starts_with("sftp://") && (single || p.selected.len() > 1) { actions.push(.Permissions) }
+    if single { actions.push(.Delete) }
+    actions
+}
+
+priv fn open_file_menu(mut s: Desktop, menu: FileMenu, index: Option<u64>) {
+    if !idle(s) { return }
+    if index is .Some(i) {
+        if i >= s.remote.items.len() { return }
+        if !s.remote.selected.contains(i) { s.remote.selected = [i] }
+    }
+    if !file_actions(s.remote).is_empty() { s.file_menu = .Some(menu) }
+}
+
+priv fn actions_button(s: Desktop, mut v: ui.View<Event>) {
+    let enabled = idle(s) && !file_actions(s.remote).is_empty()
+    let active = s.file_menu is .Some(.Header)
+    let style = v.style(ui.Style { bg: .Some(if active { tint() } else { ground() }),
+        hover_bg: .Some(if enabled { tint() } else { ground() }), radius: 3.0 })
+    v.row("actions", ui.Box { w: .Hug, style, gap: 5.0, align: .Center, pad: ui.Insets.xy(5.0, 4.0) }) { mut v =>
+        if enabled { v.on_click(.Actions) } else { v.describe(ui.DISABLED, "Actions") }
+        let color = if active { highlight() } else if enabled { ink() } else { muted() }
+        text_line(mut v, "Actions", 13.0, ui.FACE_MONO, color)
+        icon(mut v, "chevron.down", 10.0, color)
+    }
+}
+
+priv fn file_menu(s: Desktop, menu: FileMenu, mut v: ui.View<Event>) {
+    let actions = file_actions(s.remote)
+    let width: f32 = 178.0
+    let height = 12.0 + 33.0 * actions.len().to_f32()
+    let short = v.width() < 940.0 || v.height() < 680.0
+    let pad: f32 = if short { 10.0 } else { 20.0 }
+    let left = v.width() - width - pad
+    let top: f32 = if v.width() < 780.0 { if std.os.macos() && v.width() < 620.0 { 116.0 } else { 102.0 } } else { 63.0 }
+    top += pad + 28.0
+    if menu is .Context { x, y } {
+        left = std.num.min(x, v.width() - width - 6.0)
+        top = std.num.min(y, v.height() - height - 6.0)
+    }
+    let overlay = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("file-menu", ui.Box { style: overlay, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("outside", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.col("position", ui.Box { h: .Fill, pad: ui.Insets { left, top } }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, bg: .Some(raised()), border: .Some(rule()), border_w: 1.0,
+                radius: 7.0, shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.5 })
+            v.col("items", ui.Box { style: panel, w: .Fixed { pt: width }, pad: ui.Insets.all(5.0) }) { mut v =>
+                for kind in actions {
+                    let symbol = match kind {
+                        .Rename => "pencil", .Move => "folder", .Duplicate => "doc.on.doc",
+                        .Permissions => "lock.fill", .Delete => "trash",
+                    }
+                    if kind == .Delete { hairline(mut v, "divider") }
+                    let style = v.style(ui.Style { hover_bg: .Some(tint()), radius: 3.0 })
+                    let label = action_name(kind)
+                    v.row(label, ui.Box { style, h: .Fixed { pt: 33.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        v.on_click(.Manage { kind })
+                        icon(mut v, symbol, 14.0, if kind == .Delete { highlight() } else { muted() })
+                        text_line(mut v, label, 13.0, ui.FACE_MONO, if kind == .Delete { highlight() } else { ink() })
+                    }
+                }
+            }
+        }
+    }
+}

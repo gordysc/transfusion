@@ -38,7 +38,7 @@ test "drive sign-in controls render" {
         act(mut app, .Preset { name: "gdrive" })?
         let frame = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, frame, true)
-        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        let form = ui.key("window").child("frame").child("panes").child("connection").child("details").child("form")
         assert cursor_for(scene, form.child("drive-label")) is .Text
         assert cursor_for(scene, form.child("drive-actions").child("signin")) is .Pointer
         assert scene.rect_of(form.child("config")).is_none()
