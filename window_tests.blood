@@ -2,16 +2,20 @@ namespace transfusion
 
 impl ui.App<Event> for Desktop {
     fn draw(s: Desktop, mut v: ui.View<Event>) { draw(s, mut v) }
-    fn on(mut s: Desktop, msg: Event, mut cmds: ui.Cmds<Event>) {}
+    fn on(mut s: Desktop, msg: Event, mut cmds: ui.Cmds<Event>) {
+        if msg is .Dragging { remote, index, over } { s.drag = .Some(Drag { remote, index, over }) }
+        if msg is .Press { index, .. } { s.status = "click $index" }
+        if msg is .Drop { index, .. } { s.drag = .None; s.status = "drop $index" }
+    }
 }
 
 test "render window" {
     provide { ui.WindowHost, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("transfusion-render")?
         defer tmp.close_quiet()
-        let sh = ui.Window.open(808.0, 620.0, "Test", .Dark, .Headless {})
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
         defer sh.close()
-        let scene = ui.Scene.open<Event>(4096, 808.0, 620.0)
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
         defer scene.close()
         let app = Desktop { local: Pane { path: "/Users/test", items: [
             Entry { name: "Documents", folder: true }, Entry { name: "Downloads", folder: true },
@@ -22,6 +26,14 @@ test "render window" {
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-start.png")
+        let panes = ui.key("frame").child("panes")
+        let form = panes.child("connection").child("details").child("form")
+        let host = form.child("address").child("host")
+        let .Some(field) = scene.rect_of(host) else { assert false; return }
+        scene.input(mut app, .Move { x: field.x + 8.0, y: field.y + 8.0 })
+        assert cursor_for(scene, scene.hovered()) is .Text
+        assert cursor_for(scene, form.child("dev")) is .Pointer
+        assert cursor_for(scene, panes) is .Default
         scene.invalidate()
         app.host = "tester@files.example.com"
         app.remote = app.local.clone()
@@ -31,5 +43,52 @@ test "render window" {
         let kind = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, kind, true)
         assert sh.screenshot("${tmp.path()}/transfusion-connected.png")
+        let entry = panes.child("This Mac").child("files-/Users/test-").child("file-1").child("entry")
+        let .Some(row) = scene.rect_of(entry) else { assert false; return }
+        let x = row.x + 10.0
+        let y = row.y + 10.0
+        scene.input(mut app, .Move { x, y })
+        assert cursor_for(scene, scene.hovered()) is .Pointer
+        scene.input(mut app, .Down { x, y })
+        scene.input(mut app, .Up { x, y })
+        assert app.status == "click 1"
+        let _ = scene.step_host(app, mut sh)
+        scene.input(mut app, .Down { x, y })
+        scene.input(mut app, .Move { x: 750.0, y })
+        let _ = scene.step_host(app, mut sh)
+        assert app.drag.is_some()
+        scene.input(mut app, .Up { x: 750.0, y })
+        assert app.status == "drop 1"
+        app.creating = true
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        scene.input(mut app, .Move { x, y })
+        assert cursor_for(scene, scene.hovered()) is .Default
+    }
+}
+
+test "compact window keeps connection and transfer history reachable" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-compact")?
+        defer tmp.close_quiet()
+        let sh = ui.Window.open(540.0, 570.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 540.0, 570.0)
+        defer scene.close()
+        let app = Desktop { host: "files.example.com", username: "user" }
+        app.servers = [favorite(app)]
+        let start = scene.step_host(app, mut sh)
+        let _ = sh.present(mut scene, start, true)
+        assert sh.screenshot("${tmp.path()}/transfusion-small.png")
+        let id = ui.key("frame").child("connection").child("connect")
+        let .Some(go) = scene.rect_of(id) else { assert false; return }
+        assert go.y + go.h < 520.0 && go.h >= 38.0
+        scene.invalidate()
+        app.remote = Pane { path: "sftp://user@files.example.com/~/photos", items: [Entry { name: "file.txt", folder: false, size: "32" }], selected: [0] }
+        app.drawer = true
+        app.receipts = [Receipt { name: "design.png", upload: true, destination: app.remote.path.clone(), outcome: "Uploaded", detail: "" }]
+        let shown = scene.step_host(app, mut sh)
+        let _ = sh.present(mut scene, shown, true)
+        assert sh.screenshot("${tmp.path()}/transfusion-history.png")
     }
 }

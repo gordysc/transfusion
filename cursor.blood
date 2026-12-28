@@ -1,0 +1,27 @@
+namespace transfusion
+
+// Follow the control under the pointer, even before a text field has focus.
+priv fn cursor_for(scene: ui.Scene<Event>, id: ui.Id) -> ui.PointerCursor {
+    let .Some(pick) = scene.control(id) else { return .Default }
+    if ui.authority.field_route(scene.latch.routes(), pick).is_some() { return .Text }
+    .Pointer
+}
+
+priv fn update_cursor(mut runner: ui.app.Runner<u8, Event>) needs { ui.WindowHost } {
+    let .Some(slot) = runner.find_slot(0) else { return }
+    let lease = runner.take_slot(slot)
+    if move lease is .Some(window) {
+        defer runner.restore_slot(slot, move window)
+        let cursor = cursor_for(window.session.scene, window.session.scene.hovered())
+        let _ = window.sh.set_cursor(cursor)
+    }
+}
+
+priv fn shell(_s: Desktop, mut sh: ui.app.Shell<u8, Event>) {
+    sh.window_with(0, "Transfusion", ui.app.WindowSpec { kind: .Standard {
+        initial_size: ui.app.Size { w: 1160.0, h: 780.0 },
+        min: .Some(ui.app.Size { w: 540.0, h: 570.0 }),
+    } })
+}
+
+priv fn draw_window(_id: u8, s: Desktop, mut v: ui.View<Event>) { draw(s, mut v) }

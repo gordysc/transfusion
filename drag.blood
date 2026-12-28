@@ -1,0 +1,31 @@
+namespace transfusion
+
+@derive(Copy)
+priv struct Drag {
+    remote: bool,
+    index: u64,
+    over: bool,
+}
+
+priv fn drag_message(ev: ui.DragEvent, remote: bool, index: u64, width: f32, bottom: f32) -> Option<Event> {
+    let over = ev.x > 0.0 && ev.x < width && ev.y >= 66.0 && ev.y < bottom &&
+        (if remote { ev.x < width * 0.5 - 3.0 } else { ev.x > width * 0.5 + 3.0 })
+    let moved = ev.dx * ev.dx + ev.dy * ev.dy > 25.0
+    match ev.kind {
+        .Start => .None,
+        .Cancel => .Some(.EndDrag),
+        .Move => if moved { .Some(.Dragging { remote, index, over }) } else { .None },
+        .End => if over && moved { .Some(.Drop { remote, index }) }
+            else if !moved { .Some(.Press { remote, index }) } else { .Some(.EndDrag) },
+    }
+}
+
+priv fn drop_files(mut s: Desktop, remote: bool, index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.drag = .None
+    let pane = if remote { s.remote } else { s.local }
+    if index >= pane.items.len() || s.remote.path.is_empty() { return }
+    if !pane.selected.contains(index) {
+        if remote { s.remote.selected = [index] } else { s.local.selected = [index] }
+    }
+    begin_batch(mut s, !remote)?
+}

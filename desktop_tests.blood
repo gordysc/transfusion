@@ -215,3 +215,70 @@ test "batch skips existing file and refreshes once after remaining upload" {
         assert state.batch.files.is_empty()
     }
 }
+
+test "saved servers exclude transient credentials and reconnect with current session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-servers")?
+        defer tmp.close_quiet()
+        let s = Desktop { home: tmp.path().clone(), host: "server:2222", username: "me",
+            options: SftpOptions { password: true, socket: "old-session", askpass: "old-helper", identity: "old-key" } }
+        act(mut s, .Save)?
+        let stored = std.sys.Fs.read_text("${saved_dir(s.home)}/servers.json")?
+        assert !stored.contains("old-")
+        let next = Desktop { home: tmp.path().clone(), servers: load_servers(tmp.path())?,
+            options: SftpOptions { socket: "current-session", askpass: "current-helper" } }
+        act(mut next, .Reconnect { index: 0 })?
+        let .Some(job) = next.pending else { assert false; return }
+        assert job.remote == "sftp://me@server:2222/~"
+        assert job.options.socket == "current-session" && job.options.password
+        act(mut s, .Forget { index: 0 })?
+        assert load_servers(tmp.path())?.is_empty()
+    }
+}
+
+test "sort and refresh preserve selected names and navigation changes only on success" {
+    provide { std.sys.Host } {
+        let s = Desktop { remote: Pane { path: "sftp://box/~/work", selected: [0], items: [
+            Entry { name: "a", folder: false, size: "12" }, Entry { name: "b", folder: false, size: "100" },
+        ] } }
+        act(mut s, .Sort { remote: true, size: true })?
+        assert s.remote.selected == [1] && s.remote.items[0].name == "b"
+        act(mut s, .Refresh { remote: true })?
+        finish(mut s, Reply { data: Response { items: [Entry { name: "a", folder: false }] } })?
+        assert s.remote.selected == [0]
+        act(mut s, .EditPath { remote: true })?
+        assert s.path_input == "~/work"
+        act(mut s, .PathInput { value: "/photos" })?
+        act(mut s, .Go)?
+        finish(mut s, Reply {})?
+        assert s.remote.path == "sftp://box/photos"
+        act(mut s, .Back { remote: true })?
+        finish(mut s, Reply { error: "Permission denied" })?
+        assert s.remote.history == ["sftp://box/~/work"] && s.remote.path == "sftp://box/photos"
+        act(mut s, .Back { remote: true })?
+        finish(mut s, Reply {})?
+        assert s.remote.path == "sftp://box/~/work" && s.remote.history.is_empty()
+    }
+}
+
+test "drag selected files, retry only the unfinished upload and check for partial files" {
+    provide { std.sys.Host } {
+        let s = Desktop {
+            local: Pane { path: "/local", selected: [0, 1], items: [
+                Entry { name: "one", folder: false }, Entry { name: "two", folder: false },
+            ] }, remote: Pane { path: "sftp://box/~" },
+        }
+        act(mut s, .Drop { remote: false, index: 1 })?
+        assert s.batch.files.len() == 2
+        finish(mut s, Reply {})?
+        finish(mut s, Reply { error: "Network error" })?
+        assert s.receipts[0].outcome == "Uploaded" && s.receipts[1].outcome == "Failed"
+        finish(mut s, Reply {})?
+        assert can_resume(s)
+        act(mut s, .Retry)?
+        finish(mut s, Reply { data: Response { items: [Entry { name: "two", folder: false }] } })?
+        assert s.confirm.is_some() && s.batch.files.len() == 1 && s.batch.files[0].name == "two"
+        act(mut s, .Skip)?
+        assert s.receipts[2].outcome == "Skipped" && !can_resume(s)
+    }
+}

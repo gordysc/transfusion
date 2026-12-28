@@ -1,0 +1,60 @@
+namespace transfusion
+
+// Keep this allowlist independent of the SSH session and its transient state.
+@derive(std.Json, Eq)
+priv struct Favorite {
+    host: str,
+    username: str,
+    password_mode: bool,
+    identity: str,
+    known_hosts: str,
+}
+
+priv fn favorite(s: Desktop) -> Favorite {
+    Favorite { host: s.host.trim(), username: s.username.trim(), password_mode: s.options.password,
+        identity: if s.options.password { "" } else { s.options.identity.clone() },
+        known_hosts: s.options.known_hosts.clone() }
+}
+
+priv fn saved_dir(home: str) -> str { "$home/Library/Application Support/Transfusion" }
+
+priv fn load_servers(home: str) -> Vec<Favorite> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = "${saved_dir(home)}/servers.json"
+    if !std.sys.Fs.exists(file)? { return [] }
+    std.json.decode<Vec<Favorite>>(std.sys.Fs.read_text(file)?)?
+}
+
+priv fn save_servers(mut s: Desktop, move servers: Vec<Favorite>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.saved_unavailable {
+        s.error = true
+        s.status = "Can’t read saved servers. Check servers.json in Application Support/Transfusion."
+        return
+    }
+    let dir = saved_dir(s.home)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/servers.json", std.json.encode(servers))?
+    s.servers = move servers
+}
+
+priv fn toggle_server(mut s: Desktop, item: Favorite) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let servers = s.servers.clone()
+    for i in 0..servers.len() {
+        if servers[i] == item {
+            let _ = servers.remove(i) catch { std.NotFound {} => return }
+            s.status = "Server removed from favorites"
+            save_servers(mut s, move servers)?
+            return
+        }
+    }
+    servers.push(item.clone())
+    s.status = "Server saved · passwords are never saved"
+    save_servers(mut s, move servers)?
+}
+
+priv fn use_server(mut s: Desktop, item: Favorite) {
+    s.host = item.host.clone()
+    s.username = item.username.clone()
+    s.options.password = item.password_mode
+    s.options.identity = item.identity.clone()
+    s.options.known_hosts = item.known_hosts.clone()
+}

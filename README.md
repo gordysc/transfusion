@@ -37,15 +37,32 @@ on the right. No host, password or SSH file paths are needed.
    username. For an SSH alias you can leave the username empty. Choose
    **SSH key** or **Password** and click **Connect**. Password mode opens a
    masked macOS dialog. Use **SSH options** to browse for custom key files.
-2. Open the destination folder in the opposite pane. Click a folder name
-   to go inside, use **Home** or **Up** to navigate, or press **⌘O** to
-   choose a local folder in Finder.
-3. Check the files or folders you want to copy. **Select all** applies to
-   the visible search results. Click **Upload** on the left or **Download**
-   on the right. The bottom bar shows the current item and position.
+2. Open the destination folder. Click a folder name to enter it. Use the
+   house icon, **Back**, **Up**, or click the path to type a location
+   beginning with `/` or `~`. Press **⌘O** to choose a local folder in Finder.
+3. Drag a file or folder onto the opposite pane. Release when the destination
+   lights up. To copy several items, check them and drag any checked item,
+   or click **Upload** or **Download**. Narrow windows use tabs and the
+   transfer buttons. **Select all** applies to visible search results.
 4. For existing files, choose **Replace**, **Skip**, or **Stop**. During a
-   batch, **Stop after this file** lets the current item finish. The
-   destination refreshes after the batch.
+   batch, **Stop after this file** lets the current item finish. Open
+   **Transfers** for the queue and the last 100 results in this window.
+5. After a stop or failure, **Retry** restarts unfinished items from the
+   beginning of each file. It appears when both original folders are open.
+   Disconnecting or starting another batch discards the retry list.
+
+Click **Name** or **Size** to sort, then click again to reverse. Refreshing
+keeps your search and selected names. **New folder** works on either side.
+
+### Save a connection
+
+After connecting, click **Save server**. Click the saved entry on the
+connection screen to reconnect or **Remove** to forget it. Transfusion saves
+the address, username, authentication method and any SSH file paths in
+`~/Library/Application Support/Transfusion/servers.json`. Passwords and
+private key contents stay out of this file. Docker has its own shortcut.
+
+### Transfer behavior
 
 Folder transfers include their contents recursively, including hidden files.
 The GUI hides symbolic links and blocks folder name conflicts. A remote

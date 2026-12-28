@@ -37,63 +37,85 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
     let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
     let compact = v.height() < 680.0 || v.width() < 780.0
     let padding = std.num.max(22.0, (width - 410.0) * 0.5)
-    v.scroll("connection", ui.Box { h: .Fill, style: panel, align: .Center, pad: ui.Insets.xy(padding, if compact { 16.0 } else { 30.0 }) }) { mut v =>
-        v.col("form", ui.Box { gap: if compact { 10.0 } else { 16.0 } }) { mut v =>
-            strong(mut v, "Connect to a server", 24.0)
-            if !s.dev.host.is_empty() && !s.settings {
-                v.row("dev", ui.Box { gap: 12.0, style: shortcut, align: .Center, pad: ui.Insets.xy(14.0, 13.0) }) { mut v =>
-                    if !waiting { v.on_click(.Dev) }
-                    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 8.0), style: badge }) { mut v =>
-                        icon(mut v, "server.rack", 20.0, accent())
+    v.col("connection", ui.Box { style: panel, h: .Fill, pad: ui.Insets.xy(padding, if compact { 10.0 } else { 24.0 }), gap: 12.0 }) { mut v =>
+        if !idle(s) { v.describe(ui.DISABLED, "") }
+        v.scroll("details", ui.Box { h: .Fill }) { mut v =>
+            v.col("form", ui.Box { gap: if compact { 10.0 } else { 16.0 } }) { mut v =>
+                strong(mut v, "Connect to a server", 24.0)
+                if !s.settings && !s.servers.is_empty() {
+                    strong(mut v, "Saved servers", 13.0)
+                    for i in 0..s.servers.len() {
+                        let index = s.servers.len() - i - 1
+                        let item = s.servers[index]
+                        v.row("saved-$index", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.row("open", ui.Box { style: shortcut, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                                if !waiting { v.on_click(.Reconnect { index }) }
+                                icon(mut v, if item.password_mode { "lock.fill" } else { "key.fill" }, 14.0, accent())
+                                let title = if item.username.is_empty() { item.host.clone() } else { "${item.username}@${item.host}" }
+                                let label = fit(mut v, title, width - padding * 2.0 - 150.0, 13.0)
+                                text_line(mut v, label, 13.0, ui.FACE_MONO, ink())
+                                space(mut v)
+                                icon(mut v, "arrow.right", 14.0, accent())
+                            }
+                            action(mut v, "remove", "Remove", .Forget { index })
+                        }
                     }
-                    v.col("where", ui.Box { gap: 3.0 }) { mut v =>
-                        strong(mut v, "Local Docker server", 14.0)
-                        caption(mut v, "dev@${s.dev.host}")
+                }
+                if !s.dev.host.is_empty() && !s.settings {
+                    v.row("dev", ui.Box { gap: 12.0, style: shortcut, align: .Center, pad: ui.Insets.xy(14.0, 13.0) }) { mut v =>
+                        if !waiting { v.on_click(.Dev) }
+                        v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 8.0), style: badge }) { mut v =>
+                            icon(mut v, "server.rack", 20.0, accent())
+                        }
+                        v.col("where", ui.Box { gap: 3.0 }) { mut v =>
+                            strong(mut v, "Local Docker server", 14.0)
+                            caption(mut v, "dev@${s.dev.host}")
+                        }
+                        if width >= 400.0 { text_line(mut v, "Connect", 13.0, ui.FACE_SEMIBOLD, accent()) }
+                        icon(mut v, "arrow.right.circle.fill", 20.0, accent())
                     }
-                    if width >= 400.0 { text_line(mut v, "Connect", 13.0, ui.FACE_SEMIBOLD, accent()) }
-                    icon(mut v, "arrow.right.circle.fill", 20.0, accent())
+                    v.row("manual", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                        hairline(mut v, "before")
+                        caption(mut v, "or enter connection details")
+                        hairline(mut v, "after")
+                    }
                 }
-                v.row("manual", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    hairline(mut v, "before")
-                    caption(mut v, "or enter connection details")
-                    hairline(mut v, "after")
+                v.col("address", ui.Box { gap: 6.0 }) { mut v =>
+                    strong(mut v, "Server", 13.0)
+                    v.field("host", "Host, host:port or SSH alias", s.host, field) { move value => Event.Host { value } }
+                }
+                v.col("account", ui.Box { gap: 6.0 }) { mut v =>
+                    strong(mut v, "Username", 13.0)
+                    v.field("username", if s.options.password { "Username" } else { "Optional for SSH aliases" }, s.username, field) { move value => Event.Username { value } }
+                }
+                v.col("auth", ui.Box { gap: 7.0 }) { mut v =>
+                    strong(mut v, "Authentication", 13.0)
+                    v.row("choices", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
+                        auth_choice(mut v, "SSH key", "key.fill", !s.options.password, false)
+                        auth_choice(mut v, "Password", "lock.fill", s.options.password, true)
+                    }
+                    if !s.dev.host.is_empty() && s.host.trim() == s.dev.host && s.options.known_hosts.is_empty() {
+                        caption(mut v, if s.options.password { "Docker host key found. Password on connect." } else { "Docker host key found. Use the username dev." })
+                    } else {
+                        caption(mut v, if s.options.password { "Password requested when you connect." }
+                            else { "Uses your SSH agent or default keys." })
+                    }
+                }
+                v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                    v.on_click(.Settings)
+                    icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
+                    text_line(mut v, "SSH options", 13.0, ui.FACE_MONO, accent())
+                }
+                if s.settings {
+                    if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
+                    path_field(mut v, "Known hosts", s.options.known_hosts, false)
                 }
             }
-            v.col("address", ui.Box { gap: 6.0 }) { mut v =>
-                strong(mut v, "Server", 13.0)
-                v.field("host", "Host, host:port or SSH alias", s.host, field) { move value => Event.Host { value } }
-            }
-            v.col("account", ui.Box { gap: 6.0 }) { mut v =>
-                strong(mut v, "Username", 13.0)
-                v.field("username", if s.options.password { "Username" } else { "Optional for SSH aliases" }, s.username, field) { move value => Event.Username { value } }
-            }
-            v.col("auth", ui.Box { gap: 7.0 }) { mut v =>
-                strong(mut v, "Authentication", 13.0)
-                v.row("choices", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
-                    auth_choice(mut v, "SSH key", "key.fill", !s.options.password, false)
-                    auth_choice(mut v, "Password", "lock.fill", s.options.password, true)
-                }
-                if !s.dev.host.is_empty() && s.host.trim() == s.dev.host && s.options.known_hosts.is_empty() {
-                    caption(mut v, if s.options.password { "Docker host key found. Password on connect." } else { "Docker host key found. Use the username dev." })
-                } else {
-                    caption(mut v, if s.options.password { "Password requested when you connect." }
-                        else { "Uses your SSH agent or default keys." })
-                }
-            }
-            v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                v.on_click(.Settings)
-                icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
-                text_line(mut v, "SSH options", 13.0, ui.FACE_MONO, accent())
-            }
-            if s.settings {
-                if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
-                path_field(mut v, "Known hosts", s.options.known_hosts, false)
-            }
-            v.row("connect", ui.Box { style: go, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
-                if !waiting { v.on_click(.Connect) }
-                text_line(mut v, if waiting { "Connecting…" } else { "Connect" }, 15.0, ui.FACE_SEMIBOLD, ground())
-                if !waiting { icon(mut v, "arrow.right", 14.0, ground()) }
-            }
+        }
+        v.row("connect", ui.Box { style: go, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+            if !waiting { v.on_click(.Connect) }
+            text_line(mut v, if waiting { "Connecting…" } else { "Connect" }, 15.0, ui.FACE_SEMIBOLD, ground())
+            if !waiting { icon(mut v, "arrow.right", 14.0, ground()) }
         }
     }
 }

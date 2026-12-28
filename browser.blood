@@ -4,28 +4,25 @@ priv fn breadcrumbs(p: Pane, remote: bool, home: str, mut v: ui.View<Event>) {
     let bar = v.style(ui.Style { bg: .Some(panel()), radius: 3.0, clip_children: true })
     let root = if remote { p.path[0..p.path.find_from("/", 7) ?? p.path.len()].clone() } else { "" }
     let start = if remote { "$root/~" } else { home.clone() }
-    let parent = if remote { remote_parent(p.path) } else { std.path.parent(p.path) ?? "/" }
     let width = if v.width() < 780.0 { v.width() } else { v.width() / 2.0 }
-    v.row("path", ui.Box { gap: 6.0, style: bar, pad: ui.Insets.xy(10.0, 6.0), align: .Center }) { mut v =>
-        v.row("home", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+    v.row("path", ui.Box { gap: 6.0, style: bar, pad: ui.Insets.xy(8.0, 5.0), align: .Center }) { mut v =>
+        if !p.history.is_empty() { action(mut v, "back", "← Back", .Back { remote }) }
+        v.row("home", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
             v.on_click(.Jump { remote, path: start.clone() })
-            icon(mut v, "house.fill", 13.0, accent())
-            text_line(mut v, "Home", 13.0, ui.FACE_MONO, accent())
+            icon(mut v, "house.fill", 14.0, accent())
         }
-        if p.path != start {
-            if parent != start && parent != p.path && width > 450.0 {
-                icon(mut v, "chevron.right", 9.0, muted())
-                let name = std.path.file_name(parent) ?? "/"
-                let display = fit(mut v, if name == "~" { "Home" } else { name }, 90.0, 13.0)
-                action(mut v, "parent", display, .Up { remote })
-            }
-            icon(mut v, "chevron.right", 10.0, muted())
-            let leaf = if p.path == "$root/" { "/" } else { std.path.file_name(p.path) ?? "/" }
-            let current = fit(mut v, leaf, width - 265.0, 13.0)
-            strong(mut v, current, 13.0)
+        v.row("edit", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+            v.on_click(.EditPath { remote })
+            let path = location(p.path, remote)
+            let available = width - (if p.history.is_empty() { 180.0 } else { 248.0 })
+            let leaf = std.path.file_name(path) ?? "/"
+            let label = if v.measure_text(path, ui.Font.sized(13.0, ui.FACE_MONO)) > available { "…/$leaf" } else { path }
+            let current = fit(mut v, label, available, 13.0)
+            text_line(mut v, current, 13.0, ui.FACE_MONO, ink())
+            space(mut v)
+            icon(mut v, "pencil", 13.0, muted())
         }
-        space(mut v)
-        action(mut v, "up", "Up ↑", .Up { remote })
+        if location(p.path, remote) != "/" { action(mut v, "up", "Up ↑", .Up { remote }) }
     }
 }
 
@@ -41,7 +38,11 @@ priv fn file_symbol(name: str, folder: bool, mut v: ui.View<Event>) {
     } else { icon(mut v, "doc.text", 16.0, muted()) }
 }
 
-priv fn file_rows(p: Pane, remote: bool, hidden: bool, mut v: ui.View<Event>) {
+priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
+    let hidden = s.hidden
+    let viewport = v.width()
+    let bottom = v.height() - history_height(s, v.height()) - 55.0
+    let draggable = viewport >= 780.0 && !s.remote.path.is_empty() && idle(s)
     let plain = v.style(ui.Style { hover_bg: .Some(panel()), radius: 3.0 })
     let selected = v.style(ui.Style { bg: .Some(tint()), radius: 3.0 })
     let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
@@ -60,8 +61,10 @@ priv fn file_rows(p: Pane, remote: bool, hidden: bool, mut v: ui.View<Event>) {
                         if chosen { accent() } else { muted() })
                 }
                 v.row("entry", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
-                    if item.folder { v.on_click(.Jump { remote, path: child_path(p.path, item.name) }) }
-                    else { v.on_click(.Select { remote, index: i }) }
+                    v.on_click(.Press { remote, index: i })
+                    if draggable {
+                        v.on_drag { ev => drag_message(ev, remote, i, viewport, bottom) }
+                    }
                     file_symbol(item.name, item.folder, mut v)
                     let name = fit(mut v, item.name, width - 198.0, 14.0)
                     text_line(mut v, name, 14.0, ui.FACE_MONO, if chosen { highlight() } else { ink() })
@@ -82,22 +85,24 @@ priv fn file_rows(p: Pane, remote: bool, hidden: bool, mut v: ui.View<Event>) {
 }
 
 priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
-    let bg = paint(mut v, ground())
+    let over = if s.drag is .Some(d) { d.remote != remote && d.over } else { false }
+    let bg = paint(mut v, if over { tint() } else { ground() })
     let width = v.width()
-    let short = width < 780.0 || v.height() < 540.0
+    let short = width < 940.0 || v.height() < 680.0
     let title = if remote { "Remote server" } else { "This Mac" }
     let count = p.selected.len()
     let online = !s.remote.path.is_empty()
-    let ready = online && count > 0 && s.pending.is_none() && s.confirm.is_none() && !s.creating
+    let ready = online && count > 0 && idle(s)
     let field = field_style(mut v)
     let pad = if short { 10.0 } else { 20.0 }
     v.col(title, ui.Box { h: .Fill, style: bg, gap: if short { 5.0 } else { 12.0 }, pad: ui.Insets.xy(pad, pad) }) { mut v =>
+        if !idle(s) { v.describe(ui.DISABLED, "") }
         v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             icon(mut v, if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
             strong(mut v, title, 18.0)
             space(mut v)
-            if remote { action(mut v, "new", "New folder", .NewFolder) }
-            else { action(mut v, "browse", "Choose folder…", .LocalFolder) }
+            if !remote { action(mut v, "browse", "Browse…", .LocalFolder) }
+            action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
             action(mut v, "refresh", "Refresh", .Refresh { remote })
         }
         breadcrumbs(p, remote, s.home, mut v)
@@ -106,28 +111,34 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
             action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
         }
-        if !short {
-            v.row("columns", ui.Box { align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                text_line(mut v, "Name", 12.0, ui.FACE_SEMIBOLD, muted())
-                space(mut v)
-                text_line(mut v, "Size", 12.0, ui.FACE_SEMIBOLD, muted())
-            }
+        let arrow = if p.descending { "↓" } else { "↑" }
+        v.row("columns", ui.Box { align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            action(mut v, "name", if p.by_size { "Name" } else { "Name $arrow" }, .Sort { remote, size: false })
+            space(mut v)
+            action(mut v, "size", if p.by_size { "Size $arrow" } else { "Size" }, .Sort { remote, size: true })
         }
-        file_rows(p, remote, s.hidden, mut v)
+        file_rows(p, remote, s, mut v)
         hairline(mut v, "divider")
         v.row("actions", ui.Box { min_h: 32.0, gap: 8.0, align: .Center }) { mut v =>
-            if count > 0 { strong(mut v, "$count selected", 13.0) }
+            if over { strong(mut v, if remote { "Release to upload here" } else { "Release to download here" }, 14.0) }
+            else if count > 0 { strong(mut v, files_summary(p), 13.0) }
             else {
                 let shown: u64 = 0
                 for file in p.items { if visible(file, p.query, s.hidden) { shown += 1 } }
                 caption(mut v, if shown == 1 { "1 item" } else { "$shown items" })
             }
             space(mut v)
-            if ready {
+            if ready && !over {
+                if !short || width < 780.0 {
+                    let dest = if remote { s.local.path } else { s.remote.path }
+                    let leaf = std.path.file_name(location(dest, !remote)) ?? "/"
+                    let folder = fit(mut v, if leaf == "~" { "Home" } else { leaf }, (if width < 780.0 { width } else { width * 0.5 }) - 345.0, 13.0)
+                    caption(mut v, "to $folder")
+                }
                 button(mut v, "transfer", if remote { "←  Download" } else { "Upload  →" }, .Transfer { upload: !remote }, true)
-            } else if !short && s.pending.is_none() && s.confirm.is_none() {
+            } else if !over && !short && idle(s) {
                 if !online { caption(mut v, if count == 0 { "Click a folder to open it" } else { "Connect to upload" }) }
-                else if count == 0 { caption(mut v, if remote { "Select items to download" } else { "Select items to upload" }) }
+                else if count == 0 { caption(mut v, if remote { "Drag left or select to download" } else { "Drag right or select to upload" }) }
             }
         }
     }
