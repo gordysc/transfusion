@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 func smokeTest() throws {
@@ -106,6 +107,32 @@ func smokeTest() throws {
     while scheduler.running, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     guard !scheduler.running, !scheduler.paused, try groupA.fingerprint() == sourceHash,
           try groupB.fingerprint() == sourceHash else { throw Problem("Queue did not finish both groups") }
+    // A recovered transfer shows saved bytes immediately, but only new bytes count toward speed.
+    let large = try local.child("large"), output = try local.child("resumed")
+    let payload = Data(repeating: 42, count: chunk + 512)
+    try payload.write(to: large.url)
+    let largeCopy = try Change(step: .copy, target: output, source: large, original: large.fingerprint(), size: payload.count)
+    let savedPart = dir.appendingPathComponent(largeCopy.id.uuidString).appendingPathComponent("partial")
+    try privateFolder(savedPart.deletingLastPathComponent())
+    try payload.prefix(chunk).write(to: savedPart)
+    try JSONEncoder().encode(Checkpoint(pending: [largeCopy], partial: [largeCopy.id.uuidString: digest(savedPart)]))
+        .write(to: dir.appendingPathComponent("queue.json"))
+    let resumed = try QueueModel(dir)
+    var samples = [TransferProgress]()
+    let subscription = resumed.$progress.compactMap { $0[largeCopy.id] }.sink { samples.append($0) }
+    resumed.resume()
+    let timeout = Date().addingTimeInterval(10)
+    while resumed.running, Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    subscription.cancel()
+    guard !resumed.running, resumed.progress.isEmpty, resumed.labels[largeCopy.id] == "Done",
+          try Data(contentsOf: output.url) == payload,
+          var sample = samples.first(where: { $0.bytes != nil }), sample.bytes == chunk,
+          samples.contains(where: { $0.bytes == payload.count })
+    else { throw Problem("Missing progress for recovered copy") }
+    sample.bytes = chunk + 256
+    precondition(sample.timing(total: payload.count, elapsed: .seconds(2)).hasSuffix("2s left"))
+    precondition(TransferProgress("Uploading").fraction(total: payload.count) == nil)
+
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()
     if checkout

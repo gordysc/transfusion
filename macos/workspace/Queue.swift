@@ -12,6 +12,7 @@ enum Halt: Error { case paused, cancelled }
 final class QueueModel: ObservableObject, @unchecked Sendable {
     @Published var rows = [Change]()
     @Published var labels = [UUID: String]()
+    @Published var progress = [UUID: TransferProgress]()
     @Published var running = false
     @Published var status = "Ready"
     @Published var paused = false
@@ -59,7 +60,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             do { try save() } catch { checkpoint = prior; throw error }
         }
         if running { rows += group }
-        else { labels = [:]; rows = group; resume() }
+        else { progress = [:]; labels = [:]; rows = group; resume() }
     }
 
     func resume() {
@@ -72,13 +73,20 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             catch Halt.cancelled { message = "Cancelled" }
             catch Halt.paused { message = "Paused" }
             catch { message = error.localizedDescription }
-            if self.lock.withLock({ self.accepting = false; return self.stop == .cancelled }) {
+            let cancelled = self.lock.withLock { self.accepting = false; return self.stop == .cancelled }
+            if cancelled {
                 self.discard()
                 message = "Cancelled"
             }
             let remaining = !self.checkpoint.pending.isEmpty
             let result = message
             DispatchQueue.main.async {
+                if cancelled {
+                    self.progress = [:]
+                    var labels = self.labels
+                    for row in self.rows where labels[row.id] != "Done" { labels[row.id] = result }
+                    self.labels = labels
+                }
                 self.status = result; self.running = false; self.paused = remaining; self.revision += 1
             }
         }
@@ -87,7 +95,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     func pause() { lock.withLock { stop = .paused }; status = "Pausing at next safe boundary…" }
     func cancel() {
         if running { lock.withLock { stop = .cancelled }; status = "Cancelling after active requests…" }
-        else { discard(); paused = false; rows = []; status = "Cancelled" }
+        else { discard(); progress = [:]; paused = false; rows = []; status = "Cancelled" }
     }
 
     func discard() {
@@ -98,7 +106,35 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
 
     private func check() throws { if let halt = lock.withLock({ stop }) { throw halt } }
     private func label(_ c: Change, _ text: String) {
-        DispatchQueue.main.async { self.labels[c.id] = text }
+        DispatchQueue.main.async {
+            self.labels[c.id] = text
+            if text == "Paused", self.progress[c.id]?.bytes != nil {
+                self.progress[c.id]?.stopped = text
+            } else if self.progress[c.id] != nil {
+                self.progress[c.id] = nil
+            }
+        }
+    }
+
+    // Each worker samples its own phase. Keep disk-speed reads off the UI event queue.
+    @discardableResult private func phase(_ c: Change, _ name: String, offset: Int? = nil) -> (Int) -> Void {
+        guard c.size > chunk else {
+            label(c, name)
+            return { _ in }
+        }
+        let initial = TransferProgress(name, offset: offset)
+        DispatchQueue.main.async { self.progress[c.id] = initial }
+        var last = initial.started
+        return { bytes in
+            let now = ContinuousClock.now
+            guard bytes == c.size || now - last >= .milliseconds(250)
+                || self.lock.withLock({ self.stop != nil }) else { return }
+            last = now
+            var sample = initial
+            sample.bytes = bytes
+            let snapshot = sample
+            DispatchQueue.main.async { self.progress[c.id] = snapshot }
+        }
     }
 
     private func finish(_ c: Change) throws {
@@ -166,15 +202,16 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     private func transfer(_ c: Change) throws {
         guard let a = c.source else { throw Problem("Missing source") }
         let b = c.target
-        label(c, "Checking")
+        phase(c, "Checking source")
         if a.s3 {
             let version = try a.version()
             guard version.etag == c.original,
                   version.size == c.size else { throw Problem("Object changed. Refresh and preview again.") }
         } else if try a.fingerprint() != c.original { throw Problem("Source changed: " + a.address) }
+        phase(c, "Checking destination")
         try b.check(c.before)
         if c.direct {
-            label(c, "Server copy")
+            phase(c, "Server copy")
             try a.run(["clone-file", a.address, b.address])
             return
         }
@@ -184,19 +221,20 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         try privateFolder(tmp)
         if a.local || a.s3, c.size > chunk {
             var offset = 0
-            if let stamp = lock.withLock({ checkpoint.partial[id] }), fm.fileExists(atPath: part.path),
-               try digest(part) == stamp
-            {
-                offset = try fm.attributesOfItem(atPath: part.path)[.size] as? Int ?? 0
+            if let stamp = lock.withLock({ checkpoint.partial[id] }), fm.fileExists(atPath: part.path) {
+                phase(c, "Checking saved progress")
+                if try digest(part) == stamp {
+                    offset = try fm.attributesOfItem(atPath: part.path)[.size] as? Int ?? 0
+                }
             }
             if offset == 0 { try Data().write(to: part) }
             var hash = try hasher(part)
             let out = try FileHandle(forWritingTo: part)
             defer { try? out.close() }
             try out.seekToEnd()
+            let report = phase(c, a.s3 ? "Downloading" : (b.local ? "Copying" : "Preparing upload"), offset: offset)
             while offset < c.size {
                 try check()
-                label(c, "\(offset / 1_048_576) / \(c.size / 1_048_576) MB")
                 let end = min(offset + chunk, c.size)
                 let data: Data
                 if a.s3 {
@@ -216,17 +254,20 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
                 hash.update(data: data)
                 let stamp = Data(hash.finalize()).base64EncodedString()
                 try lock.withLock { checkpoint.partial[id] = stamp; try save() }
+                report(offset)
             }
         } else {
-            label(c, "Reading · retry restarts file")
+            phase(c, a.local ? "Reading" : "Downloading · retry restarts file")
             try? fm.removeItem(at: part)
             try a.read(to: part)
         }
         try check()
+        phase(c, "Verifying")
         if a.s3, try a.fingerprint() != c.original { throw Problem("S3 source changed during copy") }
         if !a.s3, try digest(part) != c.original { throw Problem("Source changed during copy") }
+        phase(c, "Checking destination")
         try b.check(c.before)
-        label(c, b.local ? "Saving" : "Uploading · retry restarts file")
+        phase(c, b.local ? "Saving" : "Uploading · retry restarts file")
         try b.write(from: part)
     }
 }

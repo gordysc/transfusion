@@ -387,14 +387,9 @@ struct Workspace: View {
             }.padding(10)
             if !queue.rows.isEmpty {
                 List(queue.rows) { c in
-                    HStack {
-                        Text(c.step.rawValue)
-                        Text(c.target.address).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Text(queue.labels[c.id] ?? (queue.paused ? "Paused" : "Waiting"))
-                            .foregroundStyle(.secondary)
-                    }
-                }.frame(height: 100)
+                    TransferRow(change: c, progress: queue.progress[c.id],
+                                status: queue.labels[c.id] ?? (queue.paused ? "Paused" : "Waiting"))
+                }.frame(height: queue.progress.count > 1 ? 176 : 100)
             }
         }.background(panel).tint(red).preferredColorScheme(.dark).font(.system(size: 13, design: .monospaced))
             .frame(minWidth: 960, minHeight: 620)
