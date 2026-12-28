@@ -22,7 +22,7 @@ priv fn valid_mode(value: str) -> bool {
 priv fn begin_management(mut s: Desktop, kind: FileAction) {
     if !idle(s) || s.remote.selected.len() != 1 { return }
     let file = s.remote.items[s.remote.selected[0]]
-    if file.folder || file.link || (s.use_s3 && kind == .Permissions) { return }
+    if file.folder || file.link || ((s.use_s3 || !s.scheme.is_empty()) && kind == .Permissions) { return }
     s.editing_file = .Some(kind)
     s.file_value = match kind {
         .Rename => file.name.clone(),
@@ -42,13 +42,13 @@ priv fn submit_management(mut s: Desktop) {
     if kind == .Permissions {
         if !valid_mode(value) { s.status = "Use three digits from 0 to 7."; return }
     } else if kind == .Move {
-        let root = source[0..source.find_from("/", 7) ?? source.len()].clone()
+        let root = source[0..remote_start(source)].clone()
         if !value.starts_with("/") && !(value == "~" || value.starts_with("~/")) {
             s.status = "Enter a destination folder starting with / or ~."
             return
         }
         if value.starts_with("~") {
-            value = if s.use_s3 { if value == "~" { "/" } else { value[1..value.len()].clone() } } else { "/$value" }
+            value = if s.use_s3 || !s.scheme.is_empty() { if value == "~" { "/" } else { value[1..value.len()].clone() } } else { "/$value" }
         }
         value = child_path("$root${std.path.normalize(value)}", file.name)
     } else if kind != .Delete {
@@ -70,7 +70,7 @@ priv fn submit_management(mut s: Desktop) {
 priv fn check_destination(job: Request, target: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
     let parent = remote_parent(target)
     let name = std.path.file_name(target) ?? ""
-    let listing = dispatch(Request { remote: parent, operation: .Browse, options: job.options.clone(), s3: job.s3.clone() })?
+    let listing = dispatch(Request { remote: parent, secret: job.secret.clone(), operation: .Browse, options: job.options.clone(), s3: job.s3.clone() })?
     for entry in listing.items {
         if entry.name == name { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
     }

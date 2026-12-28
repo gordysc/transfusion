@@ -66,6 +66,7 @@ priv fn field_style(mut v: ui.View<Event>) -> ui.FieldSpec {
 
 priv fn header(s: Desktop, mut v: ui.View<Event>) {
     let online = !s.remote.path.is_empty()
+    let plain = s.scheme == "ftp" || s.scheme == "http"
     let bar = paint(mut v, ground())
     let width = v.width()
     v.row("header", ui.Box { style: bar, gap: 8.0, align: .Center, pad: ui.Insets { left: if width < 620.0 { 16.0 } else { 86.0 }, top: if width < 620.0 { 30.0 } else { 16.0 }, bottom: 16.0, right: 22.0 } }) { mut v =>
@@ -73,7 +74,7 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
         if width >= 780.0 || !online { button(mut v, "workspace", "Workspace", .Workspace, false) }
         space(mut v)
         if online {
-            icon(mut v, "lock.fill", 13.0, accent())
+            icon(mut v, if plain { "lock.open" } else { "lock.fill" }, 13.0, accent())
             let title = fit(mut v, if s.use_s3 && s.shortcut { "RustFS · transfusion" } else if s.use_s3 { s.bucket } else if s.shortcut { "Local Docker server" } else { s.host }, std.num.max(0.0, std.num.min(width * 0.34, width - (if s.shortcut { 600.0 } else { 705.0 }))), 13.0)
             if width > 680.0 { text_line(mut v, title, 13.0, ui.FACE_MONO, ink()) }
             if idle(s) {
@@ -85,8 +86,8 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
                 v.button_styled("leave", "Disconnect", st, .Disconnect)
             }
         } else {
-            icon(mut v, "lock.shield", 15.0, accent())
-            text_line(mut v, if s.use_s3 { "S3" } else { "SFTP" }, 13.0, ui.FACE_SEMIBOLD, ink())
+            icon(mut v, if plain { "lock.open" } else { "lock.shield" }, 15.0, accent())
+            text_line(mut v, if s.use_s3 { "S3" } else { protocol_name(s.scheme) }, 13.0, ui.FACE_SEMIBOLD, ink())
         }
     }
 }

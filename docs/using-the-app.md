@@ -14,6 +14,24 @@ not save it. The GUI reuses a private SSH connection until you disconnect,
 quit, or leave it idle for five minutes. After an idle timeout, the next
 operation prompts again. Keyboard-interactive challenges and MFA are unsupported.
 
+## Connect to FTP or WebDAV
+
+Choose **FTP** for explicit TLS (port 21), implicit TLS (port 990), or plain
+FTP (port 21). Choose **WebDAV** for HTTPS or HTTP. Prefer TLS. Plain FTP
+and HTTP expose credentials and file contents to anyone monitoring the network.
+
+Enter a host and optional port and folder, such as `files.example.com:8443/dav/team`.
+Use literal spaces and characters in paths. Enter your username separately
+or leave it blank for anonymous access. The masked password prompt appears
+when connecting with a username. The password stays in memory for that
+connection and saved servers prompt again.
+
+FTP uses passive mode and supports MLSD or Unix-style listings. WebDAV uses
+Basic authentication and requires the direct collection address. Redirects
+are rejected. The house button goes to the server root. Use Back to return
+to the starting folder. Recursive transfers need a new destination folder.
+FTP duplication uses a temporary local file. WebDAV uses server-side COPY.
+
 ## Connect to S3
 
 1. Install AWS CLI v2 with `brew install awscli` if needed. For a real AWS

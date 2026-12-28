@@ -2,8 +2,8 @@
 
 # Transfusion
 
-A native macOS app for moving files between your Mac and an SFTP server or
-S3 bucket, written in [Blood](https://blood-lang.org/).
+A native macOS file transfer app written in [Blood](https://blood-lang.org/).
+Connect to SFTP, S3, FTP, explicit or implicit FTPS, and WebDAV over HTTP or HTTPS.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ Run `make` to list every target. Start reading here:
 | `window.blood` | Draws the GUI |
 | `desktop.blood` | Holds app state and handles events |
 | `main.blood` | Entry point and command line |
-| `storage.blood` | Routes requests to `sftp.blood` or `s3.blood` |
+| `storage.blood` | Routes requests to the SFTP, S3, FTP and WebDAV adapters |
 
 ## Learn more
 

@@ -9,6 +9,8 @@ cp macos/Info.plist "$contents/"
 install -m 755 transfusion "$contents/MacOS/transfusion"
 install -m 755 macos/askpass "$contents/Resources/askpass"
 
+install -m 644 macos/classic.py "$contents/Resources/classic.py"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 icons="$tmp/Transfusion.iconset"

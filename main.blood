@@ -2,7 +2,7 @@ namespace transfusion
 
 priv fn usage() -> str {
     """
-    Transfusion — transfer files over SFTP or S3
+    Transfusion — transfer files over SFTP, S3, FTP, FTPS or WebDAV
 
       transfusion                  Open the desktop app
       transfusion --docker         Open the local development server
@@ -12,6 +12,10 @@ priv fn usage() -> str {
       transfusion [options] mkdir REMOTE
 
     REMOTE is sftp://[user@]host[:port]/path or sftp://host/~/relative-path.
+    For FTP use ftp://[user@]host[:port]/path, ftps:// for explicit TLS
+    or ftpsi:// for implicit TLS. WebDAV uses http:// or https://.
+    FTP and HTTP send credentials and data unencrypted. Use --password
+    with a username to prompt or read TRANSFUSION_PASSWORD.
     For S3 use s3://bucket/key with AWS CLI v2 credentials.
     Use a trusted SSH host alias or a known host. SSH keys are the default.
 
@@ -32,6 +36,7 @@ priv fn usage() -> str {
 priv struct Invalid { message: str }
 
 priv struct Request {
+    secret: str = "",
     remote: str,
     operation: Operation,
     options: SftpOptions,
@@ -121,6 +126,9 @@ pub fn main() -> u8 {
             if request.options.password && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 request.options.socket = socket
                 request.options.askpass = askpass_path()?
+            }
+            if request.remote.starts_with("ftp://") || request.remote.starts_with("http://") {
+                std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
             }
             let output = dispatch(request)?
             match request.operation {

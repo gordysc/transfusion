@@ -139,9 +139,9 @@ priv fn replace_pane(mut pane: Pane, move next: Pane) {
 
 priv fn location(path: str, remote: bool) -> str {
     if !remote { return path.clone() }
-    let start = path.find_from("/", 7) ?? path.len()
+    let start = remote_start(path)
     let relative = path[start..path.len()].clone()
-    if !path.starts_with("s3://") && (relative == "/~" || relative.starts_with("/~/")) { relative[1..relative.len()].clone() }
+    if path.starts_with("sftp://") && (relative == "/~" || relative.starts_with("/~/")) { relative[1..relative.len()].clone() }
     else { relative }
 }
 
@@ -154,11 +154,11 @@ priv fn open_location(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoErr
         return
     }
     let root = if remote {
-        let end = s.remote.path.find_from("/", 7) ?? s.remote.path.len()
+        let end = remote_start(s.remote.path)
         s.remote.path[0..end].clone()
     } else { "" }
     let expanded = if raw.starts_with("~") {
-        if remote && root.starts_with("s3://") { if raw == "~" { "/" } else { raw[1..raw.len()].clone() } }
+        if remote && !root.starts_with("sftp://") { if raw == "~" { "/" } else { raw[1..raw.len()].clone() } }
         else if remote { "/$raw" } else { "${s.home}${raw[1..raw.len()]}" }
     } else { raw.clone() }
     let path = "$root${std.path.normalize(expanded)}"

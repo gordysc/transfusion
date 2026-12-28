@@ -1,0 +1,63 @@
+namespace transfusion
+
+test "traditional addresses keep literal path components and reject credentials" {
+    let address = classic_address("alice@host:8443/dav/June #1/")?
+    assert address.user == "alice" && address.port == "8443"
+    assert address.host == "host" && address.path == "/dav/June #1"
+    assert classic_address("host")?.path == "/"
+    for bad in ["", "user:password@host", "host:0", "host:65536", "host/../file", "host/a\nDELE b", "host//etc"] {
+        assert (try classic_address(bad)).is_err()
+    }
+    assert remote_parent("ftp://x/a") == "ftp://x/"
+    assert remote_parent("https://host/dav/a") == "https://host/dav"
+    assert location("ftpsi://host/~/a", true) == "/~/a"
+}
+
+test "traditional saved connections prompt once and never serialize passwords" {
+    provide { std.sys.Host } {
+        for scheme in ["ftp", "ftps", "ftpsi", "http", "https"] {
+            let s = Desktop { options: SftpOptions { askpass: "/helper", identity: "old-key" } }
+            act(mut s, .Classic { scheme: scheme.clone() })?
+            act(mut s, .Host { value: "box:1234/base folder/" })?
+            act(mut s, .Username { value: "alice" })?
+            act(mut s, .Connect)?
+            let .Some(first) = s.pending.clone() else { assert false; return }
+            assert first.remote == "$scheme://alice@box:1234/base folder"
+            assert first.options.askpass == "/helper" && first.options.identity.is_empty()
+            finish(mut s, Reply { secret: "private-value" })?
+            let next = storage_request(s, first.remote, .Browse)
+            assert next.options.askpass.is_empty() && next.secret == "private-value"
+            let saved = std.json.encode(favorite(s))
+            assert !saved.contains("private-value") && !saved.contains("old-key")
+            act(mut s, .Disconnect)?
+            assert s.secret.is_empty()
+            s.servers = [std.json.decode<Favorite>(saved)?]
+            act(mut s, .Provider { s3: true })?
+            act(mut s, .Reconnect { index: 0 })?
+            let .Some(reopened) = s.pending else { assert false; return }
+            assert reopened.remote == first.remote && reopened.options.askpass == "/helper"
+        }
+    }
+}
+
+test "FTP and WebDAV forms expose transport choices and login fields" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let app = Desktop {}
+        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        for scheme in ["ftp", "ftps", "ftpsi", "http", "https"] {
+            act(mut app, .Classic { scheme: scheme.clone() })?
+            scene.invalidate()
+            let frame = scene.step_host(app, mut sh)
+            let _ = sh.present(mut scene, frame, true)
+            assert cursor_for(scene, form.child("server")) is .Text
+            assert cursor_for(scene, form.child("login")) is .Text
+            let choice = if scheme.starts_with("ftp") { "Implicit TLS" } else { "HTTPS" }
+            assert cursor_for(scene, form.child("security").child(choice)) is .Pointer
+            assert scene.rect_of(form.child("auth")).is_none()
+        }
+    }
+}

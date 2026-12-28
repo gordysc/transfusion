@@ -191,3 +191,9 @@ test/integration: app/build
 ## test/all: run unit and integration tests
 .PHONY: test/all
 test/all: test/unit test/integration
+
+## docker/classic-test: test FTP, both FTPS modes and WebDAV over HTTP and HTTPS
+.PHONY: docker/classic-test
+docker/classic-test: app/deps
+	blood build
+	sh docker/classic/test.sh
