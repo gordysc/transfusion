@@ -90,9 +90,9 @@ test "rclone config fast-path detects remotes and falls back on missing or encry
 }
 
 test "rcd helpers encode credentials, parse ports, classify errors and enforce 0600 session files" {
-    assert rcd_base64_encode("u1:p1") == "dTE6cDE="
-    assert rcd_base64_encode("tfuser:secretpass123") == "dGZ1c2VyOnNlY3JldHBhc3MxMjM="
-    assert rcd_base64_encode("") == ""
+    assert std.enc.base64_str("u1:p1", .Standard) == "dTE6cDE="
+    assert std.enc.base64_str("tfuser:secretpass123", .Standard) == "dGZ1c2VyOnNlY3JldHBhc3MxMjM="
+    assert std.enc.base64_str("", .Standard) == ""
     assert rcd_parse_listen_port("2026/12/28 NOTICE: Serving remote control on http://127.0.0.1:56409/\n") == 56409u64
     assert rcd_parse_listen_port("Serving remote control on http://127.0.0.1:99999/") == 0u64
     assert rcd_parse_listen_port("unrelated log output") == 0u64
@@ -163,7 +163,7 @@ test "rcd HTTP client supports Basic Auth, keep-alive reuse, and chunked respons
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8, reuse_addr: true })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let expected_auth = rcd_base64_encode("alice:s3cret")
+        let expected_auth = std.enc.base64_str("alice:s3cret", .Standard)
         scope {
             let server = fork {
                 if (try std.sys.Net.accept(listener)) is .Ok(conn) {

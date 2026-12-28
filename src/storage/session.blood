@@ -15,33 +15,11 @@ priv fn askpass_path() -> str needs { std.sys.Process, std.sys.Fs } fails { std.
     if std.sys.Fs.exists(helper)? { helper } else { "" }
 }
 
-@overflow(wrap)
-priv fn fnv1a_64(text: str) -> u64 {
-    let h: u64 = 14695981039346656037
-    for i in 0..text.len() {
-        h = h ^ text.byte(i).to_u64()
-        h = h * 1099511628211
-    }
-    h
-}
-
-priv fn hex_u64(value: u64) -> str {
-    let digits = "0123456789abcdef"
-    let out = ""
-    let i: u64 = 16
-    while i > 0 {
-        i -= 1
-        let nibble = (value >> (i * 4)) & 15
-        out.push(digits[nibble..nibble + 1])
-    }
-    out
-}
-
 priv fn session_socket(directory: str, target: str, port: str, options: SftpOptions) -> str {
     if directory.is_empty() { return "" }
     let mode = if options.password { "pw" } else { "key" }
     let key = "$target\n$port\n$mode\n${options.identity}\n${options.known_hosts}"
-    let tag = hex_u64(fnv1a_64(key))
+    let tag = hash_hex(key)
     "$directory/s-$tag"
 }
 

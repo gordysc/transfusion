@@ -12,3 +12,7 @@ priv fn checkout(executable: str) -> str {
     }
     root
 }
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}

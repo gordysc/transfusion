@@ -922,7 +922,7 @@ priv fn sftp_read_range(mut c: SftpClient, spec: SftpRangeSpec) needs { std.sys.
     match res {
         .Ok(_) => (),
         .Err(err) => {
-            let _ = remove_quiet(spec.local)
+            remove_quiet(spec.local)
             fail err
         },
     }

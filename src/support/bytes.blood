@@ -1,0 +1,36 @@
+namespace transfusion
+
+priv fn find_bytes(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len
+    if nlen == 0 || hay.len < from + nlen { return .None }
+    let limit = hay.len - nlen
+    let first = needle[0]
+    let i = from
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nlen {
+                if hay[i + j] != needle[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// FNV-1a as 16 lowercase hex digits. Names sockets and session folders.
+priv fn hash_hex(text: str) -> str {
+    let value = std.hash.fnv1a(text)
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 16
+    while i > 0 {
+        i -= 1
+        let nibble = (value >> (i * 4)) & 15
+        out.push(digits[nibble..nibble + 1])
+    }
+    out
+}

@@ -163,18 +163,11 @@ priv fn normalize_header_value(raw: str) -> str {
     out.to_str() ?? trimmed
 }
 
-priv fn ascii_lower_str(s: str) -> str {
-    let bytes: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for b in bytes { out.push_byte(std.text.ascii_lower(b)) }
-    out.to_str() ?? s.clone()
-}
-
 priv fn sigv4_canonical_headers(headers: Vec<S3Header>) -> (str, str) {
     let norm: Vec<S3Header> = Vec.with_capacity(headers.len())
     for h in headers {
         norm.push(S3Header {
-            name: ascii_lower_str(h.name.trim()),
+            name: std.text.ascii_lower_str(h.name.trim()),
             value: normalize_header_value(h.value),
         })
     }
@@ -323,11 +316,11 @@ priv fn parse_aws_ini_profile(content: str, profile: str, is_config: bool) -> S3
         let indented = raw.starts_with(" ") || raw.starts_with("\t")
         let eq = trimmed.find("=") ?? trimmed.len()
         if eq == trimmed.len() { continue }
-        let key = ascii_lower_str(trimmed[0..eq].trim())
+        let key = std.text.ascii_lower_str(trimmed[0..eq].trim())
         let val = trimmed[eq + 1..trimmed.len()].trim()
         if indented && in_s3_sub {
-            if key == "addressing_style" { entry.addressing_style = ascii_lower_str(val) }
-            else if key == "use_accelerate_endpoint" && ascii_lower_str(val) == "true" { entry.dynamic_auth = true }
+            if key == "addressing_style" { entry.addressing_style = std.text.ascii_lower_str(val) }
+            else if key == "use_accelerate_endpoint" && std.text.ascii_lower_str(val) == "true" { entry.dynamic_auth = true }
             continue
         }
         in_s3_sub = false
@@ -429,7 +422,7 @@ priv fn read_file_optional(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
     let env = opts.env
-    let force_cli = ascii_lower_str(env.force_cli)
+    let force_cli = std.text.ascii_lower_str(env.force_cli)
     if force_cli == "1" || force_cli == "true" { return .None }
 
     let endpoint = opts.endpoint_url.clone()
@@ -823,7 +816,7 @@ priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
             if xml_slice_eq_local(xml, name_start, name_end, "IsTruncated") {
                 let end_lt = xml.find_from("<", pos) ?? n
                 let val = xml_unescape_slice(xml, pos, end_lt)
-                page.truncated = ascii_lower_str(val.trim()) == "true"
+                page.truncated = std.text.ascii_lower_str(val.trim()) == "true"
                 pos = end_lt
                 continue
             }
@@ -992,31 +985,10 @@ priv fn plain_fill(mut conn: PlainHttpConn, max_bytes: u64) -> u64 needs { std.s
     std.sys.Net.recv_upto(fd, mut conn.rx, max_bytes)?
 }
 
-priv fn find_bytes_seq(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
-    let nlen = needle.len
-    if nlen == 0 || hay.len < from + nlen { return .None }
-    let limit = hay.len - nlen
-    let first = needle[0]
-    let i = from
-    while i <= limit {
-        if hay[i] == first {
-            let ok = true
-            let j: u64 = 1
-            while j < nlen {
-                if hay[i + j] != needle[j] { ok = false; break }
-                j += 1
-            }
-            if ok { return .Some(i) }
-        }
-        i += 1
-    }
-    .None
-}
-
 priv fn plain_read_header_block(mut conn: PlainHttpConn) -> Option<str> needs { std.sys.Net } fails { TransferError } {
     let crlfcrlf: [u8] = "\r\n\r\n"
     loop {
-        if find_bytes_seq(conn.rx.view_of(), conn.rx_pos, crlfcrlf) is .Some(end) {
+        if find_bytes(conn.rx.view_of(), conn.rx_pos, crlfcrlf) is .Some(end) {
             let block = std.text.from_utf8_slice(conn.rx.view_of()[conn.rx_pos..end]) catch {
                 std.Malformed { .. } => fail TransferError { message: "Invalid HTTP response headers from S3." },
             }
@@ -1036,7 +1008,7 @@ priv fn plain_read_header_block(mut conn: PlainHttpConn) -> Option<str> needs { 
 priv fn plain_read_line(mut conn: PlainHttpConn) -> str needs { std.sys.Net } fails { TransferError } {
     let crlf: [u8] = "\r\n"
     loop {
-        if find_bytes_seq(conn.rx.view_of(), conn.rx_pos, crlf) is .Some(end) {
+        if find_bytes(conn.rx.view_of(), conn.rx_pos, crlf) is .Some(end) {
             let line = std.text.from_utf8_slice(conn.rx.view_of()[conn.rx_pos..end]) catch {
                 std.Malformed { .. } => fail TransferError { message: "Invalid chunked encoding from S3." },
             }
@@ -1279,15 +1251,15 @@ priv fn plain_http_exchange(
         li += 1
         let colon = line.find(":") ?? line.len()
         if colon >= line.len() { continue }
-        let name = ascii_lower_str(line[0..colon].trim())
+        let name = std.text.ascii_lower_str(line[0..colon].trim())
         let val = line[colon + 1..line.len()].trim()
         if name == "content-length" {
             let parsed: Option<u64> = try std.num.parse_u64(val)
             if parsed is .Some(n) { content_length = .Some(n) }
         } else if name == "transfer-encoding" {
-            if ascii_lower_str(val).contains("chunked") { chunked = true }
+            if std.text.ascii_lower_str(val).contains("chunked") { chunked = true }
         } else if name == "connection" {
-            let lv = ascii_lower_str(val)
+            let lv = std.text.ascii_lower_str(val)
             if lv.contains("close") { close_after = true }
             else if lv.contains("keep-alive") { close_after = false }
         } else if name == "etag" {
@@ -1666,29 +1638,9 @@ priv fn md5_digest(data: [u8]) -> [u8; 16] {
     out
 }
 
-priv fn base64_bytes(b: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(((b.len + 2u64) / 3u64) * 4u64)
-    let i: u64 = 0u64
-    while i < b.len {
-        let b0 = b[i]
-        let has1 = i + 1u64 < b.len
-        let has2 = i + 2u64 < b.len
-        let b1 = if has1 { b[i + 1u64] } else { 0u8 }
-        let b2 = if has2 { b[i + 2u64] } else { 0u8 }
-        out.push_byte(rcd_base64_char(b0 >> 2u8))
-        out.push_byte(rcd_base64_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
-        if has1 { out.push_byte(rcd_base64_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8))) }
-        else { out.push_byte(61u8) }
-        if has2 { out.push_byte(rcd_base64_char(b2 & 63u8)) }
-        else { out.push_byte(61u8) }
-        i += 3u64
-    }
-    out.to_str() ?? ""
-}
-
 priv fn md5_base64(data: [u8]) -> str {
     let digest = md5_digest(data)
-    base64_bytes(digest)
+    std.enc.base64_str(digest, .Standard)
 }
 
 priv fn xml_escape_into(mut out: std.bytes.Bytes, s: str) {
@@ -2414,7 +2366,7 @@ priv fn execute_s3_direct_on_pool(
                 let seen: std.Set<str> = std.Set.new()
                 for name in names {
                     if name.is_empty() || name.ends_with("/") { continue }
-                    let k = if std.os.macos() { fold_case(name) } else { name.clone() }
+                    let k = if std.os.macos() { std.text.ascii_lower_str(name) } else { name.clone() }
                     if seen.contains(k) { fail TransferError { message: "Conflicting local path: $name" } }
                     let _ = seen.insert(k)
                 }

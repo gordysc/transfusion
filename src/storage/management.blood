@@ -32,13 +32,13 @@ priv fn can_check_version_o1(target: str) -> bool {
 }
 
 priv fn is_existing_non_regular_error(message: str) -> bool {
-    let lower = fold_case(message)
+    let lower = std.text.ascii_lower_str(message)
     lower.contains("not a regular file") || lower.contains("expected a regular remote") ||
         lower.contains("ambiguous or stale google drive name")
 }
 
 priv fn is_missing_remote_error(message: str) -> bool {
-    let lower = fold_case(message)
+    let lower = std.text.ascii_lower_str(message)
     lower.contains("remote file not found") || lower.contains("no such file") ||
         (lower.contains("can't ls:") && lower.contains("not found")) ||
         (lower.contains("404") && lower.contains("not found")) ||

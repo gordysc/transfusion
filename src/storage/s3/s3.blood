@@ -166,13 +166,6 @@ priv fn object_tree_listing(objects: Objects, base: str) -> Response fails { Inv
     Response { items }
 }
 
-priv fn fold_case(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let b: [u8] = s
-    for byte in b { out.push_byte(std.text.ascii_lower(byte)) }
-    out.to_str() ?? s.clone()
-}
-
 priv struct DownloadPlan { has_files: bool, empty_dirs: Vec<str> }
 
 priv fn plan_download(objects: Objects, base: str, local: str) -> DownloadPlan fails { Invalid, TransferError } {
@@ -193,7 +186,7 @@ priv fn plan_download(objects: Objects, base: str, local: str) -> DownloadPlan f
         let i: u64 = 0
         while i < dir_count {
             cur = if cur.is_empty() { parts[i].clone() } else { "$cur/${parts[i]}" }
-            let key = fold_case(cur)
+            let key = std.text.ascii_lower_str(cur)
             if files.contains(key) {
                 fail TransferError { message: "Conflicting local path: ${child_path(local, cur)}" }
             }
@@ -209,7 +202,7 @@ priv fn plan_download(objects: Objects, base: str, local: str) -> DownloadPlan f
         if is_dir {
             empty_dirs.push(clean)
         } else {
-            let key = fold_case(clean)
+            let key = std.text.ascii_lower_str(clean)
             if files.contains(key) || dirs.contains(key) {
                 fail TransferError { message: "Conflicting local path: ${child_path(local, clean)}" }
             }

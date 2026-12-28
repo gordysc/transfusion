@@ -490,7 +490,7 @@ test "classic wire framing round-trips UTF-8 payloads and rejects truncated fram
             items: [Entry { name: "café & #100%.bin", folder: false, size: "42", version: "dav:42:tag" }],
         })
         let frame = classic_encode_frame(payload)
-        assert classic_decode_u32_be(frame.view_of()) == payload.len()
+        assert std.bytes.load_u32_be(frame.view_of(), 0).to_u64() == payload.len()
         let zero = std.bytes.Bytes.with_capacity(4)
         zero.push_u32_be(0u32)
         let trunc = std.bytes.Bytes.with_capacity(6)

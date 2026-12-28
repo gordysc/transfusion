@@ -247,37 +247,6 @@ priv fn run_job_persistent(job: Request, mut sftp_slot: Option<SftpClient>) -> R
     }
 }
 
-priv fn open_wake_pipe() -> (Option<std.os.Fd>, Option<std.os.Fd>, i32) needs { std.sys.Unix } {
-    match try std.sys.Unix.pair_nonblocking() {
-        .Ok((rd, wr)) => {
-            let fd = rd.borrow().raw_fd()
-            (.Some(move rd), .Some(move wr), fd)
-        },
-        .Err(_) => (.None, .None, -1),
-    }
-}
-
-priv fn close_wake_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
-    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
-}
-
-priv fn drain_wake(rd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net } {
-    loop {
-        buf.clear()
-        let got = std.sys.Net.recv_upto(rd, mut buf, 64) catch { std.sys.IoError { .. } => return }
-        if got == 0 { return }
-    }
-}
-
-priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
-    try {
-        std.sys.Net.send(wr, [1u8])?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
 priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, S3Https, std.tasks.Tasks } {
     provide { std.sys.Unix.Live } {
         let sftp_slot: Option<SftpClient> = .None
