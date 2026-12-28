@@ -45,7 +45,6 @@ async def exercise(root):
         port = server.get_port()
         url = f"sftp://tester@127.0.0.1:{port}"
         known = root / "known hosts"
-        known.touch()
 
         async def run(*args, expected=0):
             proc = await asyncio.create_subprocess_exec(
@@ -61,6 +60,11 @@ async def exercise(root):
             assert proc.returncode == expected, (args, proc.returncode, out, err)
             return out, err
 
+        for name in ["localhost", "127.0.0.1"]:
+            known.write_bytes(b"")
+            await run("ls", url.replace("127.0.0.1", name))
+            assert host.export_public_key().split()[1] in known.read_bytes()
+        known.write_bytes(f"[127.0.0.1]:{port} ".encode() + client.export_public_key())
         _, err = await run("ls", url, expected=1)
         assert b"Host key verification failed" in err, err
         known.write_bytes(f"[127.0.0.1]:{port} ".encode() + host.export_public_key())

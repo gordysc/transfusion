@@ -7,11 +7,13 @@ See [Object storage](object-storage.md) for provider setup and CLI examples.
 
 ## SSH setup
 
-Use a server you already trust. For a new server, obtain its SSH host key
+For SFTP on `localhost` and `127.0.0.1`, Transfusion automatically saves the
+first host key for each port and rejects changed keys.
+
+All other hosts require a known key for both sign-in methods. Obtain the
 fingerprint from the administrator and verify it during your first connection
-with `sftp user@host`. Exit that session with `bye`. Transfusion requires a
-known host key for both sign-in methods. Load passphrase-protected keys
-into your SSH agent before using **SSH key**.
+with `sftp user@host`. Exit that session with `bye`. Load passphrase-protected
+keys into your SSH agent before using **SSH key**.
 
 **Password** requires a server that supports SSH password authentication.
 The masked dialog sends the password directly to OpenSSH. Transfusion does

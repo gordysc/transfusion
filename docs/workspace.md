@@ -8,6 +8,10 @@ remote URL or select a saved server.
 Choose **Save server** to reuse settings across tabs. Passwords are requested
 separately.
 
+For SFTP on `localhost` and `127.0.0.1`, you can leave **Known hosts** blank.
+Transfusion automatically saves the first host key for each port and rejects
+changed keys. Other hosts require a known key.
+
 Once connected, your home folder appears on the left and the remote location
 on the right. Use **Connect…** on the left for transfers between two remote
 locations. Choose **Disconnect** in the right location menu to return to the
