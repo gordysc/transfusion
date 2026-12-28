@@ -59,13 +59,17 @@ struct PermissionSheet: View {
                         ForEach(0..<3) { column in
                             let mask = 1 << (8 - row * 3 - column)
                             let count = files.filter { (Int(proposed($0), radix: 8) ?? 0) & mask != 0 }.count
+                            let checked = count > 0 && count == files.count
                             Button {
                                 if changes[mask] == false { changes[mask] = nil }
                                 else { changes[mask] = count != files.count }
                             } label: {
                                 Label(["Read", "Write", "Execute"][column], systemImage:
-                                    count == 0 ? "square" : count == files.count ? "checkmark.square" : "minus.square")
+                                    count == 0 ? "square" : checked ? "checkmark.square.fill" : "minus.square.fill")
+                                    .foregroundStyle(checked ? Color.black : .primary)
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(checked ? red : .gray.opacity(0.25))
                         }
                     }
                 }
