@@ -1,2 +1,30 @@
 #!/bin/sh
-exec /usr/bin/zenity --entry --hide-text --no-markup --title=Transfusion --text="$1" --ok-label=Connect
+set -eu
+
+prompt() {
+    /usr/bin/zenity --entry --hide-text --no-markup --title=Transfusion --text="$1" --ok-label=Connect
+}
+
+server=${TF_SAVED_SERVER:-}
+case "$1" in
+    *"'s password:"*|"Password for "*|"Unencrypted connection. Password for "*) ;;
+    *) server= ;;
+esac
+if [ -z "$server" ] || [ -n "${SSH_ASKPASS_PROMPT:-}" ] || [ ! -x /usr/bin/secret-tool ]; then
+    prompt "$1"
+    exit
+fi
+
+if password=$(/usr/bin/secret-tool lookup application transfusion server "$server"); then
+    printf '%s\n' "$password"
+    exit
+fi
+password=$(prompt "$1")
+if /usr/bin/zenity --question --no-markup --title=Transfusion \
+    --text="Save this password in your keyring for this saved server?" \
+    --ok-label=Save --cancel-label="Just this time"; then
+    if ! printf '%s' "$password" | /usr/bin/secret-tool store --label="Transfusion · $1" application transfusion server "$server"; then
+        /usr/bin/zenity --warning --text="Could not save the password in your keyring."
+    fi
+fi
+printf '%s\n' "$password"

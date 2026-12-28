@@ -18,7 +18,16 @@ struct Saved: Codable, Equatable {
         return [kind, host, username, profile ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    func place() throws -> Place {
+    func place(saved: Bool = true) throws -> Place {
+        var place = try connection()
+        if saved && password_mode && s3 != true {
+            place.savedFolder = place.path
+            place.savedName = name
+        }
+        return place
+    }
+
+    private func connection() throws -> Place {
         if s3 == true {
             let cloud = ["azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"].contains(provider ?? "")
             let prefix = cloud ? (provider ?? "") + "://" : "s3://"
@@ -195,6 +204,12 @@ final class Desk: ObservableObject {
         let current = fm.fileExists(atPath: serverFile.path)
             ? try JSONDecoder().decode([Saved].self, from: Data(contentsOf: serverFile)) : []
         guard current == servers else { throw Problem("Saved servers changed. Reopen Transfusion.") }
+        let retained = Set(updated.compactMap { try? $0.place().passwordAccount })
+        for server in current where !updated.contains(server) {
+            if let account = try? server.place().passwordAccount, !retained.contains(account) {
+                try ServerPassword(account: account).remove()
+            }
+        }
         try JSONEncoder().encode(updated).write(to: serverFile, options: .atomic)
         servers = updated
     }

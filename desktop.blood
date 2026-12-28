@@ -135,6 +135,7 @@ priv fn remote_parent(path: str) -> str {
 
 priv fn connection_options(s: Desktop, url: str) -> SftpOptions {
     let options = s.options.clone()
+    if options.password { saved_prompt(s, mut options) }
     if s.dev.host.is_empty() || !url.starts_with("sftp://") { return options }
     let end = url.find_from("/", 7) ?? url.len()
     let target = url[7..end].clone()
@@ -156,7 +157,11 @@ priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> R
     }
     if !s.scheme.is_empty() {
         let options = SftpOptions {}
-        if s.remote.path.is_empty() && !s.username.trim().is_empty() { options.askpass = s.options.askpass.clone() }
+        if s.remote.path.is_empty() && !s.username.trim().is_empty() {
+            options.askpass = s.options.askpass.clone()
+            options.prompt_env = s.options.prompt_env.clone()
+            saved_prompt(s, mut options)
+        }
         return Request { remote: remote.clone(), operation, options, secret: s.secret.clone() }
     }
     Request { remote: remote.clone(), operation, options: connection_options(s, remote) }
@@ -260,7 +265,7 @@ priv fn idle(s: Desktop) -> bool {
     s.editing_file.is_none() && s.pending.is_none() && s.confirm.is_none() && !s.creating && !s.editing_path
 }
 
-priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     s.file_menu = .None
     if s.error { s.status = "Ready" }
     s.error = false

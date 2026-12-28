@@ -96,7 +96,7 @@ struct ConnectionForm: View {
                   !item.username.contains("/"), !item.username.contains(":"),
                   !(item.endpoint_url ?? "").contains(where: { "@?#".contains($0) })
             else { throw Problem("Enter a host or location without a scheme or credentials.") }
-            let place = try item.place()
+            let place = try item.place(saved: desk.servers.contains(item))
             if action == "Save" {
                 if !desk.servers.contains(item) { try desk.save(desk.servers + [item]) }
             } else if action == "Connect" {

@@ -5,8 +5,11 @@ On macOS 14 or later, each new tab opens with **New connection**. Choose
 FTP, FTPS, WebDAV over HTTP, cloud drives, and other object storage providers.
 Enter the connection details and click **Connect**. You can also enter a
 remote URL or select a saved server.
-Choose **Save server** to reuse settings across tabs. Passwords are requested
-separately.
+Choose **Save server** to reuse settings across tabs. Open the saved server
+and check **Save password in Keychain** in the password dialog. Next time,
+confirm the filled password with **Connect**. Edit it to update Keychain, or
+uncheck the box and connect to forget it. Removing the saved server also
+removes its password.
 
 For SFTP on `localhost` and `127.0.0.1`, you can leave **Known hosts** blank.
 Transfusion automatically saves the first host key for each port and rejects

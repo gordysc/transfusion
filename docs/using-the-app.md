@@ -16,8 +16,7 @@ with `sftp user@host`. Exit that session with `bye`. Load passphrase-protected
 keys into your SSH agent before using **SSH key**.
 
 **Password** requires a server that supports SSH password authentication.
-The masked dialog sends the password directly to OpenSSH. Transfusion does
-not save it. The GUI reuses a private SSH connection until you disconnect,
+The masked dialog sends the password directly to OpenSSH. The GUI reuses a private SSH connection until you disconnect,
 quit, or leave it idle for five minutes. After an idle timeout, the next
 operation prompts again. Keyboard-interactive challenges and MFA are unsupported.
 
@@ -31,7 +30,7 @@ Enter a host and optional port and folder, such as `files.example.com:8443/dav/t
 Use literal spaces and characters in paths. Enter your username separately
 or leave it blank for anonymous access. The masked password prompt appears
 when connecting with a username. The password stays in memory for that
-connection and saved servers prompt again.
+connection unless you opt to save it in your system keyring.
 
 FTP uses passive mode and supports MLSD or Unix-style listings. WebDAV uses
 Basic authentication and requires the direct collection address. Redirects
@@ -129,3 +128,10 @@ connection details, including SSH file paths or AWS profile names, in
 `~/.local/share/transfusion/servers.json` on Omarchy or
 `~/Library/Application Support/Transfusion/servers.json` on macOS. Passwords and
 private key contents stay out of this file. Docker has its own shortcut.
+
+Open a saved password-based server to remember its password. On macOS, check
+**Save password in Keychain** and confirm the filled password on future visits.
+On Omarchy, install **libsecret** and use a running Secret Service keyring.
+Choose **Save** after entering the password to sign in automatically next time.
+Without `secret-tool`, Transfusion continues to prompt. Remove the saved server
+to clear its password. To replace it on Omarchy, remove and save the server again.

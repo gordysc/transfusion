@@ -156,6 +156,9 @@ pub fn main() -> u8 {
                 request.options.socket = socket
                 request.options.askpass = askpass_path()?
                 request.options.prompt_env = prompt_environment()
+                if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
+                    request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                }
             }
             if request.options.password && classic_scheme(request.remote.split("://")[0]) && std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {
                 let input = std.sys.Stdio.read_all_bytes(65536)?
