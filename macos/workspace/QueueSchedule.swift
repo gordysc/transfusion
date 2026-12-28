@@ -74,6 +74,85 @@ extension QueueModel {
         }
     }
 
+    /// Deletes files that already passed their checks, many per command, and finishes each deleted change.
+    ///
+    /// A file that cannot be deleted is marked as failed and recorded, and the others continue. If a whole
+    /// command fails, the remaining files are left alone.
+    /// - Parameters:
+    ///   - verified: The changes whose targets are safe to delete.
+    ///   - anchor: Any target on the server. It supplies the connection for the whole command.
+    ///   - maxItems: The most files to delete in one command.
+    ///   - maxBytes: The most bytes of addresses to put in one command.
+    ///   - errors: Collects the failures. It is a class, so the caller sees what is added here.
+    /// - Throws: `Halt` when the user pauses or cancels. Every other error goes to `errors`.
+    func deleteVerified(
+        _ verified: [Change],
+        anchor: Place,
+        maxItems: Int,
+        maxBytes: Int,
+        errors: Failures
+    ) throws {
+        var cursor = 0
+        while cursor < verified.count {
+            try check()
+            // Take as many files as fit in one command line. The first file always goes in, even when
+            // it is over `maxBytes`, so the loop always moves on.
+            let start = cursor
+            var argBytes = 32
+            while cursor < verified.count && (cursor - start) < maxItems {
+                let itemBytes = verified[cursor].target.address.utf8.count + 2
+                if cursor > start && argBytes + itemBytes > maxBytes { break }
+                argBytes += itemBytes
+                cursor += 1
+            }
+            let chunk = Array(verified[start ..< cursor])
+            if chunk.count == 1 {
+                let c = chunk[0]
+                do {
+                    // `$0` is the closure's first argument: a function that registers the process, so that
+                    // `cancel()` can stop it.
+                    try runMonitored { try c.target.run(["remove-file", c.target.address], register: $0) }
+                    try check()
+                    try finish(c)
+                } catch {
+                    // Cancelling stops the process, which then reports a failure. Look for that before
+                    // blaming the file.
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    label(c, "Failed")
+                    errors.record(error)
+                }
+                continue
+            }
+            do {
+                // `runMonitored` returns nothing, so its closure hands the result back through `report`.
+                var report = BatchReport(completed: 0, failures: [])
+                try runMonitored { track in
+                    report = try anchor.runBatch(["remove-file"] + chunk.map(\.target.address), register: track)
+                }
+                if let halt = lock.withLock({ stop }) { throw halt }
+                var failedByIdx = [Int: String]()
+                for f in report.failures { failedByIdx[f.index] = f.message }
+                for (idx, c) in chunk.enumerated() {
+                    if let msg = failedByIdx[idx] {
+                        label(c, "Failed")
+                        errors.record(Problem(msg))
+                    } else {
+                        try finish(c)
+                    }
+                }
+            } catch let halt as Halt {
+                // `catch` clauses are tried in order. This one matches only a pause or cancel, and the
+                // plain `catch` below takes every other error.
+                throw halt
+            } catch {
+                if let halt = lock.withLock({ stop }) { throw halt }
+                for c in chunk { label(c, "Failed") }
+                errors.record(error)
+                break
+            }
+        }
+    }
+
     private func executeGroup(_ all: [Change]) throws {
         let sftpBatchAllowed = ProcessInfo.processInfo.environment["TF_SFTP_LEGACY"] != "1"
 

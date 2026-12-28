@@ -101,56 +101,7 @@ extension QueueModel {
         guard !verified.isEmpty else { return }
 
         // Step 2: delete only verified objects in <=1,000-key batches.
-        var cursor = 0
-        while cursor < verified.count {
-            try check()
-            let start = cursor
-            var argBytes = 32
-            while cursor < verified.count && (cursor - start) < 1000 {
-                let itemBytes = verified[cursor].target.address.utf8.count + 2
-                if cursor > start && argBytes + itemBytes > 200_000 { break }
-                argBytes += itemBytes
-                cursor += 1
-            }
-            let chunk = Array(verified[start ..< cursor])
-            if chunk.count == 1 {
-                let c = chunk[0]
-                do {
-                    try runMonitored { try c.target.run(["remove-file", c.target.address], register: $0) }
-                    try check()
-                    try finish(c)
-                } catch {
-                    if let halt = lock.withLock({ stop }) { throw halt }
-                    label(c, "Failed")
-                    errors.record(error)
-                }
-                continue
-            }
-            do {
-                var report = BatchReport(completed: 0, failures: [])
-                try runMonitored { track in
-                    report = try anchor.runBatch(["remove-file"] + chunk.map(\.target.address), register: track)
-                }
-                if let halt = lock.withLock({ stop }) { throw halt }
-                var failedByIdx = [Int: String]()
-                for f in report.failures { failedByIdx[f.index] = f.message }
-                for (idx, c) in chunk.enumerated() {
-                    if let msg = failedByIdx[idx] {
-                        label(c, "Failed")
-                        errors.record(Problem(msg))
-                    } else {
-                        try finish(c)
-                    }
-                }
-            } catch let halt as Halt {
-                throw halt
-            } catch {
-                if let halt = lock.withLock({ stop }) { throw halt }
-                for c in chunk { label(c, "Failed") }
-                errors.record(error)
-                break
-            }
-        }
+        try deleteVerified(verified, anchor: anchor, maxItems: 1000, maxBytes: 200_000, errors: errors)
     }
 
     func executeS3UploadBatch(_ items: [Change], errors: Failures) throws {

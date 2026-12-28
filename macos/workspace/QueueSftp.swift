@@ -93,56 +93,7 @@ extension QueueModel {
         guard !verified.isEmpty else { return }
 
         // Step 3: batch-remove verified SFTP files and attribute any partial failures accurately.
-        var dCursor = 0
-        while dCursor < verified.count {
-            try check()
-            let start = dCursor
-            var argBytes = 32
-            while dCursor < verified.count && (dCursor - start) < 200 {
-                let itemBytes = verified[dCursor].target.address.utf8.count + 2
-                if dCursor > start && argBytes + itemBytes > 128_000 { break }
-                argBytes += itemBytes
-                dCursor += 1
-            }
-            let chunk = Array(verified[start ..< dCursor])
-            if chunk.count == 1 {
-                let c = chunk[0]
-                do {
-                    try runMonitored { try c.target.run(["remove-file", c.target.address], register: $0) }
-                    try check()
-                    try finish(c)
-                } catch {
-                    if let halt = lock.withLock({ stop }) { throw halt }
-                    label(c, "Failed")
-                    errors.record(error)
-                }
-                continue
-            }
-            do {
-                var report = BatchReport(completed: 0, failures: [])
-                try runMonitored { track in
-                    report = try anchor.runBatch(["remove-file"] + chunk.map(\.target.address), register: track)
-                }
-                if let halt = lock.withLock({ stop }) { throw halt }
-                var failedByIdx = [Int: String]()
-                for f in report.failures { failedByIdx[f.index] = f.message }
-                for (idx, c) in chunk.enumerated() {
-                    if let msg = failedByIdx[idx] {
-                        label(c, "Failed")
-                        errors.record(Problem(msg))
-                    } else {
-                        try finish(c)
-                    }
-                }
-            } catch let halt as Halt {
-                throw halt
-            } catch {
-                if let halt = lock.withLock({ stop }) { throw halt }
-                for c in chunk { label(c, "Failed") }
-                errors.record(error)
-                break
-            }
-        }
+        try deleteVerified(verified, anchor: anchor, maxItems: 200, maxBytes: 128_000, errors: errors)
     }
 
     func isEligibleSftpUpload(_ c: Change) -> Bool {
