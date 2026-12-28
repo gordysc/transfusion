@@ -189,6 +189,138 @@ func smokeTest() throws {
     precondition(sample.timing(total: payload.count, elapsed: .seconds(2)).hasSuffix("2s left"))
     precondition(TransferProgress("Uploading").fraction(total: payload.count) == nil)
 
+    // Fast Place.check(): symlink rejection, case-collision detection, and stale-destination checks.
+    let checkDir = try local.child("check-tests")
+    try checkDir.makeFolder()
+    let existingFile = try checkDir.child("CaseFile.txt")
+    try Data("hello".utf8).write(to: existingFile.url)
+    let existingFP = try existingFile.fingerprint()
+    try existingFile.check(existingFP)
+    try checkDir.child("missing.txt").check(nil)
+    do { try checkDir.child("missing.txt").check(existingFP); fatalError("missing file accepted") } catch {}
+    do { try existingFile.check(nil); fatalError("existing file accepted for nil expected") } catch {}
+    do { try existingFile.check("wrong-digest"); fatalError("wrong digest accepted") } catch {}
+    let subFolder = try checkDir.child("SubFolder")
+    try subFolder.makeFolder()
+    do { try subFolder.check(nil); fatalError("folder accepted for nil") } catch {}
+    do { try subFolder.check(existingFP); fatalError("folder accepted for expected") } catch {}
+    let symTarget = try checkDir.child("sym-entry")
+    try fm.createSymbolicLink(atPath: symTarget.path, withDestinationPath: existingFile.path)
+    do { try symTarget.check(nil); fatalError("symlink accepted for nil") } catch {}
+    do { try symTarget.check(existingFP); fatalError("symlink accepted for expected") } catch {}
+    let symParent = try local.child("sym-parent")
+    try fm.createSymbolicLink(atPath: symParent.path, withDestinationPath: checkDir.path)
+    do {
+        try symParent.child("new.txt").check(nil)
+        fatalError("symlink parent accepted")
+    } catch {
+        precondition(error.localizedDescription.contains("symbolic link"))
+    }
+    let lowerPath = try checkDir.child("casefile.txt")
+    if fm.fileExists(atPath: lowerPath.path) {
+        do {
+            try lowerPath.check(nil)
+            fatalError("case collision accepted")
+        } catch {
+            precondition(error.localizedDescription.contains("case-insensitive"))
+        }
+        do {
+            try lowerPath.check(existingFP)
+            fatalError("case collision accepted with expected digest")
+        } catch {}
+    }
+
+    // Desk.droppedItems(): O(1) lstat preserves regular, folder, symlink, duplicate, and missing checks.
+    let dropped = try Desk.droppedItems(for: [existingFile.url, subFolder.url, symTarget.url])
+    precondition(dropped.count == 3)
+    precondition(!dropped[0].1.folder && !dropped[0].1.link && dropped[0].1.size == "5")
+    precondition(dropped[0].1.version?.hasPrefix("local:") == true)
+    precondition(dropped[1].1.folder && !dropped[1].1.link)
+    precondition(dropped[2].1.link)
+    do { _ = try Desk.droppedItems(for: [existingFile.url, existingFile.url]); fatalError("duplicate drop accepted") } catch {}
+    do { _ = try Desk.droppedItems(for: [checkDir.child("nope.txt").url]); fatalError("missing drop accepted") } catch {}
+
+    // WAL crash-recovery replay (completed ops, verified move copy, partial progress, and torn trailing line).
+    let walDir = root.appendingPathComponent("wal-recovery")
+    try privateFolder(walDir)
+    let walSrc = try local.child("wal-src"), walDst = try local.child("wal-dst")
+    try walSrc.makeFolder(); try walDst.makeFolder()
+    let wf1 = try walSrc.child("m1.txt"), wf2 = try walSrc.child("m2.txt")
+    try Data("move-one".utf8).write(to: wf1.url)
+    try Data("move-two".utf8).write(to: wf2.url)
+    let wt1 = try walDst.child("m1.txt")
+    let wh1 = try wf1.fingerprint(), wh2 = try wf2.fingerprint()
+    let walBatch = UUID()
+    let cCopy1 = Change(batch: walBatch, step: .copy, target: wt1, source: wf1, original: wh1, size: 8)
+    let cDelBad = Change(batch: walBatch, step: .delete, target: wf2, before: "stale-hash-forces-stop")
+    let cDel1 = Change(batch: walBatch, step: .delete, target: wf1, before: wh1, movedTo: wt1)
+    try JSONEncoder().encode(Checkpoint(pending: [cCopy1, cDelBad, cDel1]))
+        .write(to: walDir.appendingPathComponent("queue.json"))
+    // cCopy1 finishes (writing verified+finish to queue.journal), then cDelBad deterministically halts before cDel1.
+    do { try QueueModel(walDir).execute(); fatalError("expected mid-batch failure") } catch {}
+    let journalPath = walDir.appendingPathComponent("queue.journal")
+    precondition(fm.fileExists(atPath: journalPath.path))
+    // Simulate torn trailing write during crash.
+    let jfh = try FileHandle(forWritingTo: journalPath)
+    try jfh.seekToEnd()
+    try jfh.write(contentsOf: Data("{\"op\":\"f\",\"id\":\"torn-crash".utf8))
+    try jfh.close()
+    // Reopen queue: cCopy1 must be replayed as finished, cDel1 must have its verifiedCopy from WAL!
+    let walRecovered = try QueueModel(walDir)
+    precondition(walRecovered.paused)
+    precondition(walRecovered.rows.count == 2)
+    precondition(!walRecovered.rows.contains(where: { $0.id == cCopy1.id }))
+    let wt1Stamp = try wt1.fingerprint()
+    precondition(walRecovered.rows.first(where: { $0.id == cDel1.id })?.verifiedCopy == wt1Stamp)
+    // Fix cDelBad's expected hash and finish recovery cleanly (including verified move deletion of wf1).
+    let fixedRows = walRecovered.rows.map { row -> Change in
+        var r = row
+        if r.id == cDelBad.id { r.before = wh2 }
+        return r
+    }
+    try JSONEncoder().encode(Checkpoint(pending: fixedRows))
+        .write(to: walDir.appendingPathComponent("queue.json"))
+    try QueueModel(walDir).execute()
+    precondition(!fm.fileExists(atPath: wf1.path) && !fm.fileExists(atPath: wf2.path))
+    let wt1After = try wt1.fingerprint()
+    precondition(wt1After == wt1Stamp)
+
+    // Resume correctness when saved partial is corrupted (must restart from 0 and verify exact output).
+    let corruptOut = try local.child("corrupt-resumed")
+    let corruptDir = root.appendingPathComponent("corrupt-resume-q")
+    let corruptChange = try Change(step: .copy, target: corruptOut, source: large, original: large.fingerprint(), size: payload.count)
+    let corruptPart = corruptDir.appendingPathComponent(corruptChange.id.uuidString).appendingPathComponent("partial")
+    try privateFolder(corruptPart.deletingLastPathComponent())
+    try Data(repeating: 99, count: chunk).write(to: corruptPart)
+    try JSONEncoder().encode(Checkpoint(pending: [corruptChange], partial: [corruptChange.id.uuidString: "invalid-stamp"]))
+        .write(to: corruptDir.appendingPathComponent("queue.json"))
+    try QueueModel(corruptDir).execute()
+    let corruptData = try Data(contentsOf: corruptOut.url)
+    precondition(corruptData == payload)
+
+    // 500-file local copy latency regression check.
+    let perfSrc = try local.child("perf-src"), perfDst = try local.child("perf-dst")
+    try perfSrc.makeFolder(); try perfDst.makeFolder()
+    let kb1 = Data(repeating: 0x5A, count: 1024)
+    for i in 0 ..< 500 {
+        let p = try perfSrc.child(String(format: "p_%04d.txt", i)).path
+        let fd = Darwin.open(p, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        precondition(fd >= 0)
+        _ = kb1.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, $0.count) }
+        Darwin.close(fd)
+    }
+    let perfStart = ContinuousClock.now
+    let perfPlan = try Plan.build(perfSrc, perfDst, items: perfSrc.list(sorted: false), mode: "Copy")
+    let perfQ = root.appendingPathComponent("perf-q")
+    try privateFolder(perfQ)
+    try JSONEncoder().encode(Checkpoint(pending: perfPlan.changes))
+        .write(to: perfQ.appendingPathComponent("queue.json"))
+    try QueueModel(perfQ).execute()
+    let perfElapsed = perfStart.duration(to: .now)
+    let perfCount = try perfDst.list(sorted: false).count
+    precondition(perfCount == 500)
+    precondition(perfElapsed < .seconds(5), "500-file copy took too long: \(perfElapsed)")
+
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()
     if checkout

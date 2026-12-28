@@ -276,18 +276,30 @@ final class Desk: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
+    static func droppedItems(for urls: [URL]) throws -> [(Place, Item)] {
+        var names = Set<String>()
+        var result = [(Place, Item)]()
+        result.reserveCapacity(urls.count)
+        for url in urls {
+            guard url.isFileURL else { throw Problem("Invalid or duplicate Finder selection.") }
+            let name = url.lastPathComponent
+            let src = Place(path: url.deletingLastPathComponent().path)
+            guard names.insert(name).inserted,
+                  let item = try src.localItem(named: name)
+            else { throw Problem("Invalid or duplicate Finder selection.") }
+            result.append((src, item))
+        }
+        return result
+    }
+
     func drop(_ urls: [URL], to dest: Place) {
         guard !dest.local else { return }
         perform("Checking Finder items…", {
             var p = Plan(title: "Import from Finder")
-            let existing = try dest.list()
-            var names = Set<String>()
-            for url in urls {
-                let src = Place(path: url.deletingLastPathComponent().path)
-                guard url.isFileURL, names.insert(url.lastPathComponent).inserted,
-                      let item = try src.list().first(where: { $0.name == url.lastPathComponent })
-                else { throw Problem("Invalid or duplicate Finder selection.") }
-                try p.compare(src, dest, items: [item], existing: existing)
+            let existing = try dest.list(sorted: false)
+            let existingByName = Dictionary(grouping: existing, by: \.name)
+            for (src, item) in try Self.droppedItems(for: urls) {
+                try p.compare(src, dest, items: [item], existing: existing, existingByName: existingByName)
             }
             return p
         }, submitCopy)
