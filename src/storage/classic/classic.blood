@@ -15,11 +15,6 @@ priv fn protocol_name(scheme: str) -> str {
     }
 }
 
-priv fn remote_start(url: str) -> u64 {
-    let start = (url.find("://") ?? 0) + 3
-    url.find_from("/", start) ?? url.len()
-}
-
 priv struct ClassicAddress { user: str, host: str, port: str, path: str }
 
 priv fn classic_address(address: str) -> ClassicAddress fails { Invalid } {

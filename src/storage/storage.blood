@@ -47,7 +47,36 @@ priv enum Operation {
     Batch { steps: Vec<BatchStep>, stop_on_error: bool },
 }
 
-priv struct TransferError { message: str }
+// The S3 and rclone adapters both read these.
+priv struct S3Options {
+    provider: str = "",
+    account: str = "",
+    project: str = "",
+    home: str = "",
+    rclone_config: str = "",
+    rcd_idle_secs: u64 = 120u64,
+    rclone_extra_env: bool = false,
+    profile: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
+    rustfs: bool = false,
+    socket: str = "",
+    no_daemon: bool = false,
+    daemon_idle_secs: u64 = 300u64,
+    env: S3Env = S3Env {},
+}
+
+priv struct Request {
+    drive_auth: str = "",
+    secret: str = "",
+    env_password: Option<str> = .None,
+    ca_file: str = "",
+    no_daemon: bool = false,
+    remote: str,
+    operation: Operation,
+    options: SftpOptions,
+    s3: S3Options = S3Options {},
+}
 
 /// The adapter owns address parsing, authentication and file streaming.
 priv service Storage {

@@ -1,49 +1,5 @@
 namespace transfusion
 
-priv struct Endpoint { target: str, port: str, path: str, loopback: bool }
-
-priv fn endpoint(address: str) -> Endpoint fails { Invalid } {
-    let slash = address.find("/") ?? address.len()
-    let parts = address[0..slash].clone().split(":")
-    let target = parts[0]
-    let names = target.split("@")
-    if names.len() > 2 || parts.len() > 2 {
-        fail Invalid { message: "Expected [user@]host[:port] without a password" }
-    }
-    for name in names {
-        if name.is_empty() || name.starts_with("-") {
-            fail Invalid { message: "Missing or invalid user or host" }
-        }
-        for c in name.chars() {
-            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-                fail Invalid { message: "Invalid user or host. Use an SSH alias for complex addresses" }
-            }
-        }
-    }
-    let port = ""
-    if parts.len() == 2 {
-        let n = std.num.parse_u64(parts[1]) ?? 0
-        if n == 0 || n > 65535 { fail Invalid { message: "Port must be between 1 and 65535" } }
-        port = "$n"
-    }
-    let path = address[slash..address.len()].clone()
-    if path.is_empty() || path == "/~" { path = "." }
-    if path.starts_with("/~/") { path = ".${path[2..path.len()]}" }
-    let host = names[names.len() - 1]
-    let loopback = host == "localhost" || host == "127.0.0.1"
-    Endpoint { target: target.clone(), port, path, loopback }
-}
-
-priv fn literal(path: str) -> str fails { Invalid } {
-    if path.is_empty() { fail Invalid { message: "Empty file path" } }
-    for c in path.chars() {
-        if c < 32 || c == 127 { fail Invalid { message: "Control characters in file path" } }
-    }
-    let prefix = if path.starts_with("-") || path.starts_with("~") { "./" } else { "" }
-    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
-    "\"$prefix$escaped\""
-}
-
 priv struct SftpFile { parent: str, leaf: str }
 
 priv fn has_sftp_glob(path: str) -> bool {

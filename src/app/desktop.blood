@@ -320,18 +320,6 @@ priv fn local_pane(path: str) -> Pane needs { std.sys.Fs } fails { std.sys.IoErr
     pane
 }
 
-priv fn child_path(base: str, name: str) -> str {
-    if base.ends_with("/") { "$base$name" } else { "$base/$name" }
-}
-
-priv fn remote_parent(path: str) -> str {
-    let slash = remote_start(path)
-    if slash == path.len() { return "$path/" }
-    if path.starts_with("sftp://") && path.ends_with("/~") { return "${path[0..slash]}/" }
-    let parent = std.path.parent(path) ?? ""
-    if parent.len() <= slash { "${path[0..slash]}/" } else { parent }
-}
-
 priv fn connection_options(s: Desktop, url: str) -> SftpOptions {
     let options = s.options.clone()
     if options.password { saved_prompt(s, mut options) }

@@ -6,6 +6,9 @@ priv fn drive_scheme(name: str) -> bool {
     name == "dropbox" || name == "gdrive" || name == "onedrive" || name == "business" || name == "box"
 }
 
+// Every scheme that rclone serves.
+priv fn cloud_scheme(name: str) -> bool { drive_scheme(name) || name == "azure" || name == "swift" || name == "rackspace" }
+
 priv fn drive_backend(scheme: str) -> str {
     if scheme == "gdrive" { "drive" }
     else if scheme == "business" { "onedrive" }

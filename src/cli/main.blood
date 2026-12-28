@@ -43,20 +43,6 @@ priv fn usage() -> str {
     """
 }
 
-priv struct Invalid { message: str }
-
-priv struct Request {
-    drive_auth: str = "",
-    secret: str = "",
-    env_password: Option<str> = .None,
-    ca_file: str = "",
-    no_daemon: bool = false,
-    remote: str,
-    operation: Operation,
-    options: SftpOptions,
-    s3: S3Options = S3Options {},
-}
-
 priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     let options = SftpOptions {}
     let s3 = S3Options {}

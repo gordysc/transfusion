@@ -170,14 +170,6 @@ priv fn readable_size(size: str) -> str {
 // Accept only the exact loopback address written by docker/setup-sftp.sh.
 priv struct DevServer { host: str = "", dir: str = "" }
 
-priv fn checkout(executable: str) -> str {
-    let root = std.path.parent(executable) ?? ""
-    if root.ends_with("/Contents/MacOS") {
-        for _i in 0..3 { root = std.path.parent(root) ?? "" }
-    }
-    root
-}
-
 priv fn dev_server(executable: str) -> DevServer needs { std.sys.Fs } {
     let dir = "${checkout(executable)}/.dev/sftp"
     let hosts = std.sys.Fs.read_text("$dir/known_hosts") ?? ""

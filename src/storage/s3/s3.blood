@@ -1,38 +1,5 @@
 namespace transfusion
 
-priv struct S3Options {
-    provider: str = "",
-    account: str = "",
-    project: str = "",
-    home: str = "",
-    rclone_config: str = "",
-    rcd_idle_secs: u64 = 120u64,
-    rclone_extra_env: bool = false,
-    profile: str = "",
-    aws_region: str = "",
-    endpoint_url: str = "",
-    rustfs: bool = false,
-    socket: str = "",
-    no_daemon: bool = false,
-    daemon_idle_secs: u64 = 300u64,
-    env: S3Env = S3Env {},
-}
-
-priv struct ObjectPath { bucket: str, key: str }
-
-priv fn check_key(key: str) fails { Invalid } {
-    if key.is_empty() { return }
-    let clean = if key.ends_with("/") { key[0..key.len() - 1].clone() } else { key.clone() }
-    for part in clean.split("/") {
-        if part == "." || part == ".." || part.is_empty() {
-            fail Invalid { message: "Cannot map this S3 key to a safe file path." }
-        }
-    }
-    for c in key.chars() {
-        if c < 32 || c == 127 || c == '\\' { fail Invalid { message: "Unsupported character in S3 key." } }
-    }
-}
-
 priv fn object_path(address: str) -> ObjectPath fails { Invalid } {
     let slash = address.find("/") ?? address.len()
     let bucket = address[0..slash].clone()
@@ -197,11 +164,6 @@ priv fn object_tree_listing(objects: Objects, base: str) -> Response fails { Inv
     }
     order(mut items)
     Response { items }
-}
-
-priv fn local_operand(local: str) -> str fails { Invalid } {
-    if local.is_empty() { fail Invalid { message: "Enter a local path." } }
-    if local.starts_with("/") { local.clone() } else { "./$local" }
 }
 
 priv fn fold_case(s: str) -> str {

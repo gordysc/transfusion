@@ -1,0 +1,5 @@
+namespace transfusion
+
+priv struct Invalid { message: str }
+
+priv struct TransferError { message: str }
