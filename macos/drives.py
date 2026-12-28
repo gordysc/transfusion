@@ -1,4 +1,5 @@
 """Transfusion-owned OAuth profiles and ID-aware rclone operations."""
+import base64
 import collections
 import concurrent.futures
 import configparser
@@ -10,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 
 BACKENDS = {"dropbox": "dropbox", "gdrive": "drive", "box": "box",
             "onedrive": "onedrive", "business": "onedrive"}
@@ -90,6 +92,32 @@ class Drive:
             expected = "personal" if self.scheme == "onedrive" else "business"
             if config["account"].get("drive_type") != expected or not config["account"].get("drive_id"):
                 fail("Wrong Microsoft drive. Choose OneDrive for personal or OneDrive for Business for work or school.")
+
+    def shutdown_rcd(self):
+        session_file = self.directory / "rcd.json"
+        activity_file = self.directory / "rcd.activity"
+        try:
+            data = json.loads(session_file.read_text())
+        except (OSError, ValueError):
+            session_file.unlink(missing_ok=True)
+            activity_file.unlink(missing_ok=True)
+            return
+        session_file.unlink(missing_ok=True)
+        activity_file.unlink(missing_ok=True)
+        port = data.get("port")
+        user = data.get("user", "")
+        password = data.get("pass", "")
+        if isinstance(port, int) and 0 < port <= 65535 and user and password:
+            token = base64.b64encode(f"{user}:{password}".encode()).decode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/core/quit",
+                data=b"{}",
+                headers={"Authorization": "Basic " + token, "Content-Type": "application/json"},
+            )
+            try:
+                urllib.request.urlopen(req, timeout=1).close()
+            except OSError:
+                pass
 
     def authorize(self):
         # A cancelled sign-in must leave the previous credentials untouched.
@@ -367,13 +395,17 @@ def main():
     parts = path.rstrip("/").split("/") if path else []
     for part in parts:
         valid_name(part)
+    is_auth = action in ("signin", "signout")
     with (drive.directory / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Hold LOCK_EX only during signin/signout so concurrent fallback ops never serialize.
+        fcntl.flock(lock, fcntl.LOCK_EX if is_auth else fcntl.LOCK_SH)
         if action == "signout":
+            drive.shutdown_rcd()
             for file in (drive.config, drive.config.with_suffix(".conf.old")):
                 file.unlink(missing_ok=True)
             return
         if action == "signin":
+            drive.shutdown_rcd()
             drive.authorize()
             return
         drive.verify(drive.config)

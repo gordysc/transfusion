@@ -1,11 +1,15 @@
 """Exercise the compiled client with real AWS CLI and rclone processes, no cloud accounts."""
+import concurrent.futures
 import hashlib
 import json
 import os
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -114,6 +118,7 @@ type = azureblob
 sas_url = http://127.0.0.1:10000/devstoreaccount1/files?sig=invalid&sp=rl&sv=2021-04-10&sr=c&se=2099-01-01
 """)
     if mode in ("all", "swift"):
+        env["TF_RCD_IDLE_SECONDS"] = "2"
         for scheme in ("swift", "rackspace"):
             flags = ["--profile", "demo", "--region", "DFW"]
             if scheme == "swift":
@@ -122,6 +127,45 @@ sas_url = http://127.0.0.1:10000/devstoreaccount1/files?sig=invalid&sp=rl&sv=202
             transfer(flags, scheme + "://files")
             client(flags, "ls", scheme + "://denied", denied=True)
             print(scheme, "passed", flush=True)
+        # Verify persistent rclone rcd session security (0600), concurrency, crash recovery, and idle exit.
+        rcd_files = list(tmp.rglob("rcd.json"))
+        assert len(rcd_files) == 1, rcd_files
+        session_file = rcd_files[0]
+        assert (stat.S_IMODE(session_file.stat().st_mode) & 0o077) == 0, oct(session_file.stat().st_mode)
+        assert (stat.S_IMODE(session_file.parent.stat().st_mode) & 0o077) == 0, oct(session_file.parent.stat().st_mode)
+        first_session = json.loads(session_file.read_text())
+        first_pid = first_session["pid"]
+        # Concurrent requests must succeed cleanly over the same persistent rcd PID.
+        swift_flags = ["--profile", "demo", "--region", "DFW", "--project", "team"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(client, swift_flags, "entries", "swift://files"),
+                pool.submit(client, swift_flags, "entries", "swift://files/nested"),
+                pool.submit(client, swift_flags, "version-of", "swift://files/nested/snow ☃.bin"),
+                pool.submit(client, swift_flags, "ls", "swift://files"),
+            ]
+            for f in futs:
+                f.result()
+        assert json.loads(session_file.read_text())["pid"] == first_pid
+        # Kill rclone rcd mid-session and verify transparent automatic restart with zero errors.
+        os.kill(first_pid, signal.SIGKILL)
+        time.sleep(0.1)
+        assert b"nested/" in client(swift_flags, "ls", "swift://files")
+        restarted_pid = json.loads(session_file.read_text())["pid"]
+        assert restarted_pid != first_pid
+        # Wait past TF_RCD_IDLE_SECONDS=2 and verify auto-exit with zero leaked rclone rcd process.
+        deadline = time.monotonic() + 8.0
+        exited = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(restarted_pid, 0)
+            except ProcessLookupError:
+                exited = True
+                break
+            time.sleep(0.2)
+        assert exited, f"rclone rcd pid {restarted_pid} leaked after idle timeout"
+        assert not session_file.exists(), "rcd.json was not cleaned up after idle exit"
+        print("rcd lifecycle passed", flush=True)
     if mode in ("all", "azure"):
         subprocess.run(["rclone", "mkdir", "az:files"], env=env, check=True)
         transfer(["--profile", "az"], "azure://files")

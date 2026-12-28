@@ -73,6 +73,8 @@ priv struct Desktop {
     create_local: bool = false,
     home: str = "",
     rclone_config: str = "",
+    rcd_idle_secs: u64 = 120u64,
+    rclone_extra_env: bool = false,
     dev: DevServer = DevServer {},
     shortcut: bool = false,
     batch: Batch = Batch {},
@@ -96,7 +98,7 @@ priv struct Desktop {
 
 priv struct Reply { secret: str = "", data: Response = Response {}, error: str = "" }
 
-priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs } {
+priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     try {
         if job.operation is .Manage { kind, value } {
             if kind == .Rename || kind == .Move || kind == .Duplicate { check_destination(job, value)? }
@@ -145,7 +147,7 @@ priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
     }
 }
 
-priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
+priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     loop {
         let job = input.recv() catch { std.sync.ChannelClosed {} => return }
         let _ = output.try_send(run_job(job))
@@ -218,6 +220,8 @@ priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> R
         if cloud_scheme(s3.provider) { s3.provider = "" }
         s3.home = s.home.clone()
         s3.rclone_config = s.rclone_config.clone()
+        s3.rcd_idle_secs = s.rcd_idle_secs
+        s3.rclone_extra_env = s.rclone_extra_env
         return Request { remote: remote.clone(), operation, options: SftpOptions {}, s3 }
     }
     if !s.scheme.is_empty() {
@@ -693,16 +697,18 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
     }
 }
 
-priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, Dock, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, Dock, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let rclone_config = rclone_config_env()
+    let rcd_idle_secs = rcd_idle_seconds()
+    let rclone_extra_env = cloud_has_extra_rclone_env()
     let executable = std.sys.Process.self_path() ?? ""
     let dev = dev_server(executable)
     let initial = local_pane(home) ?? Pane { path: home.clone() }
     let directory = session_directory() ?? ""
     defer close_session_directory(directory)
     let options = SftpOptions { askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
-    let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
+    let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, rcd_idle_secs, rclone_extra_env, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
     }
@@ -795,9 +801,17 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         }
                         if event is .RustDev { s.rustfs = rustfs_endpoint(executable) }
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
-                        if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 {
-                            close_session(s.active_socket)
-                            s.active_socket = ""
+                        if event is .Disconnect {
+                            if s.scheme.is_empty() && !s.use_s3 {
+                                close_session(s.active_socket)
+                                s.active_socket = ""
+                            } else if s.use_s3 && drive_scheme(s.aws_options.provider) && !s.home.is_empty() {
+                                let label = s.bucket.trim()
+                                let prefix = "${s.aws_options.provider}://"
+                                let stripped = if label.starts_with(prefix) { label[prefix.len()..label.len()].clone() } else { label.clone() }
+                                let acct = stripped.split("/")[0].clone()
+                                if drive_valid_account(acct) { rcd_shutdown(drive_directory(s.home, s.aws_options.provider, acct)) }
+                            }
                         }
                         act(mut s, event)?
                         if (event is .Manage { .. } && !editing_permissions(s)) || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {

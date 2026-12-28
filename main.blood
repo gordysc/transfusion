@@ -188,6 +188,9 @@ pub fn main() -> u8 {
                 }
                 return provide { ui.WindowHost, Dock, std.tasks.PoolTasks } { desktop(!args.is_empty(), !args.is_empty() && args[0] == "--rustfs") }
             }
+            if args.len() == 2 && args[0] == "--rcd-supervisor" {
+                return run_rcd_supervisor(args[1])
+            }
             if args[0] == "--help" || args[0] == "-h" {
                 std.sys.Stdio.write_out("${usage()}\n")?
                 return 0
@@ -195,6 +198,8 @@ pub fn main() -> u8 {
             let request = parse(args)?
             request.s3.home = std.sys.Env.var("HOME") ?? ""
             request.s3.rclone_config = rclone_config_env()
+            request.s3.rcd_idle_secs = rcd_idle_seconds()
+            request.s3.rclone_extra_env = cloud_has_extra_rclone_env()
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
             if request.remote.starts_with("sftp://") && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 if !socket.is_empty() {

@@ -1,0 +1,974 @@
+namespace transfusion
+
+// Persistent rclone rcd session manager and keep-alive loopback HTTP/1.1 RPC client.
+// Eliminates per-operation Python + rclone cold starts and global LOCK_EX serialization
+// while keeping OAuth token refreshes safely serialized inside one rclone rcd per account.
+
+@derive(std.Json)
+priv struct RcdSession {
+    pid: u64,
+    supervisor_pid: u64,
+    port: u64,
+    user: str,
+    pass: str,
+    config_path: str,
+    config_mtime_ns: i64,
+    config_size: u64,
+    rclone_bin: str,
+}
+
+@derive(std.Json)
+priv struct RcdSpec {
+    rclone_bin: str,
+    config_path: str,
+    session_dir: str,
+    user: str,
+    pass: str,
+    strip_rclone_env: bool,
+    idle_secs: u64,
+    config_mtime_ns: i64,
+    config_size: u64,
+}
+
+priv struct RcdConfig {
+    session_dir: str,
+    config_path: str,
+    rclone_bin: str,
+    strip_rclone_env: bool,
+    idle_secs: u64 = 120u64,
+}
+
+@derive(std.Json, Copy)
+priv struct RcdListOpt {
+    noMimeType: bool = true,
+    noModTime: bool = false,
+    recurse: bool = false,
+}
+
+@derive(std.Json)
+priv struct RcdListReq {
+    fs: str,
+    remote: str,
+    opt: RcdListOpt,
+}
+
+@derive(std.Json, Copy)
+priv struct RcdStatOpt {
+    noMimeType: bool = true,
+}
+
+@derive(std.Json)
+priv struct RcdStatReq {
+    fs: str,
+    remote: str,
+    opt: RcdStatOpt,
+}
+
+@derive(std.Json)
+priv struct RcdPathReq {
+    fs: str,
+    remote: str,
+}
+
+@derive(std.Json, Copy)
+priv struct RcdCopyConfig {
+    IgnoreTimes: bool = false,
+    Immutable: bool = false,
+    Transfers: u64 = 8,
+    Checkers: u64 = 8,
+}
+
+@derive(std.Json)
+priv struct RcdCopyFileReq {
+    srcFs: str,
+    srcRemote: str,
+    dstFs: str,
+    dstRemote: str,
+    _config: RcdCopyConfig,
+}
+
+@derive(std.Json)
+priv struct RcdSyncCopyReq {
+    srcFs: str,
+    dstFs: str,
+    createEmptySrcDirs: bool,
+    _config: RcdCopyConfig,
+}
+
+@derive(std.Json)
+priv struct RcdBackendCmdReq {
+    command: str,
+    fs: str,
+    arg: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RcdItem {
+    Path: str = "",
+    Name: str = "",
+    Size: i64 = 0,
+    ModTime: str = "",
+    IsDir: bool = false,
+    ID: str = "",
+}
+
+@derive(std.Json)
+priv struct RcdListResp {
+    list: Option<Vec<RcdItem>> = .None,
+}
+
+@derive(std.Json)
+priv struct RcdStatResp {
+    item: Option<RcdItem> = .None,
+}
+
+@derive(std.Json)
+priv struct RcdErrorResp {
+    error: str = "",
+    status: i64 = 0,
+}
+
+priv enum RcdCallResult {
+    Ok { body: str },
+    RemoteError { status: u16, message: str },
+    Unavailable,
+}
+
+priv struct RcdHttpResponse {
+    status: u16,
+    body: str,
+    close: bool,
+}
+
+priv struct RcdClient {
+    cfg: RcdConfig,
+    session: Option<RcdSession> = .None,
+    auth_header: str = "",
+    fd: Option<std.os.Fd> = .None,
+    restarted: bool = false,
+}
+
+priv fn rcd_session_file(dir: str) -> str { "$dir/rcd.json" }
+priv fn rcd_lock_file(dir: str) -> str { "$dir/rcd.lock" }
+priv fn rcd_activity_file(dir: str) -> str { "$dir/rcd.activity" }
+priv fn rcd_err_file(dir: str) -> str { "$dir/rcd.err" }
+
+priv fn rcd_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { (48u8 + n) } else { (87u8 + n) }
+}
+
+priv fn rcd_hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(rcd_hex_nibble(b >> 4u8))
+        out.push_byte(rcd_hex_nibble(b & 15u8))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rcd_random_hex(n_bytes: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n_bytes) catch {
+        std.os.Errno { .. } => return "",
+    }
+    rcd_hex_encode(raw)
+}
+
+@overflow(wrap)
+priv fn rcd_hash_hex(text: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let raw: [u8] = text
+    for b in raw {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    while true {
+        let nib = ((h >> shift) & 15u64).to_u8()
+        out.push_byte(rcd_hex_nibble(nib))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn rcd_base64_char(v: u8) -> u8 {
+    if v < 26u8 { 65u8 + v }
+    else if v < 52u8 { 71u8 + v }
+    else if v < 62u8 { v - 4u8 }
+    else if v == 62u8 { 43u8 }
+    else { 47u8 }
+}
+
+priv fn rcd_base64_encode(text: str) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = b[i]
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { b[i + 1] } else { 0u8 }
+        let b2 = if has2 { b[i + 2] } else { 0u8 }
+        out.push_byte(rcd_base64_char(b0 >> 2u8))
+        out.push_byte(rcd_base64_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        if has1 {
+            out.push_byte(rcd_base64_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8)))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(rcd_base64_char(b2 & 63u8))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+priv fn rcd_remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_unlock_quiet(fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, .Unlock) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_close_exit_quiet(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_make_dir_all_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_ensure_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(dir)) is .Ok(st) {
+        return st.kind == .Dir
+    }
+    if (try std.path.parent(dir)) is .Ok(parent) && !parent.is_empty() && parent != dir {
+        rcd_make_dir_all_quiet(parent)
+    }
+    let res = try std.sys.Fs.create_dir_mode(dir, 0o700u32)
+    if res.is_ok() { return true }
+    if (try std.sys.Fs.stat(dir)) is .Ok(st) { return st.kind == .Dir }
+    false
+}
+
+priv fn rcd_write_private_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let suffix = rcd_random_hex(6)
+    let tmp = "$path.tmp.${std.sys.Process.pid()}.$suffix"
+    let ok = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreateTrunc, 0o600u32)?
+        let wrote = try std.sys.Fs.write_all(fd, content)
+        rcd_close_fd_quiet(move fd)
+        if wrote.is_err() {
+            rcd_remove_quiet(tmp)
+            return false
+        }
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            rcd_remove_quiet(tmp)
+            false
+        },
+    }
+    ok
+}
+
+priv fn rcd_read_session(dir: str) -> Option<RcdSession> needs { std.sys.Fs } {
+    let dir_st = try std.sys.Fs.stat(dir)
+    let .Ok(dir_meta) = dir_st else { return .None }
+    if dir_meta.kind != .Dir { return .None }
+    let path = rcd_session_file(dir)
+    let st = try std.sys.Fs.stat(path)
+    let .Ok(meta) = st else { return .None }
+    if meta.kind != .File { return .None }
+    // Enforce 0600 permissions on POSIX filesystems.
+    if meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 { return .None }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    let session = std.json.decode<RcdSession>(raw) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if session.port == 0 || session.port > 65535 || session.user.is_empty() || session.pass.is_empty() {
+        return .None
+    }
+    .Some(session)
+}
+
+priv fn rcd_config_stamp(config_path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(config_path)
+    let .Ok(meta) = st else { return .None }
+    if meta.kind != .File { return .None }
+    .Some((meta.modified.ns, meta.len))
+}
+
+priv fn rcd_session_matches(session: RcdSession, cfg: RcdConfig, mtime_ns: i64, size: u64) -> bool {
+    session.config_path == cfg.config_path &&
+        session.config_mtime_ns == mtime_ns &&
+        session.config_size == size &&
+        session.rclone_bin == cfg.rclone_bin
+}
+
+priv fn rcd_idle_seconds() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("TF_RCD_IDLE_SECONDS") ?? ""
+    if raw.is_empty() { return 120u64 }
+    let parsed = std.num.parse_u64(raw.trim()) ?? 120u64
+    std.num.clamp(parsed, 2u64, 3600u64)
+}
+
+priv fn rcd_touch_activity(dir: str) needs { std.sys.Fs } {
+    let path = rcd_activity_file(dir)
+    std.sys.Fs.set_times(path, .Now, .Now) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn rcd_find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 || start + nlen > hlen { return .None }
+    let i = start
+    while i + nlen <= hlen {
+        let j: u64 = 0
+        let matched = true
+        while j < nlen {
+            if hay[i + j] != needle[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn rcd_parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let semi = trimmed.find(";") ?? trimmed.len()
+    let hex = trimmed[0..semi].trim()
+    if hex.is_empty() { return .None }
+    let raw: [u8] = hex
+    let acc: u64 = 0
+    for b in raw {
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else { return .None }
+        if acc > (std.u64.MAX >> 4) { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn rcd_ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for byte in b { out.push_byte(std.text.ascii_lower(byte)) }
+    out.to_str() ?? s.clone()
+}
+
+priv fn rcd_read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, target_len: u64) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while buf.len() < target_len {
+        chunk.clear()
+        let need = std.num.min(target_len - buf.len(), 65536u64)
+        let got = std.sys.Net.recv_upto(fd, mut chunk, need) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if got == 0 { return false }
+        buf.push_bytes(chunk)
+    }
+    true
+}
+
+priv fn rcd_read_chunked(fd: std.os.Fd, initial: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.with_capacity(initial.len() + 4096)
+    raw.push_bytes(initial)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(65536)
+    let pos: u64 = 0
+    let crlf: [u8] = "\r\n"
+    while true {
+        let line_end: u64 = 0
+        while true {
+            if rcd_find_bytes(raw, crlf, pos) is .Some(idx) {
+                line_end = idx
+                break
+            }
+            tmp.clear()
+            let got = std.sys.Net.recv_upto(fd, mut tmp, 65536u64) catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            if got == 0 { return .None }
+            raw.push_bytes(tmp)
+        }
+        let line_slice = std.bytes.Bytes.with_capacity(line_end - pos)
+        line_slice.push_bytes(raw.view_of()[pos..line_end])
+        let line_str = line_slice.to_str() catch { std.Malformed { .. } => return .None }
+        let .Some(chunk_len) = rcd_parse_hex_u64(line_str) else { return .None }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            // Read trailing CRLF (or trailer headers ending in CRLF).
+            while raw.len() < pos + 2 {
+                tmp.clear()
+                let got = std.sys.Net.recv_upto(fd, mut tmp, 4096u64) catch {
+                    std.sys.IoError { .. } => return .None,
+                }
+                if got == 0 { break }
+                raw.push_bytes(tmp)
+            }
+            return .Some(move out)
+        }
+        let need_end = pos + chunk_len + 2
+        if !rcd_read_exact(fd, mut raw, need_end) { return .None }
+        out.push_bytes(raw.view_of()[pos..pos + chunk_len])
+        pos = need_end
+    }
+    .None
+}
+
+priv fn rcd_http_exchange(fd: std.os.Fd, port: u16, auth_header: str, endpoint: str, body: str, keep_alive: bool) -> Option<RcdHttpResponse> needs { std.sys.Net, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let req = std.bytes.Bytes.with_capacity(256 + body.len())
+    req.push_str("POST /")
+    req.push_str(endpoint)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nAuthorization: Basic ")
+    req.push_str(auth_header)
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: ")
+    req.push_str(conn)
+    req.push_str("\r\n\r\n")
+    req.push_str(body)
+
+    let sent = try std.sys.Net.send(fd, req)
+    if sent.is_err() { return .None }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(16384)
+    let sep: [u8] = "\r\n\r\n"
+    let header_end: u64 = 0
+    let found_headers = false
+    while !found_headers {
+        if rcd_find_bytes(raw, sep, 0) is .Some(idx) {
+            header_end = idx
+            found_headers = true
+            break
+        }
+        if raw.len() > 65536 { return .None }
+        tmp.clear()
+        let got = std.sys.Net.recv_upto(fd, mut tmp, 16384u64) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0 { return .None }
+        raw.push_bytes(tmp)
+    }
+
+    let hdr_bytes = std.bytes.Bytes.with_capacity(header_end)
+    hdr_bytes.push_bytes(raw.view_of()[0..header_end])
+    let hdr_text = hdr_bytes.to_str() catch { std.Malformed { .. } => return .None }
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 { return .None }
+    let status_u64 = std.num.parse_u64(status_parts[1]) ?? 0u64
+    if status_u64 == 0 || status_u64 > 999 { return .None }
+    let status = status_u64.to_u16()
+
+    let content_len: Option<u64> = .None
+    let chunked = false
+    let close_conn = !keep_alive
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li]
+        let colon = line.find(":") ?? line.len()
+        if colon < line.len() {
+            let key = rcd_ascii_lower_str(line[0..colon].trim())
+            let val = line[colon + 1..line.len()].trim()
+            if key == "content-length" {
+                let parsed_len: Option<u64> = try std.num.parse_u64(val)
+                if parsed_len is .Some(v) { content_len = .Some(v) }
+            } else if key == "transfer-encoding" {
+                if rcd_ascii_lower_str(val).contains("chunked") { chunked = true }
+            } else if key == "connection" {
+                if rcd_ascii_lower_str(val).contains("close") { close_conn = true }
+            }
+        }
+        li += 1
+    }
+
+    let body_start = header_end + 4
+    let body_bytes = if content_len is .Some(n) {
+        let total_needed = body_start + n
+        if !rcd_read_exact(fd, mut raw, total_needed) { return .None }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(raw.view_of()[body_start..total_needed])
+        out
+    } else if chunked {
+        let .Some(decoded) = rcd_read_chunked(fd, raw.view_of()[body_start..raw.len()]) else { return .None }
+        decoded
+    } else {
+        close_conn = true
+        while true {
+            tmp.clear()
+            let got = std.sys.Net.recv_upto(fd, mut tmp, 65536u64) catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            if got == 0 { break }
+            raw.push_bytes(tmp)
+        }
+        let out = std.bytes.Bytes.with_capacity(raw.len() - body_start)
+        out.push_bytes(raw.view_of()[body_start..raw.len()])
+        out
+    }
+
+    let body_str = body_bytes.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(RcdHttpResponse { status, body: body_str, close: close_conn })
+}
+
+priv fn rcd_dial(port: u16, timeout_sec: i64, timeout_nsec: i64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+    let res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: timeout_sec, nsec: timeout_nsec }))
+    match res {
+        .Ok(fd) => .Some(move fd),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rcd_oneshot_post(port: u16, auth_header: str, endpoint: str, body: str) -> Option<RcdHttpResponse> needs { std.sys.Net, std.sys.Process } {
+    let .Some(fd) = rcd_dial(port, 0i64, 500_000_000i64) else { return .None }
+    let resp = rcd_http_exchange(fd, port, auth_header, endpoint, body, false)
+    std.sys.Net.close_quiet(move fd)
+    resp
+}
+
+priv fn rcd_quit_session(session: RcdSession) needs { std.sys.Net, std.sys.Process } {
+    let auth = rcd_base64_encode("${session.user}:${session.pass}")
+    let _ = rcd_oneshot_post(session.port.to_u16(), auth, "core/quit", "{}")
+}
+
+priv fn rcd_shutdown(session_dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if session_dir.is_empty() { return }
+    if rcd_read_session(session_dir) is .Some(session) {
+        rcd_remove_quiet(rcd_session_file(session_dir))
+        rcd_remove_quiet(rcd_activity_file(session_dir))
+        rcd_quit_session(session)
+    } else {
+        rcd_remove_quiet(rcd_session_file(session_dir))
+    }
+}
+
+priv fn rcd_probe_alive(session: RcdSession) -> bool needs { std.sys.Net, std.sys.Process } {
+    let auth = rcd_base64_encode("${session.user}:${session.pass}")
+    if rcd_oneshot_post(session.port.to_u16(), auth, "rc/noop", "{}") is .Some(resp) {
+        return resp.status == 200u16
+    }
+    false
+}
+
+priv fn rcd_spawn_supervisor(cfg: RcdConfig, mtime_ns: i64, size: u64) -> Option<RcdSession> needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let user = rcd_random_hex(8)
+    let pass = rcd_random_hex(16)
+    if user.is_empty() || pass.is_empty() { return .None }
+    let self_bin = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let expected_user = user.clone()
+    let spec = RcdSpec {
+        rclone_bin: cfg.rclone_bin.clone(),
+        config_path: cfg.config_path.clone(),
+        session_dir: cfg.session_dir.clone(),
+        user,
+        pass,
+        strip_rclone_env: cfg.strip_rclone_env,
+        idle_secs: std.num.clamp(cfg.idle_secs, 2u64, 3600u64),
+        config_mtime_ns: mtime_ns,
+        config_size: size,
+    }
+    let spec_path = "${cfg.session_dir}/rcd.spec.${std.sys.Process.pid()}.${rcd_random_hex(4)}"
+    rcd_remove_quiet(rcd_err_file(cfg.session_dir))
+    if !rcd_write_private_file(spec_path, std.json.encode(spec)) { return .None }
+
+    let cmd = std.sys.command(self_bin)
+    cmd.args = ["--rcd-supervisor", spec_path.clone()]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => {
+            rcd_remove_quiet(spec_path)
+            return .None
+        },
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_) => (),
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed_child, error: _ } = move err
+            std.sys.IoChild.abort(move failed_child)
+            rcd_remove_quiet(spec_path)
+            return .None
+        },
+    }
+
+    // Wait up to 4s for supervisor to publish 0600 rcd.json (typically ~20ms).
+    let start_ns = std.sys.Clock.now()
+    while std.sys.Clock.now() - start_ns < 4_000_000_000u64 {
+        if std.sys.Fs.exists(rcd_err_file(cfg.session_dir)) ?? false {
+            rcd_remove_quiet(rcd_err_file(cfg.session_dir))
+            return .None
+        }
+        if rcd_read_session(cfg.session_dir) is .Some(session) {
+            if session.user == expected_user && rcd_session_matches(session, cfg, mtime_ns, size) {
+                return .Some(session)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+priv fn rcd_ensure_started(cfg: RcdConfig, force_check: bool) -> Option<RcdSession> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let .Some((mtime_ns, size)) = rcd_config_stamp(cfg.config_path) else { return .None }
+    if !force_check {
+        if rcd_read_session(cfg.session_dir) is .Some(session) {
+            if rcd_session_matches(session, cfg, mtime_ns, size) {
+                return .Some(session)
+            }
+        }
+    }
+    if !rcd_ensure_private_dir(cfg.session_dir) { return .None }
+    let lock_path = rcd_lock_file(cfg.session_dir)
+    let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreate, 0o600u32) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let locked = try std.sys.Fs.lock(lock_fd, .Exclusive)
+    if locked.is_err() {
+        rcd_close_fd_quiet(move lock_fd)
+        return .None
+    }
+    let result = rcd_ensure_started_locked(cfg, mtime_ns, size)
+    rcd_unlock_quiet(lock_fd)
+    rcd_close_fd_quiet(move lock_fd)
+    result
+}
+
+priv fn rcd_ensure_started_locked(cfg: RcdConfig, mtime_ns: i64, size: u64) -> Option<RcdSession> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if rcd_read_session(cfg.session_dir) is .Some(existing) {
+        if rcd_session_matches(existing, cfg, mtime_ns, size) && rcd_probe_alive(existing) {
+            return .Some(existing)
+        }
+        // Old session is stale or dead; cleanly stop it and replace.
+        rcd_remove_quiet(rcd_session_file(cfg.session_dir))
+        rcd_quit_session(existing)
+    }
+    rcd_spawn_supervisor(cfg, mtime_ns, size)
+}
+
+priv fn rcd_client_open(move cfg: RcdConfig) -> RcdClient {
+    RcdClient { cfg: move cfg }
+}
+
+priv fn rcd_client_close(mut c: RcdClient) needs { std.sys.Net } {
+    if std.mem.replace(mut c.fd, .None) is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn rcd_client_finish(move c: RcdClient) needs { std.sys.Net } {
+    let RcdClient { cfg: _, session: _, auth_header: _, fd, restarted: _ } = move c
+    if move fd is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+priv fn rcd_client_attach(mut c: RcdClient, force_check: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    rcd_client_close(mut c)
+    let .Some(session) = rcd_ensure_started(c.cfg, force_check) else {
+        c.session = .None
+        c.auth_header = ""
+        return false
+    }
+    c.auth_header = rcd_base64_encode("${session.user}:${session.pass}")
+    c.session = .Some(session)
+    true
+}
+
+priv fn rcd_classify_response(move resp: RcdHttpResponse) -> RcdCallResult {
+    if resp.status == 200u16 {
+        return .Ok { body: move resp.body }
+    }
+    // 401/403 from local rcd HTTP auth or 404 (unsupported rc endpoint) -> restart / fallback.
+    if resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16 {
+        return .Unavailable
+    }
+    let decoded = std.json.decode<RcdErrorResp>(resp.body) catch {
+        std.json.Bad { .. } => return .Unavailable,
+    }
+    if decoded.error.is_empty() { return .Unavailable }
+    let low = rcd_ascii_lower_str(decoded.error)
+    if low.contains("unknown option") || low.contains("didn't find section") || low.contains("didn't find backend") {
+        return .Unavailable
+    }
+    .RemoteError { status: resp.status, message: decoded.error }
+}
+
+priv fn rcd_client_post_once(mut c: RcdClient, endpoint: str, body: str) -> Option<RcdHttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let .Some(session) = c.session else { return .None }
+    let port = session.port.to_u16()
+    // Try existing keep-alive socket first.
+    if std.mem.replace(mut c.fd, .None) is .Some(existing) {
+        if rcd_http_exchange(existing, port, c.auth_header, endpoint, body, true) is .Some(resp) {
+            if resp.close { std.sys.Net.close_quiet(move existing) }
+            else if std.mem.replace(mut c.fd, .Some(move existing)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+            rcd_touch_activity(c.cfg.session_dir)
+            return .Some(resp)
+        }
+        std.sys.Net.close_quiet(move existing)
+    }
+    // Dial fresh loopback connection.
+    let .Some(fd) = rcd_dial(port, 2i64, 0i64) else { return .None }
+    let res = rcd_http_exchange(fd, port, c.auth_header, endpoint, body, true)
+    if res is .Some(resp) {
+        if resp.close { std.sys.Net.close_quiet(move fd) }
+        else if std.mem.replace(mut c.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+        rcd_touch_activity(c.cfg.session_dir)
+        return .Some(resp)
+    }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn rcd_client_call(mut c: RcdClient, endpoint: str, body: str) -> RcdCallResult needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if c.session.is_none() {
+        if !rcd_client_attach(mut c, false) { return .Unavailable }
+    }
+    if rcd_client_post_once(mut c, endpoint, body) is .Some(resp) {
+        let classified = rcd_classify_response(move resp)
+        if !(classified is .Unavailable) { return classified }
+    }
+    // Transport failed or daemon died/restarted mid-session: recover once cleanly!
+    if c.restarted { return .Unavailable }
+    c.restarted = true
+    if !rcd_client_attach(mut c, true) { return .Unavailable }
+    if rcd_client_post_once(mut c, endpoint, body) is .Some(resp) {
+        return rcd_classify_response(move resp)
+    }
+    .Unavailable
+}
+
+// Parse port from rclone rcd notice line: "Serving remote control on http://127.0.0.1:12345/"
+priv fn rcd_parse_listen_port(text: str) -> u64 {
+    let marker = "Serving remote control on http://127.0.0.1:"
+    let pos = text.find(marker) ?? text.len()
+    if pos == text.len() { return 0u64 }
+    let start = pos + marker.len()
+    let end = start
+    let raw: [u8] = text
+    while end < raw.len() && raw[end] >= 48u8 && raw[end] <= 57u8 {
+        end += 1
+    }
+    if end == start { return 0u64 }
+    let port = std.num.parse_u64(text[start..end]) ?? 0u64
+    if port > 65535u64 { 0u64 } else { port }
+}
+
+priv fn rcd_build_env(spec: RcdSpec) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        if k.is_empty() { continue }
+        if spec.strip_rclone_env && k.starts_with("RCLONE_") { continue }
+        if k.starts_with("RCLONE_RC_") { continue }
+        out.push("$k=$v")
+    }
+    out.push("RCLONE_RC_USER=${spec.user}")
+    out.push("RCLONE_RC_PASS=${spec.pass}")
+    out
+}
+
+priv fn rcd_stats_has_active_transfers(body: str) -> bool {
+    // rclone core/stats includes `"transferring": [...]` when transfers are active.
+    let marker = "\"transferring\""
+    let pos = body.find(marker) ?? body.len()
+    if pos == body.len() { return false }
+    let i = pos + marker.len()
+    let raw: [u8] = body
+    while i < raw.len() && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8 || raw[i] == 58u8) {
+        i += 1
+    }
+    if i >= raw.len() || raw[i] != 91u8 { return false } // '['
+    i += 1
+    while i < raw.len() && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) {
+        i += 1
+    }
+    i < raw.len() && raw[i] != 93u8 // not immediately ']'
+}
+
+priv fn rcd_remove_if_owned(session_dir: str, owned_pid: u64) needs { std.sys.Fs } {
+    if rcd_read_session(session_dir) is .Some(current) {
+        if current.pid == owned_pid {
+            rcd_remove_quiet(rcd_session_file(session_dir))
+            rcd_remove_quiet(rcd_activity_file(session_dir))
+        }
+    }
+}
+
+priv fn run_rcd_supervisor(spec_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env } {
+    let spec_st = try std.sys.Fs.stat(spec_path)
+    let .Ok(spec_meta) = spec_st else { return 1u8 }
+    if spec_meta.kind != .File || (spec_meta.mode != 0u16 && (spec_meta.mode & 0o077u16) != 0u16) {
+        return 1u8
+    }
+    let raw_spec = std.sys.Fs.read_text(spec_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return 1u8,
+    }
+    // Remove spec file immediately so credentials are not left on disk.
+    rcd_remove_quiet(spec_path)
+    let spec = std.json.decode<RcdSpec>(raw_spec) catch {
+        std.json.Bad { .. } => return 1u8,
+    }
+
+    let cmd = std.sys.command(spec.rclone_bin)
+    cmd.args = [
+        "rcd",
+        "--config", spec.config_path.clone(),
+        "--ask-password=false",
+        "--retries=1",
+        "--low-level-retries=2",
+        "--rc-addr", "127.0.0.1:0",
+    ]
+    cmd.env = .Some(rcd_build_env(spec))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => {
+            let _ = rcd_write_private_file(rcd_err_file(spec.session_dir), "spawn failed")
+            return 1u8
+        },
+    }
+
+    // Read stderr until rclone prints its bound loopback port (or exits).
+    let port: u64 = 0
+    let startup_err = std.bytes.Bytes.with_capacity(2048)
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let start_ns = std.sys.Clock.now()
+    while std.sys.Clock.now() - start_ns < 4_000_000_000u64 {
+        buf.clear()
+        let got = child.read_stderr_within(mut buf, 100_000_000u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got > 0 && startup_err.len() < 16384 {
+            startup_err.push_bytes(buf)
+            let text = startup_err.to_str() ?? ""
+            port = rcd_parse_listen_port(text)
+            if port > 0 { break }
+        }
+        let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if exited.is_some() { break }
+    }
+
+    if port == 0 {
+        child.abort()
+        let _ = rcd_write_private_file(rcd_err_file(spec.session_dir), "rclone rcd did not bind")
+        return 1u8
+    }
+
+    let rclone_pid = child.pid().to_u64()
+    let session = RcdSession {
+        pid: rclone_pid,
+        supervisor_pid: std.sys.Process.pid().to_u64(),
+        port,
+        user: spec.user.clone(),
+        pass: spec.pass.clone(),
+        config_path: spec.config_path.clone(),
+        config_mtime_ns: spec.config_mtime_ns,
+        config_size: spec.config_size,
+        rclone_bin: spec.rclone_bin.clone(),
+    }
+    let _ = rcd_write_private_file(rcd_activity_file(spec.session_dir), "")
+    if !rcd_write_private_file(rcd_session_file(spec.session_dir), std.json.encode(session)) {
+        child.abort()
+        return 1u8
+    }
+
+    let auth = rcd_base64_encode("${spec.user}:${spec.pass}")
+    let idle_ns = spec.idle_secs * 1_000_000_000u64
+    let last_active_ns = std.sys.Clock.now()
+    let last_act_mtime: i64 = if (try std.sys.Fs.stat(rcd_activity_file(spec.session_dir))) is .Ok(st) { st.modified.ns } else { 0i64 }
+    let drain = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        // Continuously drain stderr so rclone never blocks on a full pipe, while pacing the loop.
+        drain.clear()
+        let _ = child.read_stderr_within(mut drain, 500_000_000u64) catch { std.sys.IoError { .. } => 0u64 }
+
+        let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if exited.is_some() {
+            rcd_remove_if_owned(spec.session_dir, rclone_pid)
+            rcd_close_exit_quiet(move child)
+            return 0u8
+        }
+
+        // If session file was deleted or replaced by a newer daemon, shut down promptly.
+        let still_owner = if rcd_read_session(spec.session_dir) is .Some(cur) { cur.pid == rclone_pid } else { false }
+        if !still_owner {
+            let _ = rcd_oneshot_post(port.to_u16(), auth, "core/quit", "{}")
+            let waited = child.wait_within(1_500_000_000u64) catch { std.sys.IoError { .. } => .None }
+            if waited.is_none() { std.sys.IoChild.abort(move child) }
+            else { rcd_close_exit_quiet(move child) }
+            return 0u8
+        }
+
+        if (try std.sys.Fs.stat(rcd_activity_file(spec.session_dir))) is .Ok(st) {
+            if st.modified.ns != last_act_mtime {
+                last_act_mtime = st.modified.ns
+                last_active_ns = std.sys.Clock.now()
+            }
+        }
+
+        if std.sys.Clock.now() - last_active_ns >= idle_ns {
+            let busy = if rcd_oneshot_post(port.to_u16(), auth, "core/stats", "{}") is .Some(resp) {
+                resp.status == 200u16 && rcd_stats_has_active_transfers(resp.body)
+            } else {
+                false
+            }
+            if busy {
+                last_active_ns = std.sys.Clock.now()
+                continue
+            }
+            rcd_remove_if_owned(spec.session_dir, rclone_pid)
+            let _ = rcd_oneshot_post(port.to_u16(), auth, "core/quit", "{}")
+            let waited = child.wait_within(2_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+            if waited.is_none() { std.sys.IoChild.abort(move child) }
+            else { rcd_close_exit_quiet(move child) }
+            return 0u8
+        }
+    }
+}

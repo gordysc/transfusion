@@ -37,7 +37,7 @@ priv service Storage {
     fn execute(address: str, operation: Operation) -> Response from {} fails { Invalid, TransferError, std.sys.IoError }
 }
 
-priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
     let split = request.remote.find("://") ?? 0
     if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
     let scheme = request.remote[0..split].clone()

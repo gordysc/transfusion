@@ -6,6 +6,8 @@ priv struct S3Options {
     project: str = "",
     home: str = "",
     rclone_config: str = "",
+    rcd_idle_secs: u64 = 120u64,
+    rclone_extra_env: bool = false,
     profile: str = "",
     aws_region: str = "",
     endpoint_url: str = "",
