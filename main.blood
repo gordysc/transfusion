@@ -48,6 +48,9 @@ priv struct Invalid { message: str }
 priv struct Request {
     drive_auth: str = "",
     secret: str = "",
+    env_password: Option<str> = .None,
+    ca_file: str = "",
+    no_daemon: bool = false,
     remote: str,
     operation: Operation,
     options: SftpOptions,
@@ -201,24 +204,35 @@ pub fn main() -> u8 {
             request.s3.rcd_idle_secs = rcd_idle_seconds()
             request.s3.rclone_extra_env = cloud_has_extra_rclone_env()
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
-            if request.remote.starts_with("sftp://") && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
+            let is_classic = classic_scheme(request.remote.split("://")[0])
+            request.ca_file = std.sys.Env.var("TRANSFUSION_CA_FILE") ?? ""
+            request.no_daemon = (std.sys.Env.var("TF_CLASSIC_NO_DAEMON") ?? "") == "1"
+            if std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 if !socket.is_empty() {
-                    request.options.socket = socket
-                    if request.options.password {
-                        request.options.askpass = askpass_path()?
-                        request.options.prompt_env = prompt_environment()
-                        if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
-                            request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                    if request.remote.starts_with("sftp://") {
+                        request.options.socket = socket
+                        if request.options.password {
+                            request.options.askpass = askpass_path()?
+                            request.options.prompt_env = prompt_environment()
+                            if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
+                                request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                            }
                         }
+                    } else if is_classic {
+                        request.options.socket = socket
                     }
                 }
             }
-            if request.options.password && classic_scheme(request.remote.split("://")[0]) && std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {
-                let input = std.sys.Stdio.read_all_bytes(65536)?
-                request.secret = input.to_str() catch {
-                    std.Malformed { .. } => fail Invalid { message: "Invalid password encoding." },
+            if request.options.password && is_classic {
+                if std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {
+                    let input = std.sys.Stdio.read_all_bytes(65536)?
+                    request.secret = input.to_str() catch {
+                        std.Malformed { .. } => fail Invalid { message: "Invalid password encoding." },
+                    }
+                    request.options.password = false
+                } else {
+                    request.env_password = std.sys.Env.var("TRANSFUSION_PASSWORD")
                 }
-                request.options.password = false
             }
             if !(request.operation is .Browse) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
