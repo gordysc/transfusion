@@ -7,6 +7,7 @@ impl ui.App<Event> for Desktop {
         if msg is .CloseMenu { s.file_menu = .None }
         if msg is .Manage { kind } { s.file_menu = .None; begin_management(mut s, kind) }
         if msg is .Dragging { remote, index, over } { s.drag = .Some(Drag { remote, index, over }) }
+        if msg is .Scroll { remote, y } { if remote { s.remote.scroll_y = y } else { s.local.scroll_y = y } }
         if msg is .Press { index, .. } { s.status = "click $index" }
         if msg is .Drop { index, .. } { s.drag = .None; s.status = "drop $index" }
     }
@@ -196,5 +197,135 @@ test "remote actions keep rows still and dismiss without clicking through" {
         scene.input(mut app, .Down { x: rename.x + 10.0, y: rename.y + 10.0 })
         scene.input(mut app, .Up { x: rename.x + 10.0, y: rename.y + 10.0 })
         assert app.editing_file == .Some(FileAction.Rename) && app.file_value == "notes.txt"
+    }
+}
+
+priv struct DragProbe {
+    app: Desktop,
+    dragging_events: u64 = 0,
+    dropped: bool = false,
+}
+
+impl ui.App<Event> for DragProbe {
+    fn draw(s: DragProbe, mut v: ui.View<Event>) { draw(s.app, mut v) }
+    fn on(mut s: DragProbe, msg: Event, mut _cmds: ui.Cmds<Event>) {
+        if msg is .Dragging { remote, index, over } {
+            s.dragging_events += 1
+            s.app.drag = .Some(Drag { remote, index, over })
+        }
+        if msg is .EndDrag { s.app.drag = .None }
+        if msg is .Drop { .. } { s.app.drag = .None; s.dropped = true }
+    }
+}
+
+test "virtualized file list scrolls, clamps, and resets on filter" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let items: Vec<Entry> = []
+        for i in 0..2000 {
+            items.push(Entry { name: "item-$i.txt", folder: false, size: "${100 + i}" })
+        }
+        let app = Desktop { home: "/Users/test", local: Pane { path: "/Users/test", items } }
+        rebuild_visible(mut app.local, false)
+        let _ = scene.step_host(app, mut sh)
+        let list = ui.key("window").child("frame").child("panes").child(local_title()).child("files-/Users/test-")
+        let .Some(box) = scene.rect_of(list) else { assert false; return }
+        assert scene.rect_of(list.child("file-0")).is_some()
+        assert scene.rect_of(list.child("file-500")).is_none()
+
+        // Scroll down 100 rows (3400 pt) via wheel input.
+        let wx = box.x + 20.0
+        let wy = box.y + 20.0
+        scene.input(mut app, .Wheel { x: wx, y: wy, dy: 3400.0 })
+        assert app.local.scroll_y == 3400.0
+        let _ = scene.step_host(app, mut sh)
+        assert scene.rect_of(list.child("file-0")).is_none()
+        assert scene.rect_of(list.child("file-500")).is_none()
+        let .Some(row100) = scene.rect_of(list.child("file-100").child("entry")) else { assert false; return }
+        assert row100.y >= box.y - 1.0 && row100.y <= box.y + 10.0
+
+        // Clicking the scrolled-in row targets index 100.
+        scene.input(mut app, .Down { x: row100.x + 10.0, y: row100.y + 10.0 })
+        scene.input(mut app, .Up { x: row100.x + 10.0, y: row100.y + 10.0 })
+        assert app.status == "click 100"
+
+        // Wheel clamps cleanly at bottom and top bounds.
+        scene.input(mut app, .Wheel { x: wx, y: wy, dy: 999999.0 })
+        let _ = scene.step_host(app, mut sh)
+        assert scene.rect_of(list.child("file-1999")).is_some()
+        scene.input(mut app, .Wheel { x: wx, y: wy, dy: -999999.0 })
+        assert app.local.scroll_y == 0.0
+        let _ = scene.step_host(app, mut sh)
+
+        // Filtering resets scroll position to top.
+        scene.input(mut app, .Wheel { x: wx, y: wy, dy: 680.0 })
+        assert app.local.scroll_y == 680.0
+        act(mut app, .Filter { remote: false, value: "item-199" })?
+        assert app.local.scroll_y == 0.0 && app.local.visible_ix.len() == 11
+    }
+}
+
+test "transfer drawer bounds queued rows and shows waiting summary" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let queued: Vec<Entry> = []
+        for i in 0..250 {
+            queued.push(Entry { name: "batch-$i.bin", folder: false, size: "512" })
+        }
+        let app = Desktop {
+            home: "/Users/test",
+            drawer: true,
+            local: Pane { path: "/Users/test" },
+            remote: Pane { path: "sftp://box/~" },
+            batch: Batch { files: queued, upload: true, index: 0 },
+        }
+        let _ = scene.step_host(app, mut sh)
+        let history = ui.key("window").child("frame").child("activity").child("history")
+        assert scene.rect_of(history.child("queued-0")).is_some()
+        assert scene.rect_of(history.child("queued-19")).is_some()
+        assert scene.rect_of(history.child("queued-20")).is_none()
+        assert scene.rect_of(history.child("queued-more")).is_some()
+    }
+}
+
+test "drag moves emit Dragging only when hover state transitions" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let items: Vec<Entry> = [Entry { name: "a.txt", folder: false }, Entry { name: "b.txt", folder: false }]
+        let probe = DragProbe { app: Desktop {
+            home: "/Users/test",
+            host: "box",
+            local: Pane { path: "/Users/test", items: items.clone() },
+            remote: Pane { path: "sftp://box/~", items },
+        } }
+        rebuild_visible(mut probe.app.local, false)
+        rebuild_visible(mut probe.app.remote, false)
+        let _ = scene.step_host(probe, mut sh)
+        let entry = ui.key("window").child("frame").child("panes").child(local_title()).child("files-/Users/test-").child("file-1").child("entry")
+        let .Some(row) = scene.rect_of(entry) else { assert false; return }
+        let sx = row.x + 10.0
+        let sy = row.y + 10.0
+        scene.input(mut probe, .Down { x: sx, y: sy })
+        for step in 0..60 {
+            let x: f32 = if step < 30 { 550.0 + (step.to_f32() * 2.0) } else { 608.0 - ((step - 30).to_f32() * 2.0) }
+            scene.input(mut probe, .Move { x, y: sy })
+            let _ = scene.step_host(probe, mut sh)
+        }
+        // 1 initial drag-enter + 2 midpoint crossings (over false->true, true->false).
+        assert probe.dragging_events == 3
+        scene.input(mut probe, .Move { x: 750.0, y: sy })
+        let _ = scene.step_host(probe, mut sh)
+        assert probe.dragging_events == 4
+        scene.input(mut probe, .Up { x: 750.0, y: sy })
+        assert probe.dropped && probe.app.drag.is_none()
     }
 }

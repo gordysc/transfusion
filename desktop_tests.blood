@@ -343,3 +343,63 @@ test "edit validates storage endpoints and preserves classic and storage setting
         assert saved[0].scheme == "https" && saved[0].host == "files.example.com/docs" && saved[0].profile.is_empty()
     }
 }
+
+test "O(1) selection tracks membership, deselection, and summary bytes at scale" {
+    let items: Vec<Entry> = []
+    for i in 0..5000 {
+        items.push(Entry { name: "doc-$i.txt", folder: false, size: "1000" })
+    }
+    items.push(Entry { name: "subdir", folder: true, size: "" })
+    let pane = Pane { path: "/bulk", items }
+    select_all(mut pane, false)
+    assert pane.selected.len() == 5001
+    assert is_selected(pane, 0) && is_selected(pane, 2500) && is_selected(pane, 5000)
+    // Folder included -> omits byte total.
+    assert files_summary(pane) == "5001 selected"
+    // Deselecting the folder restores exact byte summary without rescanning.
+    select_item(mut pane, 5000)
+    assert !is_selected(pane, 5000) && pane.selected.len() == 5000
+    assert files_summary(pane) == "5000 selected · 5 MB"
+    // Deselect 500 files from the front and verify membership + remaining bytes.
+    for i in 0..500 { select_item(mut pane, i) }
+    assert pane.selected.len() == 4500
+    assert !is_selected(pane, 0) && !is_selected(pane, 499) && is_selected(pane, 500) && is_selected(pane, 4999)
+    assert files_summary(pane) == "4500 selected · 4.5 MB"
+    // Re-selecting a deselected item updates summary and membership.
+    select_item(mut pane, 0)
+    assert is_selected(pane, 0) && pane.selected.len() == 4501
+    // Case-insensitive matches edge cases.
+    assert matches("Report_2026.PDF", "report_2026")
+    assert matches("Report_2026.PDF", ".pdf")
+    assert !matches("abc", "abcd")
+    assert matches("anything", "")
+}
+
+test "permissions cached changed_count matches changed_files across edits" {
+    let items: Vec<Entry> = []
+    for i in 0..2000 {
+        items.push(Entry { name: "f-$i", folder: false, mode: if i % 2 == 0 { "644" } else { "755" } })
+    }
+    items.push(Entry { name: "dir", folder: true, mode: "755" })
+    items.push(Entry { name: "lnk", folder: false, link: true, mode: "777" })
+    let s = Desktop { remote: Pane { path: "sftp://box/~", items } }
+    select_all(mut s.remote, false)
+    begin_management(mut s, .Permissions)
+    assert s.permissions.skipped == 1
+    assert s.permissions.changed_count == 0 && changed_files(s).is_empty()
+    // Toggle Others-Read (index 6) from On -> Off: affects all 2000 editable files.
+    toggle_permission(mut s, 6)
+    assert s.permissions.changed_count == 2000 && changed_files(s).len() == 2000
+    // Toggle Owner-Run (index 2) from Mixed -> On: affects 1000 files with 644 (plus 6 is Off).
+    toggle_permission(mut s, 2)
+    assert s.permissions.changed_count == changed_files(s).len()
+    // Typing an explicit mode updates cached count.
+    type_mode(mut s, "755")
+    assert s.permissions.changed_count == 1000 && changed_files(s).len() == 1000
+    // Invalid mode zeroes cached count.
+    type_mode(mut s, "888")
+    assert s.error && s.permissions.changed_count == 0 && changed_files(s).is_empty()
+    // Empty mode restores original bits and zeroes cached count.
+    type_mode(mut s, "")
+    assert !s.error && s.permissions.changed_count == 0 && changed_files(s).is_empty()
+}

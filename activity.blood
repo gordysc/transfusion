@@ -52,14 +52,18 @@ priv fn retry_batch(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 priv fn files_summary(p: Pane) -> str {
+    let count = p.selected.len()
+    if selected_is_synced(p) {
+        if p.selected_folders > 0 || p.selected_bytes == 0 { return "$count selected" }
+        return "$count selected · ${readable_bytes(p.selected_bytes)}"
+    }
     let bytes: u64 = 0
     let folders = false
     for i in p.selected {
         if p.items[i].folder { folders = true }
         else { bytes += std.num.parse_u64(p.items[i].size) ?? 0 }
     }
-    let count = p.selected.len()
-    if folders || bytes == 0 { "$count selected" } else { "$count selected · ${readable_size("$bytes")}" }
+    if folders || bytes == 0 { "$count selected" } else { "$count selected · ${readable_bytes(bytes)}" }
 }
 
 priv fn history_height(s: Desktop, height: f32) -> f32 {
@@ -71,6 +75,10 @@ priv fn transfer_history(s: Desktop, mut v: ui.View<Event>) {
     let height = history_height(s, v.height())
     if height == 0.0 { return }
     let st = paint(mut v, panel())
+    let cap_st = v.style(ui.Style { color: .Some(muted()), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let ink_st = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let semi_ink = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let semi_hi = v.style(ui.Style { color: .Some(highlight()), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
     v.col("activity", ui.Box { style: st, h: .Fixed { pt: height }, pad: ui.Insets.xy(20.0, 10.0), gap: 6.0 }) { mut v =>
         v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             strong(mut v, "Transfers", 14.0)
@@ -82,16 +90,24 @@ priv fn transfer_history(s: Desktop, mut v: ui.View<Event>) {
         }
         v.scroll("history", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
             if s.receipts.is_empty() && s.batch.files.is_empty() && !can_resume(s) {
-                caption(mut v, "Completed and failed transfers will appear here.")
+                v.label_styled("Completed and failed transfers will appear here.", cap_st)
             }
-            if !s.batch.files.is_empty() {
-                for i in s.batch.index..s.batch.files.len() {
+            if !s.batch.files.is_empty() && s.batch.index < s.batch.files.len() {
+                let remaining = s.batch.files.len() - s.batch.index
+                let shown = std.num.min(remaining, 20)
+                for offset in 0..shown {
+                    let i = s.batch.index + offset
                     v.row("queued-$i", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
                         icon(mut v, "clock", 14.0, muted())
-                        let name = fit(mut v, s.batch.files[i].name, width - 230.0, 13.0)
-                        caption(mut v, name)
+                        label_fit(mut v, s.batch.files[i].name, width - 230.0, 13.0, cap_st)
                         space(mut v)
-                        caption(mut v, if i == s.batch.index { "Active" } else { "Waiting" })
+                        v.label_styled(if offset == 0 { "Active" } else { "Waiting" }, cap_st)
+                    }
+                }
+                if remaining > shown {
+                    let more = remaining - shown
+                    v.row("queued-more", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.label_styled("+ $more more waiting", cap_st)
                     }
                 }
             }
@@ -99,19 +115,17 @@ priv fn transfer_history(s: Desktop, mut v: ui.View<Event>) {
                 let count = saved.batch.files.len()
                 let verb = if saved.batch.upload { "upload" } else { "download" }
                 let next = fit(mut v, saved.batch.files[0].name, width - 330.0, 13.0)
-                caption(mut v, "Paused · $count left to $verb · Next: $next")
+                v.label_styled("Paused · $count left to $verb · Next: $next", cap_st)
             }
             for i in 0..s.receipts.len() {
                 let item = s.receipts[s.receipts.len() - i - 1]
                 let failed = item.outcome == "Failed"
                 v.row("log-$i", ui.Box { align: .Center, gap: 10.0, min_h: 24.0 }) { mut v =>
                     icon(mut v, if item.upload { "arrow.up.circle" } else { "arrow.down.circle" }, 15.0, muted())
-                    let name = fit(mut v, item.name, width * 0.32, 13.0)
-                    text_line(mut v, name, 13.0, ui.FACE_MONO, ink())
+                    label_fit(mut v, item.name, width * 0.32, 13.0, ink_st)
                     space(mut v)
-                    let dest = fit(mut v, if failed { item.detail } else { item.destination }, width * 0.40, 13.0)
-                    caption(mut v, dest)
-                    text_line(mut v, item.outcome, 13.0, ui.FACE_SEMIBOLD, if failed { highlight() } else { ink() })
+                    label_fit(mut v, if failed { item.detail } else { item.destination }, width * 0.40, 13.0, cap_st)
+                    v.label_styled(item.outcome, if failed { semi_hi } else { semi_ink })
                 }
             }
         }

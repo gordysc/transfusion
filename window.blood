@@ -23,7 +23,7 @@ priv fn icon(mut v: ui.View<Event>, name: str, size: f32, color: ui.Color) {
         text_line(mut v, "${omarchy_icon(name)} ", size, ui.FACE_MONO, color)
         return
     }
-    v.system_symbol("icon-$name", name, size + 3.0, size, 1, .Color { color })
+    v.system_symbol(name, name, size + 3.0, size, 1, .Color { color })
 }
 
 priv fn space(mut v: ui.View<Event>) { v.spacer("flex", .Fill, .Fixed { pt: 1.0 }) }
@@ -31,6 +31,23 @@ priv fn space(mut v: ui.View<Event>) { v.spacer("flex", .Fill, .Fixed { pt: 1.0 
 priv fn hairline(mut v: ui.View<Event>, key: str) {
     let st = paint(mut v, rule())
     v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn label_fit(mut v: ui.View<Event>, name: str, width: f32, size: f32, style: ui.StyleId) {
+    let font = ui.Font.sized(size, ui.FACE_MONO)
+    if v.measure_text(name, font) <= width {
+        v.label_styled(name, style)
+        return
+    }
+    let lo: u64 = 0
+    let hi = name.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text(name[0..name.floor_char_boundary(mid)], font) <= width - 16.0 {
+            lo = mid
+        } else { hi = mid - 1 }
+    }
+    v.label_styled("${name[0..name.floor_char_boundary(lo)]}…", style)
 }
 
 priv fn fit(mut v: ui.View<Event>, name: str, width: f32, size: f32) -> str from {} {
@@ -110,7 +127,7 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
             let source = if d.remote { s.remote } else { s.local }
             let dest = if d.remote { s.local.path } else { s.remote.path }
             let path = location(dest, !d.remote)
-            let count = if source.selected.contains(d.index) { source.selected.len() } else { 1 }
+            let count = if is_selected(source, d.index) { source.selected.len() } else { 1 }
             let what = if count == 1 { source.items[d.index].name.clone() } else { "$count items" }
             let verb = if d.remote { "Download" } else { "Upload" }
             icon(mut v, if d.remote { "arrow.left.circle.fill" } else { "arrow.right.circle.fill" }, 18.0, accent())

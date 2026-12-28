@@ -48,18 +48,62 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let viewport = v.width()
     let bottom = v.height() - history_height(s, v.height()) - 55.0
     let draggable = viewport >= 780.0 && !s.remote.path.is_empty() && idle(s)
+    let drag = s.drag
     let plain = v.style(ui.Style { hover_bg: .Some(panel()), radius: 3.0 })
     let selected = v.style(ui.Style { bg: .Some(tint()), radius: 3.0 })
-    let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
-    v.scroll("files-${p.path}-${p.query}", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-        let count: u64 = 0
+    let name_ink = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(14.0, ui.FACE_MONO) })
+    let name_hi = v.style(ui.Style { color: .Some(highlight()), font: ui.Font.sized(14.0, ui.FACE_MONO) })
+    let cap_st = v.style(ui.Style { color: .Some(muted()), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let hi_13 = v.style(ui.Style { color: .Some(highlight()), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    let list_st = v.style(ui.Style { clip_children: true })
+    let width = if viewport < 780.0 { viewport } else { viewport * 0.5 }
+    let name_w = width - (if editing { 235.0 } else if modes { 241.0 } else { 198.0 })
+    let list_key = "files-${p.path}-${p.query}"
+
+    let fallback: Vec<u64> = []
+    let use_cached = visible_is_valid(p, hidden)
+    if !use_cached {
         for i in 0..p.items.len() {
+            if visible(p.items[i], p.query, hidden) { fallback.push(i) }
+        }
+    }
+    let vis: [u64] = if use_cached { p.visible_ix.view_of() } else { fallback.view_of() }
+    let total = vis.len()
+
+    if total == 0 {
+        v.col(list_key, ui.Box { h: .Fill }) { mut v =>
+            v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
+                icon(mut v, if p.query.is_empty() { "folder" } else { "magnifyingglass" }, 32.0, muted())
+                strong(mut v, if p.query.is_empty() { "No visible files" } else { "No matching files" }, 15.0)
+                if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
+                if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
+            }
+        }
+        return
+    }
+
+    let row_h: f32 = 34.0
+    let content_h = total.to_f32() * row_h
+    let max_top = std.num.max(0.0, (total - 1).to_f32() * row_h)
+    let scroll_y = std.num.max(0.0, std.num.min(max_top, p.scroll_y))
+    let anchor_raw = (scroll_y / row_h).to_u64()
+    let anchor = if anchor_raw >= total { total - 1 } else { anchor_raw }
+    let top = -(scroll_y - anchor.to_f32() * row_h)
+    let overscan: u64 = 3
+    let first = if anchor > overscan { anchor - overscan } else { 0 }
+    let est_h = std.num.max(200.0, v.height() - history_height(s, v.height()) - 200.0)
+    let visible_rows = (est_h / row_h).to_u64() + 2
+    let end = std.num.min(total, anchor + visible_rows + overscan)
+    let at = ui.ListAt { first, end, anchor, top, sticky: .None, count: total }
+    let can_context = remote && idle(s)
+
+    v.list(list_key, ui.Box { h: .Fill, style: list_st }, at) { mut v =>
+        for pos in first..end {
+            let i = vis[pos]
             let item = p.items[i]
-            if !visible(item, p.query, hidden) { continue }
-            count += 1
-            let chosen = p.selected.contains(i)
+            let chosen = is_selected(p, i)
             let style = if chosen { selected } else { plain }
-            v.row("file-$i", ui.Box { style, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
+            v.row("file-$i", ui.Box { style, h: .Fixed { pt: row_h }, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
                 v.row("check", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
                     if !editing { v.on_click(.Select { remote, index: i }) }
                     icon(mut v, if chosen { "checkmark.square.fill" } else { "square" }, 15.0,
@@ -68,26 +112,25 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
                 v.row("entry", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
                     if !editing { v.on_click(.Press { remote, index: i }) }
                     if draggable {
-                        v.on_drag { ev => drag_message(ev, remote, i, viewport, bottom) }
+                        v.on_drag { ev => drag_message(ev, drag, remote, i, viewport, bottom) }
                     }
                     file_symbol(item.name, item.folder, mut v)
-                    let name = fit(mut v, item.name, width - (if editing { 235.0 } else if modes { 241.0 } else { 198.0 }), 14.0)
-                    text_line(mut v, name, 14.0, ui.FACE_MONO, if chosen { highlight() } else { ink() })
+                    label_fit(mut v, item.name, name_w, 14.0, if chosen { name_hi } else { name_ink })
                     space(mut v)
                     if editing && chosen {
-                        permission_preview(s, item, mut v)
+                        permission_preview_styled(s, item, cap_st, hi_13, mut v)
                     } else if modes && editable_mode(item) {
-                        caption(mut v, item.mode)
+                        v.label_styled(item.mode, cap_st)
                     }
                     if !editing {
                         v.row("size", ui.Box { w: .Fixed { pt: 76.0 }, justify: .End }) { mut v =>
                             if item.folder { icon(mut v, "chevron.right", 11.0, muted()) }
-                            else { caption(mut v, readable_size(item.size)) }
+                            else { v.label_styled(readable_size(item.size), cap_st) }
                         }
                     }
                 }
             }
-            if remote && idle(s) && !item.folder && !item.link {
+            if can_context && !item.folder && !item.link {
                 v.on_input { move ev =>
                     if ev.kind is .Down { button: .Right, .. } {
                         return .Send(.ContextMenu { index: i, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
@@ -96,13 +139,15 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
                 }
             }
         }
-        if count == 0 {
-            v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
-                icon(mut v, if p.query.is_empty() { "folder" } else { "magnifyingglass" }, 32.0, muted())
-                strong(mut v, if p.query.is_empty() { "No visible files" } else { "No matching files" }, 15.0)
-                if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
-            if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => {
+                let max_scroll = std.num.max(0.0, content_h - ev.rect.h)
+                let next = std.num.max(0.0, std.num.min(max_scroll, scroll_y + dy))
+                if next != scroll_y { .Send(.Scroll { remote, y: next }) } else { .Pass }
             }
+            _ => .Pass
         }
     }
 }
@@ -187,8 +232,13 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             if over { strong(mut v, if remote { "Release to upload here" } else { "Release to download here" }, 14.0) }
             else if count > 0 { strong(mut v, files_summary(p), 13.0) }
             else {
-                let shown: u64 = 0
-                for file in p.items { if visible(file, p.query, s.hidden) { shown += 1 } }
+                let shown: u64 = if visible_is_valid(p, s.hidden) {
+                    p.visible_ix.len()
+                } else {
+                    let n: u64 = 0
+                    for file in p.items { if visible(file, p.query, s.hidden) { n += 1 } }
+                    n
+                }
                 caption(mut v, if shown == 1 { "1 item" } else { "$shown items" })
             }
             space(mut v)

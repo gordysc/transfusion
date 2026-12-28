@@ -33,13 +33,13 @@ priv fn end_batch(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
     s.batch = Batch {}
     if done > 0 {
         if upload {
-            s.local.selected.clear()
+            clear_selection(mut s.local)
             let path = s.remote.path.clone()
             browse(mut s, path)
         } else {
-            s.remote.selected.clear()
+            clear_selection(mut s.remote)
             let target = local_pane(s.local.path)?
-            replace_pane(mut s.local, move target)
+            replace_pane(mut s.local, move target, s.hidden)
         }
     }
 }
