@@ -1,0 +1,1860 @@
+namespace transfusion
+
+priv const S3_EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const S3_MAX_SINGLE_PUT_BYTES: u64 = 5368709120
+priv const S3_HASH_STREAM_THRESHOLD: u64 = 16777216
+priv const S3_MAX_MEM_BODY: u64 = 33554432
+priv const S3_IO_CHUNK: u64 = 262144
+priv const S3_PARALLEL_WORKERS: u64 = 8
+
+priv shareable extern service S3Https {
+    fn new() -> u64 = "transfusion_s3_https_new"
+    fn free(handle: u64) = "transfusion_s3_https_free"
+    fn request(
+        handle: u64,
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        upload_path: [u8],
+        body: [u8],
+        download_path: [u8],
+        ca_bundle: [u8],
+        connect_timeout_sec: i32,
+    ) -> i32 = "transfusion_s3_https_request"
+    fn body_len(handle: u64) -> u64 = "transfusion_s3_https_body_len"
+    fn copy_body(handle: u64, mut dst: [u8]) -> u64 = "transfusion_s3_https_copy_body"
+    fn copy_etag(handle: u64, mut dst: [u8]) -> u64 = "transfusion_s3_https_copy_etag"
+    fn content_length(handle: u64) -> i64 = "transfusion_s3_https_content_length"
+    fn copy_region(handle: u64, mut dst: [u8]) -> u64 = "transfusion_s3_https_copy_region"
+    fn copy_error(handle: u64, mut dst: [u8]) -> u64 = "transfusion_s3_https_copy_error"
+}
+
+@derive(Copy)
+priv struct S3Fallback {}
+
+priv struct S3DirectConfig {
+    access_key: str,
+    secret_key: str,
+    session_token: str = "",
+    aws_region: str,
+    endpoint_url: str = "",
+    addressing_style: str = "",
+    ca_bundle: str = "",
+    rustfs: bool = false,
+}
+
+priv struct S3Endpoint {
+    https: bool,
+    host: str,
+    port: u16,
+    host_header: str,
+    base_path: str,
+    path_style: bool,
+}
+
+priv struct S3Param { key: str, value: str }
+priv struct S3Header { name: str, value: str }
+
+priv struct S3Response {
+    status: i32,
+    body: str = "",
+    etag: str = "",
+    content_length: i64 = -1,
+    bucket_region: str = "",
+}
+
+priv struct S3ErrorInfo { code: str = "", message: str = "" }
+
+priv struct ListPage {
+    folders: Vec<str> = [],
+    files: Vec<Vec<str>> = [],
+    truncated: bool = false,
+    next_token: str = "",
+}
+
+priv struct S3ProfileEntry {
+    found: bool = false,
+    access_key: str = "",
+    secret_key: str = "",
+    session_token: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
+    addressing_style: str = "",
+    ca_bundle: str = "",
+    dynamic_auth: bool = false,
+}
+
+// ============================================================================
+// AWS SigV4 Canonicalization & Signing (RFC 3986 + AWS4-HMAC-SHA256)
+// ============================================================================
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { 48u8 + v } else { 65u8 + (v - 10) }
+}
+
+priv fn is_sigv4_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 45 || b == 95 || b == 46 || b == 126
+}
+
+priv fn sigv4_uri_encode(s: str, encode_slash: bool) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for b in bytes {
+        if is_sigv4_unreserved(b) || (!encode_slash && b == 47) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 15u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sigv4_canonical_query(params: Vec<S3Param>) -> str {
+    if params.is_empty() { return "" }
+    let encoded: Vec<S3Param> = Vec.with_capacity(params.len())
+    for p in params {
+        encoded.push(S3Param {
+            key: sigv4_uri_encode(p.key, true),
+            value: sigv4_uri_encode(p.value, true),
+        })
+    }
+    encoded.sort_by { a, b =>
+        let c = std.text.cmp(a.key, b.key)
+        if c == .Equal { std.text.cmp(a.value, b.value) } else { c }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    for p in encoded {
+        if !first { out.push_byte(38u8) }
+        first = false
+        out.push_str(p.key)
+        out.push_byte(61u8)
+        out.push_str(p.value)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_header_value(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space = false
+    for b in bytes {
+        if b == 32 || b == 9 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in bytes { out.push_byte(std.text.ascii_lower(b)) }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sigv4_canonical_headers(headers: Vec<S3Header>) -> (str, str) {
+    let norm: Vec<S3Header> = Vec.with_capacity(headers.len())
+    for h in headers {
+        norm.push(S3Header {
+            name: ascii_lower_str(h.name.trim()),
+            value: normalize_header_value(h.value),
+        })
+    }
+    norm.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let merged: Vec<S3Header> = Vec.with_capacity(norm.len())
+    for h in move norm {
+        if !merged.is_empty() && merged[merged.len() - 1].name == h.name {
+            let last = merged.pop() catch { std.NotFound {} => S3Header { name: "", value: "" } }
+            let combined = "${last.value},${h.value}"
+            merged.push(S3Header { name: move last.name, value: combined })
+        } else {
+            merged.push(move h)
+        }
+    }
+    let canon = std.bytes.Bytes.with_capacity(256)
+    let signed = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for h in merged {
+        canon.push_str(h.name)
+        canon.push_byte(58u8)
+        canon.push_str(h.value)
+        canon.push_byte(10u8)
+        if !first { signed.push_byte(59u8) }
+        first = false
+        signed.push_str(h.name)
+    }
+    (canon.to_str() ?? "", signed.to_str() ?? "")
+}
+
+priv fn hmac_sha256_bytes(key: [u8], msg: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(msg)
+    m.finish()
+}
+
+priv fn sha256_str_hex(s: str) -> str {
+    let b: [u8] = s
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+priv struct SigV4Scope {
+    access_key: str,
+    secret_key: str,
+    aws_region: str,
+    service: str,
+    amz_date: str,
+}
+
+priv fn sigv4_signing_key(scope: SigV4Scope) -> [u8; 32] {
+    let date_stamp = if scope.amz_date.len() >= 8 { scope.amz_date[0..8].clone() } else { scope.amz_date.clone() }
+    let k_secret_str = "AWS4${scope.secret_key}"
+    let k_secret: [u8] = k_secret_str
+    let ds: [u8] = date_stamp
+    let rg: [u8] = scope.aws_region
+    let sv: [u8] = scope.service
+    let req: [u8] = "aws4_request"
+    let k_date = hmac_sha256_bytes(k_secret, ds)
+    let k_region = hmac_sha256_bytes(k_date, rg)
+    let k_service = hmac_sha256_bytes(k_region, sv)
+    hmac_sha256_bytes(k_service, req)
+}
+
+priv struct SigV4Output {
+    canonical_request: str,
+    string_to_sign: str,
+    signed_headers: str,
+    signature: str,
+    authorization: str,
+}
+
+priv struct SigV4Input {
+    method: str,
+    canonical_uri: str,
+    canonical_query: str,
+    headers: Vec<S3Header>,
+    payload_hash: str,
+}
+
+priv fn sigv4_sign_request(input: SigV4Input, scope: SigV4Scope) -> SigV4Output {
+    let (canon_hdrs, signed_hdrs) = sigv4_canonical_headers(input.headers)
+    let canonical_request = "${input.method}\n${input.canonical_uri}\n${input.canonical_query}\n$canon_hdrs\n$signed_hdrs\n${input.payload_hash}"
+    let date_stamp = if scope.amz_date.len() >= 8 { scope.amz_date[0..8].clone() } else { scope.amz_date.clone() }
+    let cred_scope = "$date_stamp/${scope.aws_region}/${scope.service}/aws4_request"
+    let hashed_req = sha256_str_hex(canonical_request)
+    let string_to_sign = "AWS4-HMAC-SHA256\n${scope.amz_date}\n$cred_scope\n$hashed_req"
+    let key = sigv4_signing_key(scope)
+    let sts_bytes: [u8] = string_to_sign
+    let signature = std.enc.hex_32(hmac_sha256_bytes(key, sts_bytes))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${scope.access_key}/$cred_scope, SignedHeaders=$signed_hdrs, Signature=$signature"
+    SigV4Output { canonical_request, string_to_sign, signed_headers: signed_hdrs, signature, authorization }
+}
+
+priv fn current_amz_date() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+}
+
+priv fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(S3_IO_CHUNK)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0 { break }
+        hasher.update(buf.view_of())
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+// ============================================================================
+// AWS Config & Credentials File Parser (100% AWS CLI v2 Compatible)
+// ============================================================================
+
+priv fn is_dynamic_auth_key(key: str) -> bool {
+    key == "role_arn" || key == "source_profile" || key == "credential_process" ||
+        key == "sso_start_url" || key == "sso_session" || key == "sso_account_id" ||
+        key == "sso_role_name" || key == "web_identity_token_file" ||
+        key == "credential_source" || key == "services"
+}
+
+priv fn parse_aws_ini_profile(content: str, profile: str, is_config: bool) -> S3ProfileEntry {
+    let entry = S3ProfileEntry {}
+    let want_a = if is_config && profile != "default" { "[profile $profile]" } else { "[$profile]" }
+    let want_b = "[$profile]"
+    let in_section = false
+    let in_s3_sub = false
+    for raw in content.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { continue }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            let header = trimmed
+            // Normalize multiple spaces inside "[profile   name]"
+            if is_config && header.starts_with("[profile ") {
+                let inner = header[8..header.len() - 1].trim()
+                in_section = inner == profile
+            } else {
+                in_section = header == want_a || (!is_config && header == want_b) || (is_config && profile == "default" && header == "[default]")
+            }
+            if in_section { entry.found = true }
+            in_s3_sub = false
+            continue
+        }
+        if !in_section { continue }
+        let indented = raw.starts_with(" ") || raw.starts_with("\t")
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq == trimmed.len() { continue }
+        let key = ascii_lower_str(trimmed[0..eq].trim())
+        let val = trimmed[eq + 1..trimmed.len()].trim()
+        if indented && in_s3_sub {
+            if key == "addressing_style" { entry.addressing_style = ascii_lower_str(val) }
+            else if key == "use_accelerate_endpoint" && ascii_lower_str(val) == "true" { entry.dynamic_auth = true }
+            continue
+        }
+        in_s3_sub = false
+        if key == "s3" && val.is_empty() {
+            in_s3_sub = true
+            continue
+        }
+        if is_dynamic_auth_key(key) {
+            entry.dynamic_auth = true
+            continue
+        }
+        if key == "aws_access_key_id" { entry.access_key = val }
+        else if key == "aws_secret_access_key" { entry.secret_key = val }
+        else if key == "aws_session_token" { entry.session_token = val }
+        else if key == "region" { entry.aws_region = val }
+        else if key == "endpoint_url" { entry.endpoint_url = val }
+        else if key == "ca_bundle" { entry.ca_bundle = val }
+    }
+    entry
+}
+
+priv struct S3Env {
+    force_cli: str = "",
+    profile: str = "",
+    default_profile: str = "",
+    config_file: str = "",
+    credentials_file: str = "",
+    access_key: str = "",
+    secret_key: str = "",
+    session_token: str = "",
+    endpoint_url_s3: str = "",
+    endpoint_url: str = "",
+    aws_region: str = "",
+    default_region: str = "",
+    ca_file: str = "",
+    aws_ca_bundle: str = "",
+    ssl_cert_file: str = "",
+    http_proxy: str = "",
+}
+
+priv fn env_nonempty(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { v } else { "" }
+}
+
+priv fn s3_env_snapshot() -> S3Env needs { std.sys.Env } {
+    let proxy = env_nonempty("HTTP_PROXY")
+    if proxy.is_empty() { proxy = env_nonempty("http_proxy") }
+    S3Env {
+        force_cli: env_nonempty("TRANSFUSION_S3_CLI"),
+        profile: env_nonempty("AWS_PROFILE"),
+        default_profile: env_nonempty("AWS_DEFAULT_PROFILE"),
+        config_file: env_nonempty("AWS_CONFIG_FILE"),
+        credentials_file: env_nonempty("AWS_SHARED_CREDENTIALS_FILE"),
+        access_key: env_nonempty("AWS_ACCESS_KEY_ID"),
+        secret_key: env_nonempty("AWS_SECRET_ACCESS_KEY"),
+        session_token: env_nonempty("AWS_SESSION_TOKEN"),
+        endpoint_url_s3: env_nonempty("AWS_ENDPOINT_URL_S3"),
+        endpoint_url: env_nonempty("AWS_ENDPOINT_URL"),
+        aws_region: env_nonempty("AWS_REGION"),
+        default_region: env_nonempty("AWS_DEFAULT_REGION"),
+        ca_file: env_nonempty("TRANSFUSION_CA_FILE"),
+        aws_ca_bundle: env_nonempty("AWS_CA_BUNDLE"),
+        ssl_cert_file: env_nonempty("SSL_CERT_FILE"),
+        http_proxy: proxy,
+    }
+}
+
+priv fn read_file_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path == "/dev/null" { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std.sys.Fs } fails { Invalid } {
+    let env = opts.env
+    let force_cli = ascii_lower_str(env.force_cli)
+    if force_cli == "1" || force_cli == "true" { return .None }
+
+    let endpoint = opts.endpoint_url.clone()
+    if opts.rustfs {
+        if !endpoint.starts_with("http://127.0.0.1:") {
+            fail Invalid { message: "Run make rustfs/up in the project first." }
+        }
+        return .Some(S3DirectConfig {
+            access_key: "transfusion",
+            secret_key: "transfusion-local",
+            aws_region: "us-east-1",
+            endpoint_url: endpoint,
+            addressing_style: "path",
+            rustfs: true,
+        })
+    }
+
+    if !endpoint.is_empty() && ((!endpoint.starts_with("https://") && !local_endpoint(opts)) ||
+        endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#")) {
+        fail Invalid { message: "Use an HTTPS endpoint without credentials, or select Local RustFS." }
+    }
+
+    let explicit_profile = !opts.profile.is_empty()
+    let profile = if explicit_profile { opts.profile.clone() }
+        else if !env.profile.is_empty() { env.profile.clone() }
+        else if !env.default_profile.is_empty() { env.default_profile.clone() }
+        else { "default" }
+
+    let cfg_path = env.config_file.clone()
+    if cfg_path.is_empty() && !opts.home.is_empty() { cfg_path = "${opts.home}/.aws/config" }
+    let cred_path = env.credentials_file.clone()
+    if cred_path.is_empty() && !opts.home.is_empty() { cred_path = "${opts.home}/.aws/credentials" }
+
+    let cfg_entry = if read_file_optional(cfg_path) is .Some(cfg_text) { parse_aws_ini_profile(cfg_text, profile, true) } else { S3ProfileEntry {} }
+    let cred_entry = if read_file_optional(cred_path) is .Some(cred_text) { parse_aws_ini_profile(cred_text, profile, false) } else { S3ProfileEntry {} }
+
+    let access_key = ""
+    let secret_key = ""
+    let session_token = ""
+
+    if !explicit_profile && !env.access_key.is_empty() && !env.secret_key.is_empty() {
+        access_key = env.access_key.clone()
+        secret_key = env.secret_key.clone()
+        session_token = env.session_token.clone()
+    } else {
+        if cfg_entry.dynamic_auth || cred_entry.dynamic_auth { return .None }
+        if !cred_entry.access_key.is_empty() && !cred_entry.secret_key.is_empty() {
+            access_key = cred_entry.access_key.clone()
+            secret_key = cred_entry.secret_key.clone()
+            session_token = cred_entry.session_token.clone()
+        } else if !cfg_entry.access_key.is_empty() && !cfg_entry.secret_key.is_empty() {
+            access_key = cfg_entry.access_key.clone()
+            secret_key = cfg_entry.secret_key.clone()
+            session_token = cfg_entry.session_token.clone()
+        } else {
+            // No static credentials found: fall back to aws CLI (IMDS, ECS, SSO, or exact error message).
+            return .None
+        }
+    }
+
+    if endpoint.is_empty() {
+        if !env.endpoint_url_s3.is_empty() { endpoint = env.endpoint_url_s3.clone() }
+        else if !env.endpoint_url.is_empty() { endpoint = env.endpoint_url.clone() }
+        else if !cfg_entry.endpoint_url.is_empty() { endpoint = cfg_entry.endpoint_url.clone() }
+    }
+
+    let aws_region = opts.aws_region.clone()
+    if aws_region.is_empty() && !explicit_profile {
+        if !env.aws_region.is_empty() { aws_region = env.aws_region.clone() }
+        else if !env.default_region.is_empty() { aws_region = env.default_region.clone() }
+    }
+    if aws_region.is_empty() && !cfg_entry.aws_region.is_empty() { aws_region = cfg_entry.aws_region.clone() }
+    if aws_region.is_empty() && !cred_entry.aws_region.is_empty() { aws_region = cred_entry.aws_region.clone() }
+    if aws_region.is_empty() {
+        if !env.aws_region.is_empty() { aws_region = env.aws_region.clone() }
+        else if !env.default_region.is_empty() { aws_region = env.default_region.clone() }
+    }
+    if aws_region.is_empty() {
+        if !endpoint.is_empty() { aws_region = "us-east-1" } else { return .None }
+    }
+
+    let ca_bundle = env.ca_file.clone()
+    if ca_bundle.is_empty() { ca_bundle = env.aws_ca_bundle.clone() }
+    if ca_bundle.is_empty() { ca_bundle = env.ssl_cert_file.clone() }
+    if ca_bundle.is_empty() { ca_bundle = cfg_entry.ca_bundle.clone() }
+
+    let is_https = endpoint.is_empty() || endpoint.starts_with("https://")
+    if is_https {
+        if !std.os.macos() { return .None }
+    } else if endpoint.starts_with("http://") {
+        if !env.http_proxy.is_empty() { return .None }
+    } else {
+        return .None
+    }
+
+    .Some(S3DirectConfig {
+        access_key,
+        secret_key,
+        session_token,
+        aws_region,
+        endpoint_url: endpoint,
+        addressing_style: cfg_entry.addressing_style.clone(),
+        ca_bundle,
+        rustfs: false,
+    })
+}
+
+// ============================================================================
+// Endpoint Routing (Path-Style vs Virtual-Hosted-Style + All Presets)
+// ============================================================================
+
+priv fn resolve_s3_endpoint(cfg: S3DirectConfig, bucket: str) -> S3Endpoint fails { S3Fallback } {
+    if cfg.endpoint_url.is_empty() {
+        let use_path = if cfg.addressing_style == "path" { true }
+            else if cfg.addressing_style == "virtual" { false }
+            else { bucket.contains(".") }
+        let host = if use_path { "s3.${cfg.aws_region}.amazonaws.com" } else { "$bucket.s3.${cfg.aws_region}.amazonaws.com" }
+        return S3Endpoint {
+            https: true,
+            host: host.clone(),
+            port: 443u16,
+            host_header: host,
+            base_path: "",
+            path_style: use_path,
+        }
+    }
+    let https = cfg.endpoint_url.starts_with("https://")
+    let prefix_len: u64 = if https { 8 } else if cfg.endpoint_url.starts_with("http://") { 7 } else { fail S3Fallback {} }
+    let rest = cfg.endpoint_url[prefix_len..cfg.endpoint_url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let base_path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+    while base_path.ends_with("/") { base_path = base_path[0..base_path.len() - 1].clone() }
+    if authority.is_empty() { fail S3Fallback {} }
+
+    let host = authority.clone()
+    let port: u16 = if https { 443u16 } else { 80u16 }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? 0
+        if close == 0 { fail S3Fallback {} }
+        host = authority[1..close].clone()
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != 58 { fail S3Fallback {} }
+            let p = std.num.parse_u64(authority[close + 2..authority.len()]) ?? 0
+            if p == 0 || p > 65535 { fail S3Fallback {} }
+            port = p.to_u16()
+        }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        if colon < authority.len() {
+            host = authority[0..colon].clone()
+            let p = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 0
+            if p == 0 || p > 65535 { fail S3Fallback {} }
+            port = p.to_u16()
+        }
+    }
+    if host.is_empty() { fail S3Fallback {} }
+
+    let use_path = if cfg.addressing_style == "virtual" && !bucket.contains(".") && !cfg.rustfs { false } else { true }
+    let final_host = if use_path { host.clone() } else { "$bucket.$host" }
+    let default_port = (https && port == 443u16) || (!https && port == 80u16)
+    let host_header = if default_port {
+        if final_host.contains(":") { "[$final_host]" } else { final_host.clone() }
+    } else {
+        if final_host.contains(":") { "[$final_host]:$port" } else { "$final_host:$port" }
+    }
+    S3Endpoint { https, host: final_host, port, host_header, base_path, path_style: use_path }
+}
+
+priv fn s3_canonical_uri(ep: S3Endpoint, bucket: str, key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ep.base_path.len() + bucket.len() + key.len() + 16)
+    if !ep.base_path.is_empty() { out.push_str(ep.base_path) }
+    if ep.path_style {
+        out.push_byte(47u8)
+        out.push_str(sigv4_uri_encode(bucket, true))
+        if !key.is_empty() {
+            out.push_byte(47u8)
+            out.push_str(sigv4_uri_encode(key, false))
+        }
+    } else {
+        out.push_byte(47u8)
+        if !key.is_empty() { out.push_str(sigv4_uri_encode(key, false)) }
+    }
+    out.to_str() ?? "/"
+}
+
+// ============================================================================
+// Pure Blood Streaming XML Parser (ListObjectsV2 + S3 Error)
+// ============================================================================
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let acc: u64 = 0
+    let bs: [u8] = s
+    for b in bs {
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn xml_unescape(s: str) -> str from {} {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 38 {
+            let semi = s.find_from(";", i + 1) ?? n
+            if semi < n && semi - i <= 12 {
+                let ent = s[i + 1..semi]
+                if ent == "amp" { out.push_byte(38u8); i = semi + 1; continue }
+                if ent == "lt" { out.push_byte(60u8); i = semi + 1; continue }
+                if ent == "gt" { out.push_byte(62u8); i = semi + 1; continue }
+                if ent == "quot" { out.push_byte(34u8); i = semi + 1; continue }
+                if ent == "apos" { out.push_byte(39u8); i = semi + 1; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    if parse_hex_u64(ent[2..ent.len()]) is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") {
+                    let parsed: Option<u64> = try std.num.parse_u64(ent[1..ent.len()])
+                    if parsed is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn xml_slice_eq_local(xml: str, start: u64, end: u64, target: str) -> bool {
+    let s = start
+    let bs: [u8] = xml
+    let i = start
+    while i < end {
+        if bs[i] == 58 { s = i + 1 }
+        i += 1
+    }
+    let len = end - s
+    if len != target.len() { return false }
+    let tb: [u8] = target
+    let j: u64 = 0
+    while j < len {
+        if bs[s + j] != tb[j] { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn xml_slice_has_amp(xml: str, start: u64, end: u64) -> bool {
+    let bs: [u8] = xml
+    let i = start
+    while i < end {
+        if bs[i] == 38 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn xml_unescape_slice(xml: str, start: u64, end: u64) -> str {
+    let slice = xml[start..end].clone()
+    if !xml_slice_has_amp(xml, start, end) { return slice }
+    xml_unescape(slice)
+}
+
+priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
+    if xml.contains("<!DOCTYPE") {
+        fail TransferError { message: "Invalid S3 listing XML." }
+    }
+    let page = ListPage {}
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0
+    let seen_root = false
+    let in_contents = false
+    let in_common_prefixes = false
+    let cur_key = ""
+    let cur_size = "0"
+    let cur_etag = ""
+
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt >= n { break }
+        if lt + 1 >= n { break }
+        let next_b = bs[lt + 1]
+        // Processing instruction <?...?>
+        if next_b == 63 {
+            let end_pi = xml.find_from("?>", lt + 2) ?? n
+            pos = if end_pi < n { end_pi + 2 } else { n }
+            continue
+        }
+        // Comment <!--...--> or declaration <!...>
+        if next_b == 33 {
+            if lt + 3 < n && bs[lt + 2] == 45 && bs[lt + 3] == 45 {
+                let end_c = xml.find_from("-->", lt + 4) ?? n
+                pos = if end_c < n { end_c + 3 } else { n }
+            } else {
+                let end_d = xml.find_from(">", lt + 2) ?? n
+                pos = if end_d < n { end_d + 1 } else { n }
+            }
+            continue
+        }
+        let gt = xml.find_from(">", lt + 1) ?? n
+        if gt >= n { break }
+        // Closing tag </Name>
+        if next_b == 47 {
+            let cs = lt + 2
+            let ce = gt
+            while cs < ce && (bs[cs] == 32 || bs[cs] == 9) { cs += 1 }
+            while ce > cs && (bs[ce - 1] == 32 || bs[ce - 1] == 9) { ce -= 1 }
+            if in_contents && xml_slice_eq_local(xml, cs, ce, "Contents") {
+                if !cur_key.is_empty() {
+                    page.files.push([cur_key.clone(), cur_size.clone(), cur_etag.clone()])
+                }
+                in_contents = false
+            } else if in_common_prefixes && xml_slice_eq_local(xml, cs, ce, "CommonPrefixes") {
+                in_common_prefixes = false
+            }
+            pos = gt + 1
+            continue
+        }
+        // Opening tag <Name ...> or <Name .../>
+        let self_close = gt > lt + 1 && bs[gt - 1] == 47
+        let name_start = lt + 1
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32 && bs[name_end] != 9 &&
+            bs[name_end] != 10 && bs[name_end] != 13 && bs[name_end] != 47 {
+            name_end += 1
+        }
+        pos = gt + 1
+        if !seen_root && xml_slice_eq_local(xml, name_start, name_end, "ListBucketResult") {
+            seen_root = true
+            continue
+        }
+        if self_close { continue }
+        if !in_contents && !in_common_prefixes {
+            if xml_slice_eq_local(xml, name_start, name_end, "Contents") {
+                in_contents = true
+                cur_key = ""
+                cur_size = "0"
+                cur_etag = ""
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "CommonPrefixes") {
+                in_common_prefixes = true
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "IsTruncated") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                let val = xml_unescape_slice(xml, pos, end_lt)
+                page.truncated = ascii_lower_str(val.trim()) == "true"
+                pos = end_lt
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "NextContinuationToken") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                page.next_token = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+                continue
+            }
+            continue
+        }
+        if in_contents {
+            if xml_slice_eq_local(xml, name_start, name_end, "Key") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_key = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Size") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_size = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "ETag") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_etag = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        } else if in_common_prefixes && xml_slice_eq_local(xml, name_start, name_end, "Prefix") {
+            let end_lt = xml.find_from("<", pos) ?? n
+            let val = xml_unescape_slice(xml, pos, end_lt)
+            if !val.is_empty() { page.folders.push(move val) }
+            pos = end_lt
+        }
+    }
+    if !seen_root {
+        fail TransferError { message: "Invalid S3 listing XML." }
+    }
+    page
+}
+
+priv fn parse_s3_error_xml(xml: str) -> S3ErrorInfo {
+    let info = S3ErrorInfo {}
+    if xml.is_empty() || !xml.contains("<Error") { return info }
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt + 1 >= n { break }
+        let gt = xml.find_from(">", lt + 1) ?? n
+        if gt >= n { break }
+        if bs[lt + 1] == 47 || bs[lt + 1] == 63 || bs[lt + 1] == 33 {
+            pos = gt + 1
+            continue
+        }
+        let self_close = gt > lt + 1 && bs[gt - 1] == 47
+        let name_start = lt + 1
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32 && bs[name_end] != 47 { name_end += 1 }
+        pos = gt + 1
+        if !self_close {
+            if info.code.is_empty() && xml_slice_eq_local(xml, name_start, name_end, "Code") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                info.code = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if info.message.is_empty() && xml_slice_eq_local(xml, name_start, name_end, "Message") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                info.message = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        }
+    }
+    info
+}
+
+// ============================================================================
+// Pure Blood HTTP/1.1 Keep-Alive Client (for http:// Endpoints on All OSes)
+// ============================================================================
+
+priv struct PlainHttpConn {
+    fd: Option<std.os.Fd> = .None,
+    host: str = "",
+    port: u16 = 0u16,
+    addr: Option<std.sys.SocketAddr> = .None,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx_pos: u64 = 0,
+}
+
+priv fn plain_close(mut conn: PlainHttpConn) needs { std.sys.Net } {
+    if std.mem.replace(mut conn.fd, .None) is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+    conn.rx.clear()
+    conn.rx_pos = 0
+}
+
+priv fn resolve_sockaddr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { TransferError } {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) {
+        return std.sys.SocketAddr.V4 { ip: v4, port }
+    }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
+        return std.sys.SocketAddr.V6 { ip: v6, port }
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => fail TransferError { message: "Could not resolve S3 host $host." },
+    }
+    for ip_str in addrs {
+        if (try std.sys.Ipv4Addr.parse(ip_str)) is .Ok(v4) {
+            return std.sys.SocketAddr.V4 { ip: v4, port }
+        }
+        if (try std.sys.Ipv6Addr.parse(ip_str)) is .Ok(v6) {
+            return std.sys.SocketAddr.V6 { ip: v6, port }
+        }
+    }
+    fail TransferError { message: "Could not resolve S3 host $host." }
+}
+
+priv fn plain_connect(mut conn: PlainHttpConn, host: str, port: u16, rustfs: bool) -> bool needs { std.sys.Net, std.sys.Dns } fails { TransferError } {
+    if conn.fd.is_some() && conn.host == host && conn.port == port {
+        return true
+    }
+    plain_close(mut conn)
+    let addr = if conn.addr is .Some(a) && conn.host == host && conn.port == port { a }
+        else { resolve_sockaddr(host, port)? }
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch {
+        std.sys.IoError { .. } => {
+            if rustfs { fail TransferError { message: "RustFS is offline. Run make rustfs/up." } }
+            fail TransferError { message: "Could not connect to S3 endpoint $host:$port." }
+        },
+    }
+    if std.mem.replace(mut conn.fd, .Some(move fd)) is .Some(old) {
+        std.sys.Net.close_quiet(move old)
+    }
+    conn.host = host.clone()
+    conn.port = port
+    conn.addr = .Some(addr)
+    conn.rx.clear()
+    conn.rx_pos = 0
+    false
+}
+
+priv fn plain_compact_rx(mut conn: PlainHttpConn) {
+    if conn.rx_pos == 0 { return }
+    let len = conn.rx.len()
+    if conn.rx_pos >= len {
+        conn.rx.clear()
+        conn.rx_pos = 0
+        return
+    }
+    if conn.rx_pos > 32768 {
+        let remain = len - conn.rx_pos
+        let next = std.bytes.Bytes.with_capacity(if remain > 65536 { remain } else { 65536 })
+        let view = conn.rx.view_of()
+        next.push_bytes(view[conn.rx_pos..len])
+        conn.rx = move next
+        conn.rx_pos = 0
+    }
+}
+
+priv fn plain_fill(mut conn: PlainHttpConn, max_bytes: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    plain_compact_rx(mut conn)
+    let .Some(fd) = conn.fd else { return 0 }
+    std.sys.Net.recv_upto(fd, mut conn.rx, max_bytes)?
+}
+
+priv fn find_bytes_seq(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len
+    if nlen == 0 || hay.len < from + nlen { return .None }
+    let limit = hay.len - nlen
+    let first = needle[0]
+    let i = from
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nlen {
+                if hay[i + j] != needle[j] { ok = false; break }
+                j += 1
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn plain_read_header_block(mut conn: PlainHttpConn) -> Option<str> needs { std.sys.Net } fails { TransferError } {
+    let crlfcrlf: [u8] = "\r\n\r\n"
+    loop {
+        if find_bytes_seq(conn.rx.view_of(), conn.rx_pos, crlfcrlf) is .Some(end) {
+            let block = std.text.from_utf8_slice(conn.rx.view_of()[conn.rx_pos..end]) catch {
+                std.Malformed { .. } => fail TransferError { message: "Invalid HTTP response headers from S3." },
+            }
+            conn.rx_pos = end + 4
+            return .Some(move block)
+        }
+        if conn.rx.len() - conn.rx_pos > 65536 {
+            fail TransferError { message: "S3 HTTP response headers too large." }
+        }
+        let got = plain_fill(mut conn, 16384) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0 { return .None }
+    }
+}
+
+priv fn plain_read_line(mut conn: PlainHttpConn) -> str needs { std.sys.Net } fails { TransferError } {
+    let crlf: [u8] = "\r\n"
+    loop {
+        if find_bytes_seq(conn.rx.view_of(), conn.rx_pos, crlf) is .Some(end) {
+            let line = std.text.from_utf8_slice(conn.rx.view_of()[conn.rx_pos..end]) catch {
+                std.Malformed { .. } => fail TransferError { message: "Invalid chunked encoding from S3." },
+            }
+            conn.rx_pos = end + 2
+            return line
+        }
+        if conn.rx.len() - conn.rx_pos > 8192 {
+            fail TransferError { message: "Chunk header line too long from S3." }
+        }
+        let got = plain_fill(mut conn, 16384) catch {
+            std.sys.IoError { .. } => fail TransferError { message: "Connection closed unexpectedly during S3 transfer." },
+        }
+        if got == 0 { fail TransferError { message: "Connection closed unexpectedly during S3 transfer." } }
+    }
+}
+
+priv fn plain_stream_exact(
+    mut conn: PlainHttpConn,
+    total: u64,
+    out_fd: Option<std.os.Fd>,
+    mut out_mem: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let remain = total
+    while remain > 0 {
+        let avail = conn.rx.len() - conn.rx_pos
+        if avail == 0 {
+            conn.rx.clear()
+            conn.rx_pos = 0
+            let want = if remain < S3_IO_CHUNK { remain } else { S3_IO_CHUNK }
+            let got = plain_fill(mut conn, want) catch {
+                std.sys.IoError { .. } => fail TransferError { message: "Connection closed unexpectedly during S3 transfer." },
+            }
+            if got == 0 { fail TransferError { message: "Connection closed unexpectedly during S3 transfer." } }
+            avail = got
+        }
+        let take = if remain < avail { remain } else { avail }
+        let chunk = conn.rx.view_of()[conn.rx_pos..conn.rx_pos + take]
+        if out_fd is .Some(fd) {
+            std.sys.Fs.write_all(fd, chunk)?
+        } else {
+            if out_mem.len() + take > S3_MAX_MEM_BODY {
+                fail TransferError { message: "S3 response body exceeded memory limit." }
+            }
+            out_mem.push_bytes(chunk)
+        }
+        conn.rx_pos += take
+        remain -= take
+        if conn.rx_pos == conn.rx.len() {
+            conn.rx.clear()
+            conn.rx_pos = 0
+        }
+    }
+}
+
+priv fn plain_stream_chunked(
+    mut conn: PlainHttpConn,
+    out_fd: Option<std.os.Fd>,
+    mut out_mem: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    loop {
+        let line = plain_read_line(mut conn)?
+        let semi = line.find(";") ?? line.len()
+        let size_str = line[0..semi].trim()
+        let .Some(chunk_len) = parse_hex_u64(size_str) else {
+            fail TransferError { message: "Invalid chunked response from S3." }
+        }
+        if chunk_len == 0 {
+            // Drain optional trailing headers until blank line.
+            loop {
+                let trailer = plain_read_line(mut conn)?
+                if trailer.is_empty() { break }
+            }
+            return
+        }
+        plain_stream_exact(mut conn, chunk_len, out_fd, mut out_mem)?
+        let crlf_line = plain_read_line(mut conn)?
+        if !crlf_line.is_empty() {
+            fail TransferError { message: "Malformed chunk terminator from S3." }
+        }
+    }
+}
+
+priv fn plain_stream_eof(
+    mut conn: PlainHttpConn,
+    out_fd: Option<std.os.Fd>,
+    mut out_mem: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    loop {
+        let avail = conn.rx.len() - conn.rx_pos
+        if avail > 0 {
+            let chunk = conn.rx.view_of()[conn.rx_pos..conn.rx.len()]
+            if out_fd is .Some(fd) {
+                std.sys.Fs.write_all(fd, chunk)?
+            } else {
+                if out_mem.len() + avail > S3_MAX_MEM_BODY {
+                    fail TransferError { message: "S3 response body exceeded memory limit." }
+                }
+                out_mem.push_bytes(chunk)
+            }
+            conn.rx.clear()
+            conn.rx_pos = 0
+        }
+        let got = plain_fill(mut conn, S3_IO_CHUNK) catch {
+            std.sys.IoError { .. } => fail TransferError { message: "Connection closed unexpectedly during S3 transfer." },
+        }
+        if got == 0 { return }
+    }
+}
+
+priv fn plain_send_request(
+    mut conn: PlainHttpConn,
+    method: str,
+    target: str,
+    headers: Vec<S3Header>,
+    upload_path: str,
+    upload_len: u64,
+    req_body: [u8],
+) needs { std.sys.Net, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let .Some(fd) = conn.fd else { fail TransferError { message: "S3 socket not connected." } }
+    let head = std.bytes.Bytes.with_capacity(512)
+    head.push_str(method)
+    head.push_byte(32u8)
+    head.push_str(target)
+    head.push_str(" HTTP/1.1\r\n")
+    for h in headers {
+        head.push_str(h.name)
+        head.push_str(": ")
+        head.push_str(h.value)
+        head.push_str("\r\n")
+    }
+    head.push_str("Connection: keep-alive\r\n\r\n")
+    std.sys.Net.send(fd, head.view_of()) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Connection reset while sending S3 request." },
+    }
+    if !upload_path.is_empty() && upload_len > 0 {
+        let file_fd = std.sys.Fs.open(upload_path, .Read)?
+        defer { let _ = try std.sys.Fs.close(move file_fd) }
+        let buf = std.bytes.Bytes.with_capacity(S3_IO_CHUNK)
+        let sent: u64 = 0
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_some(file_fd, mut buf)?
+            if n == 0 { break }
+            std.sys.Net.send(fd, buf.view_of()) catch {
+                std.sys.IoError { .. } => fail TransferError { message: "Connection reset during S3 upload." },
+            }
+            sent += n
+        }
+        if sent != upload_len {
+            fail TransferError { message: "Local file changed during upload." }
+        }
+    } else if req_body.len > 0 {
+        std.sys.Net.send(fd, req_body) catch {
+            std.sys.IoError { .. } => fail TransferError { message: "Connection reset while sending S3 body." },
+        }
+    }
+}
+
+priv fn plain_http_exchange(
+    mut conn: PlainHttpConn,
+    ep: S3Endpoint,
+    rustfs: bool,
+    method: str,
+    target: str,
+    headers: Vec<S3Header>,
+    upload_path: str,
+    upload_len: u64,
+    req_body: [u8],
+    download_path: str,
+) -> S3Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let attempt: u64 = 0
+    let header_block = ""
+    loop {
+        let reused = plain_connect(mut conn, ep.host, ep.port, rustfs)?
+        let send_failed = false
+        try { plain_send_request(mut conn, method, target, headers, upload_path, upload_len, req_body)? } catch {
+            TransferError { message } => {
+                plain_close(mut conn)
+                if reused && attempt == 0 { send_failed = true }
+                else { fail TransferError { message } }
+            },
+            std.sys.IoError { kind, path } => {
+                plain_close(mut conn)
+                if reused && attempt == 0 { send_failed = true }
+                else { fail std.sys.IoError { kind, path } }
+            },
+        }
+        if send_failed {
+            attempt = 1
+            continue
+        }
+        // Loop past 100 Continue if any.
+        let got_block = false
+        loop {
+            let maybe = plain_read_header_block(mut conn)?
+            if maybe is .Some(blk) {
+                let first_end = blk.find("\r\n") ?? blk.len()
+                let status_line = blk[0..first_end]
+                if status_line.contains(" 100 ") { continue }
+                header_block = move blk
+                got_block = true
+                break
+            }
+            plain_close(mut conn)
+            if reused && attempt == 0 {
+                attempt = 1
+                break
+            }
+            fail TransferError { message: "Connection closed unexpectedly during S3 transfer." }
+        }
+        if got_block { break }
+    }
+
+    let lines = header_block.split("\r\n")
+    if lines.is_empty() {
+        plain_close(mut conn)
+        fail TransferError { message: "Empty HTTP response from S3." }
+    }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 {
+        plain_close(mut conn)
+        fail TransferError { message: "Malformed HTTP status line from S3." }
+    }
+    let status_u64 = std.num.parse_u64(status_parts[1]) ?? 0
+    if status_u64 < 100 || status_u64 > 599 {
+        plain_close(mut conn)
+        fail TransferError { message: "Invalid HTTP status code from S3." }
+    }
+    let status = status_u64.to_i32()
+    let is_http10 = status_parts[0] == "HTTP/1.0"
+    let close_after = is_http10
+    let chunked = false
+    let content_length: Option<u64> = .None
+    let etag = ""
+    let bucket_region = ""
+
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li]
+        li += 1
+        let colon = line.find(":") ?? line.len()
+        if colon >= line.len() { continue }
+        let name = ascii_lower_str(line[0..colon].trim())
+        let val = line[colon + 1..line.len()].trim()
+        if name == "content-length" {
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            if parsed is .Some(n) { content_length = .Some(n) }
+        } else if name == "transfer-encoding" {
+            if ascii_lower_str(val).contains("chunked") { chunked = true }
+        } else if name == "connection" {
+            let lv = ascii_lower_str(val)
+            if lv.contains("close") { close_after = true }
+            else if lv.contains("keep-alive") { close_after = false }
+        } else if name == "etag" {
+            etag = val
+        } else if name == "x-amz-bucket-region" {
+            bucket_region = val
+        }
+    }
+
+    let cl_i64: i64 = if content_length is .Some(n) { n.to_i64() } else { -1 }
+    let no_body = method == "HEAD" || status == 204 || status == 304
+    let mem_body = std.bytes.Bytes.new()
+
+    if !no_body {
+        let write_to_file = !download_path.is_empty() && (status == 200 || status == 206)
+        let out_fd: Option<std.os.Fd> = if write_to_file {
+            .Some(std.sys.Fs.open(download_path, .Truncate)?)
+        } else {
+            .None
+        }
+        let body_err = ""
+        let body_io_err: Option<std.sys.IoError> = .None
+        try {
+            if chunked {
+                plain_stream_chunked(mut conn, out_fd, mut mem_body)?
+            } else if content_length is .Some(n) {
+                plain_stream_exact(mut conn, n, out_fd, mut mem_body)?
+            } else {
+                close_after = true
+                plain_stream_eof(mut conn, out_fd, mut mem_body)?
+            }
+        } catch {
+            TransferError { message } => { body_err = message },
+            std.sys.IoError { kind, path } => { body_io_err = .Some(std.sys.IoError { kind, path }) },
+        }
+        let had_body_err = !body_err.is_empty() || body_io_err.is_some()
+        if move out_fd is .Some(fd) {
+            let close_res = try std.sys.Fs.close(move fd)
+            if had_body_err || close_res.is_err() {
+                let _ = try { std.sys.Fs.remove(download_path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            if !had_body_err && close_res is .Err(ioe) {
+                plain_close(mut conn)
+                fail ioe
+            }
+        }
+        if !body_err.is_empty() {
+            plain_close(mut conn)
+            fail TransferError { message: body_err }
+        }
+        if body_io_err is .Some(ioe) {
+            plain_close(mut conn)
+            fail ioe
+        }
+    } else if !download_path.is_empty() && (status == 200 || status == 206) {
+        let empty_fd = std.sys.Fs.open(download_path, .Truncate)?
+        std.sys.Fs.close(move empty_fd)?
+    }
+
+    if close_after { plain_close(mut conn) }
+    let body_str = if mem_body.is_empty() { "" } else {
+        mem_body.to_str() ?? ""
+    }
+    S3Response { status, body: body_str, etag, content_length: cl_i64, bucket_region }
+}
+
+// ============================================================================
+// macOS Native libcurl HTTPS Keep-Alive Wrapper
+// ============================================================================
+
+priv fn copy_ffi_str(buf: Vec<u8>, n: u64) -> str {
+    if n == 0 { return "" }
+    let take = if n <= buf.len() { n } else { buf.len() }
+    std.text.from_utf8_slice(buf.view_of()[0..take]) ?? ""
+}
+
+priv fn https_exchange(
+    mut handle: u64,
+    ep: S3Endpoint,
+    ca_bundle: str,
+    method: str,
+    target: str,
+    headers: Vec<S3Header>,
+    upload_path: str,
+    req_body: [u8],
+    download_path: str,
+) -> S3Response needs { S3Https } fails { TransferError } {
+    if handle == 0 {
+        handle = S3Https.new()
+        if handle == 0 { fail TransferError { message: "Cannot initialize HTTPS client." } }
+    }
+    let url = "https://${ep.host_header}$target"
+    let hdr_bytes = std.bytes.Bytes.with_capacity(512)
+    for h in headers {
+        hdr_bytes.push_str(h.name)
+        hdr_bytes.push_str(": ")
+        hdr_bytes.push_str(h.value)
+        hdr_bytes.push_byte(10u8)
+    }
+    let m_b: [u8] = method
+    let u_b: [u8] = url
+    let up_b: [u8] = upload_path
+    let dl_b: [u8] = download_path
+    let ca_b: [u8] = ca_bundle
+    let status = S3Https.request(handle, m_b, u_b, hdr_bytes.view_of(), up_b, req_body, dl_b, ca_b, 10)
+    if status < 0 {
+        let err_buf = Vec.filled<u8>(512, 0u8)
+        let err_len = S3Https.copy_error(handle, mut err_buf.items.slice_mut(0, 512))
+        let err_str = copy_ffi_str(err_buf, err_len)
+        if status == -2 {
+            fail TransferError { message: if err_str.is_empty() { "Could not connect to S3 endpoint." } else { "Could not connect: $err_str" } }
+        }
+        if status == -3 {
+            fail TransferError { message: if err_str.is_empty() { "TLS certificate verification failed." } else { "TLS error: $err_str" } }
+        }
+        if status == -4 {
+            fail TransferError { message: "S3 request timed out." }
+        }
+        if status == -6 {
+            fail TransferError { message: if err_str.is_empty() { "Local file I/O error during S3 transfer." } else { err_str } }
+        }
+        fail TransferError { message: if err_str.is_empty() { "Connection closed unexpectedly during S3 transfer." } else { err_str } }
+    }
+
+    let etag_buf = Vec.filled<u8>(512, 0u8)
+    let etag_len = S3Https.copy_etag(handle, mut etag_buf.items.slice_mut(0, 512))
+    let etag = copy_ffi_str(etag_buf, etag_len)
+
+    let reg_buf = Vec.filled<u8>(128, 0u8)
+    let reg_len = S3Https.copy_region(handle, mut reg_buf.items.slice_mut(0, 128))
+    let bucket_region = copy_ffi_str(reg_buf, reg_len)
+
+    let cl = S3Https.content_length(handle)
+    let blen = S3Https.body_len(handle)
+    let body = ""
+    if blen > 0 {
+        let bbuf = Vec.filled<u8>(blen, 0u8)
+        let copied = S3Https.copy_body(handle, mut bbuf.items.slice_mut(0, blen))
+        body = copy_ffi_str(bbuf, copied)
+    }
+    S3Response { status, body, etag, content_length: cl, bucket_region }
+}
+
+// ============================================================================
+// Unified Direct S3 Client (Keep-Alive Across Requests)
+// ============================================================================
+
+priv struct S3Client {
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    plain: PlainHttpConn = PlainHttpConn {},
+    https_handle: u64 = 0,
+}
+
+priv fn s3_client_close(move client: S3Client) needs { std.sys.Net, S3Https } {
+    if move client.plain.fd is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+    if client.https_handle != 0 {
+        if std.os.macos() { S3Https.free(client.https_handle) }
+    }
+}
+
+priv fn s3_check_status(resp: S3Response, allow_206: bool) fails { TransferError, S3Fallback } {
+    let ok = resp.status == 200 || resp.status == 204 || (allow_206 && resp.status == 206)
+    if ok {
+        // S3 CopyObject can return HTTP 200 with an <Error> XML body on server-side failure.
+        if !resp.body.is_empty() && resp.body.contains("<Error>") {
+            let err = parse_s3_error_xml(resp.body)
+            if !err.code.is_empty() {
+                if err.code == "EntityTooLarge" || err.code == "InvalidRequest" { fail S3Fallback {} }
+                if err.code == "InvalidAccessKeyId" || err.code == "AccessDenied" || err.code == "SignatureDoesNotMatch" {
+                    fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
+                }
+                fail TransferError { message: if err.message.is_empty() { err.code } else { "${err.code}: ${err.message}" } }
+            }
+        }
+        return
+    }
+    if resp.status == 301 || resp.status == 307 || resp.status == 308 {
+        fail S3Fallback {}
+    }
+    let err = parse_s3_error_xml(resp.body)
+    if err.code == "PermanentRedirect" || err.code == "AuthorizationHeaderMalformed" || err.code == "EntityTooLarge" {
+        fail S3Fallback {}
+    }
+    if resp.status == 401 || resp.status == 403 ||
+        err.code == "InvalidAccessKeyId" || err.code == "AccessDenied" ||
+        err.code == "SignatureDoesNotMatch" || err.code == "Forbidden" ||
+        err.code == "InvalidToken" || err.code == "ExpiredToken" {
+        fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
+    }
+    if !err.code.is_empty() {
+        fail TransferError { message: if err.message.is_empty() { err.code } else { "${err.code}: ${err.message}" } }
+    }
+    if resp.status == 404 { fail TransferError { message: "S3 object or bucket not found (404)." } }
+    if resp.status == 412 { fail TransferError { message: "PreconditionFailed: The object changed during transfer." } }
+    fail TransferError { message: "S3 operation failed (HTTP ${resp.status})." }
+}
+
+priv fn s3_do_request(
+    mut client: S3Client,
+    method: str,
+    bucket: str,
+    key: str,
+    params: Vec<S3Param>,
+    extra_headers: Vec<S3Header>,
+    upload_path: str,
+    upload_len: u64,
+    req_body: [u8],
+    download_path: str,
+) -> S3Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let canonical_uri = s3_canonical_uri(client.ep, bucket, key)
+    let canonical_query = sigv4_canonical_query(params)
+    let target = if canonical_query.is_empty() { canonical_uri.clone() } else { "$canonical_uri?$canonical_query" }
+    let amz_date = current_amz_date()
+
+    let payload_hash = if !upload_path.is_empty() {
+        if client.ep.https && upload_len > S3_HASH_STREAM_THRESHOLD { "UNSIGNED-PAYLOAD" }
+        else if upload_len == 0 { S3_EMPTY_SHA256 }
+        else { sha256_file_hex(upload_path)? }
+    } else if req_body.len > 0 {
+        std.enc.hex_32(std.crypto.sha256(req_body))
+    } else {
+        S3_EMPTY_SHA256
+    }
+
+    let sign_headers: Vec<S3Header> = [
+        S3Header { name: "host", value: client.ep.host_header.clone() },
+        S3Header { name: "x-amz-content-sha256", value: payload_hash.clone() },
+        S3Header { name: "x-amz-date", value: amz_date.clone() },
+    ]
+    if !client.cfg.session_token.is_empty() {
+        sign_headers.push(S3Header { name: "x-amz-security-token", value: client.cfg.session_token.clone() })
+    }
+    for h in extra_headers {
+        sign_headers.push(S3Header { name: h.name.clone(), value: h.value.clone() })
+    }
+
+    let sig = sigv4_sign_request(
+        SigV4Input { method: method.clone(), canonical_uri, canonical_query, headers: sign_headers, payload_hash: payload_hash.clone() },
+        SigV4Scope {
+            access_key: client.cfg.access_key.clone(),
+            secret_key: client.cfg.secret_key.clone(),
+            aws_region: client.cfg.aws_region.clone(),
+            service: "s3",
+            amz_date: amz_date.clone(),
+        },
+    )
+
+    let wire_headers: Vec<S3Header> = [
+        S3Header { name: "Host", value: client.ep.host_header.clone() },
+        S3Header { name: "x-amz-date", value: amz_date },
+        S3Header { name: "x-amz-content-sha256", value: payload_hash },
+        S3Header { name: "Authorization", value: sig.authorization },
+    ]
+    if !client.cfg.session_token.is_empty() {
+        wire_headers.push(S3Header { name: "x-amz-security-token", value: client.cfg.session_token.clone() })
+    }
+    for h in extra_headers {
+        wire_headers.push(S3Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    if method == "PUT" {
+        let len_str = if !upload_path.is_empty() { "$upload_len" } else { "${req_body.len}" }
+        wire_headers.push(S3Header { name: "Content-Length", value: len_str })
+    }
+
+    if client.ep.https {
+        if !std.os.macos() { fail S3Fallback {} }
+        https_exchange(
+            mut client.https_handle, client.ep, client.cfg.ca_bundle,
+            method, target, wire_headers, upload_path, req_body, download_path,
+        )?
+    } else {
+        plain_http_exchange(
+            mut client.plain, client.ep, client.cfg.rustfs,
+            method, target, wire_headers, upload_path, upload_len, req_body, download_path,
+        )?
+    }
+}
+
+// ============================================================================
+// Accelerated S3 Operations + Parallel Worker Pool for Recursive Transfers
+// ============================================================================
+
+priv fn s3_direct_list(
+    mut client: S3Client,
+    bucket: str,
+    base_prefix: str,
+    deep: bool,
+    max_keys: u64,
+) -> Objects needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let folders: Vec<str> = []
+    let files: Vec<Vec<str>> = []
+    let token = ""
+    let empty_body: [u8; 0] = []
+    loop {
+        let params: Vec<S3Param> = [
+            S3Param { key: "list-type", value: "2" },
+            S3Param { key: "prefix", value: base_prefix.clone() },
+        ]
+        if !deep { params.push(S3Param { key: "delimiter", value: "/" }) }
+        if max_keys > 0 { params.push(S3Param { key: "max-keys", value: "$max_keys" }) }
+        if !token.is_empty() { params.push(S3Param { key: "continuation-token", value: token.clone() }) }
+        let resp = s3_do_request(mut client, "GET", bucket, "", params, [], "", 0, empty_body, "")?
+        s3_check_status(resp, false)?
+        let page = parse_list_objects_xml(resp.body)?
+        for f in move page.folders { folders.push(move f) }
+        for f in move page.files { files.push(move f) }
+        if max_keys > 0 || !page.truncated || page.next_token.is_empty() { break }
+        token = move page.next_token
+    }
+    Objects { folders, files }
+}
+
+priv fn s3_direct_put_file(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let st = std.sys.Fs.lstat(local) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Cannot read local file: $local" },
+    }
+    if st.kind == .Symlink {
+        // Match aws s3 cp --no-follow-symlinks behavior cleanly.
+        fail TransferError { message: "Cannot upload a symbolic link: $local" }
+    }
+    if st.kind != .File {
+        fail Invalid { message: "Select a regular file or use -r for a directory." }
+    }
+    if st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "PUT", bucket, key, [], [], local, st.len, empty_body, "")?
+    s3_check_status(resp, false)?
+}
+
+priv fn s3_direct_put_marker(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "PUT", bucket, key, [], [], "", 0, empty_body, "")?
+    s3_check_status(resp, false)?
+}
+
+priv fn s3_direct_get_file(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "GET", bucket, key, [], [], "", 0, empty_body, local)?
+    s3_check_status(resp, false)?
+}
+
+priv struct S3TransferJob {
+    local: str,
+    key: str,
+    is_marker: bool = false,
+}
+
+priv fn collect_upload_jobs(
+    local: str,
+    key_prefix: str,
+    mut jobs: Vec<S3TransferJob>,
+) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let empty = true
+    for entry in std.sys.Fs.list(local)? {
+        if entry.kind != .File && entry.kind != .Dir { continue }
+        check_key(entry.name)?
+        empty = false
+        let child = child_path(local, entry.name)
+        if entry.kind == .Dir {
+            collect_upload_jobs(child, "$key_prefix${entry.name}/", mut jobs)?
+        } else {
+            jobs.push(S3TransferJob { local: child, key: "$key_prefix${entry.name}", is_marker: false })
+        }
+    }
+    if empty && !key_prefix.is_empty() {
+        jobs.push(S3TransferJob { local: "", key: key_prefix.clone(), is_marker: true })
+    }
+}
+
+priv fn run_worker_batch(
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    bucket: str,
+    upload: bool,
+    job_ch: std.sync.Channel<S3TransferJob>,
+    err_ch: std.sync.Channel<str>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } {
+    let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
+    defer s3_client_close(move client)
+    loop {
+        let job = job_ch.recv() catch { std.sync.ChannelClosed {} => return }
+        let failed_msg = ""
+        try {
+            if upload {
+                if job.is_marker {
+                    s3_direct_put_marker(mut client, bucket, job.key)?
+                } else {
+                    s3_direct_put_file(mut client, bucket, job.key, job.local)?
+                }
+            } else {
+                s3_direct_get_file(mut client, bucket, job.key, job.local)?
+            }
+        } catch {
+            Invalid { message } => { failed_msg = message },
+            TransferError { message } => { failed_msg = message },
+            std.sys.IoError { kind, path } => { failed_msg = "I/O error $kind ($path)" },
+            S3Fallback {} => { failed_msg = "__FALLBACK__" },
+        }
+        if !failed_msg.is_empty() {
+            let _ = err_ch.try_send(failed_msg)
+            job_ch.close()
+            return
+        }
+    }
+}
+
+priv fn s3_run_parallel_jobs(
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    bucket: str,
+    upload: bool,
+    move jobs: Vec<S3TransferJob>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { TransferError, S3Fallback } {
+    if jobs.is_empty() { return }
+    let workers = if jobs.len() < S3_PARALLEL_WORKERS { jobs.len() } else { S3_PARALLEL_WORKERS }
+    if workers <= 1 {
+        let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
+        defer s3_client_close(move client)
+        let job = jobs[0]
+        try {
+            if upload {
+                if job.is_marker { s3_direct_put_marker(mut client, bucket, job.key)? }
+                else { s3_direct_put_file(mut client, bucket, job.key, job.local)? }
+            } else {
+                s3_direct_get_file(mut client, bucket, job.key, job.local)?
+            }
+        } catch {
+            Invalid { message } => fail TransferError { message },
+            TransferError { message } => fail TransferError { message },
+            std.sys.IoError { kind, path } => fail TransferError { message: "I/O error $kind ($path)" },
+            S3Fallback {} => fail S3Fallback {},
+        }
+        return
+    }
+    let job_ch = std.sync.Channel.unbounded<S3TransferJob>()
+    let err_ch = std.sync.Channel.new<str>(workers)
+    defer job_ch.release()
+    defer err_ch.release()
+    for job in move jobs {
+        let _ = job_ch.try_send(move job)
+    }
+    job_ch.close()
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0
+        while w < workers {
+            handles.push(fork { run_worker_batch(cfg, ep, bucket, upload, job_ch, err_ch) })
+            w += 1
+        }
+        for h in move handles { h.join_ok() }
+    }
+    if err_ch.try_recv() is .Ok(err_msg) {
+        if err_msg == "__FALLBACK__" { fail S3Fallback {} }
+        fail TransferError { message: err_msg }
+    }
+}
+
+priv fn execute_s3_direct(
+    cfg: S3DirectConfig,
+    path: ObjectPath,
+    operation: Operation,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+        let ep = resolve_s3_endpoint(cfg, path.bucket)?
+        let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
+        defer s3_client_close(move client)
+        let empty_body: [u8; 0] = []
+
+        match operation {
+            .List | .Browse => {
+                let base = prefix(path.key)
+                let objects = s3_direct_list(mut client, path.bucket, base, false, 0)?
+                return object_listing(objects, base)?
+            },
+            .Version => {
+                let resp = s3_do_request(mut client, "HEAD", path.bucket, path.key, [], [], "", 0, empty_body, "")?
+                s3_check_status(resp, false)?
+                let size: u64 = if resp.content_length >= 0 { resp.content_length.to_u64() } else { 0 }
+                return Response { text: std.json.encode(FileVersion { etag: resp.etag, size }) }
+            },
+            .Range { local, span, etag } => {
+                let dest = local_operand(local)?
+                let hdrs: Vec<S3Header> = [S3Header { name: "Range", value: "bytes=$span" }]
+                if !etag.is_empty() { hdrs.push(S3Header { name: "If-Match", value: etag.clone() }) }
+                let resp = s3_do_request(mut client, "GET", path.bucket, path.key, [], hdrs, "", 0, empty_body, dest)?
+                s3_check_status(resp, true)?
+            },
+            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
+            .MakeDirectory => {
+                if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
+                s3_direct_put_marker(mut client, path.bucket, prefix(path.key))?
+            },
+            .RemoveEmpty => {
+                if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
+                let base = prefix(path.key)
+                // Only need at most 2 keys (the folder marker itself + 1 child) to prove non-emptiness in O(1).
+                let objects = s3_direct_list(mut client, path.bucket, base, false, 2)?
+                if !object_listing(objects, base)?.items.is_empty() {
+                    fail Invalid { message: "Folder no longer empty" }
+                }
+                let resp = s3_do_request(mut client, "DELETE", path.bucket, base, [], [], "", 0, empty_body, "")?
+                s3_check_status(resp, false)?
+            },
+            .Manage { kind, value } => {
+                if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions {
+                    fail Invalid { message: "Choose an S3 file." }
+                }
+                if kind != .Delete {
+                    if !value.starts_with("s3://${path.bucket}/") {
+                        fail Invalid { message: "Choose a location in this bucket." }
+                    }
+                    let dest = object_path(value[5..value.len()])?
+                    let copy_source = "/${sigv4_uri_encode(path.bucket, true)}/${sigv4_uri_encode(path.key, false)}"
+                    let hdrs: Vec<S3Header> = [S3Header { name: "x-amz-copy-source", value: copy_source }]
+                    let copy_resp = s3_do_request(mut client, "PUT", dest.bucket, dest.key, [], hdrs, "", 0, empty_body, "")?
+                    s3_check_status(copy_resp, false)?
+                }
+                if kind != .Duplicate {
+                    try {
+                        let del_resp = s3_do_request(mut client, "DELETE", path.bucket, path.key, [], [], "", 0, empty_body, "")?
+                        s3_check_status(del_resp, false)?
+                    } catch {
+                        S3Fallback {} => {
+                            if kind == .Delete { fail S3Fallback {} }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                        TransferError { message } => {
+                            if kind == .Delete { fail TransferError { message } }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                        std.sys.IoError { .. } => {
+                            if kind == .Delete { fail TransferError { message: "Could not delete S3 object." } }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                    }
+                }
+            },
+            .Upload { local, recursive } => {
+                let file = local_operand(local)?
+                if recursive {
+                    let jobs: Vec<S3TransferJob> = []
+                    collect_upload_jobs(file, prefix(path.key), mut jobs)?
+                    // Pre-check that no single file exceeds the 5 GiB single-PUT limit before starting parallel uploads.
+                    for j in jobs {
+                        if !j.is_marker {
+                            let st = std.sys.Fs.lstat(j.local)?
+                            if st.kind == .File && st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
+                        }
+                    }
+                    s3_run_parallel_jobs(cfg, ep, path.bucket, true, move jobs)?
+                } else {
+                    if path.key.is_empty() || path.key.ends_with("/") {
+                        fail Invalid { message: "Include a file name in the S3 key." }
+                    }
+                    s3_direct_put_file(mut client, path.bucket, path.key, file)?
+                }
+            },
+            .Download { local, recursive } => {
+                let file = local_operand(local)?
+                if recursive {
+                    let base = prefix(path.key)
+                    let objects = s3_direct_list(mut client, path.bucket, base, true, 0)?
+                    if objects.files.is_empty() {
+                        fail TransferError { message: "No objects found under this prefix." }
+                    }
+                    let names: Vec<str> = []
+                    let jobs: Vec<S3TransferJob> = []
+                    for row in objects.files {
+                        if row.len() != 2 && row.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
+                        let rel = relative_key(row[0], base)?
+                        names.push(rel.clone())
+                        if !rel.is_empty() && !rel.ends_with("/") {
+                            jobs.push(S3TransferJob { local: child_path(file, rel), key: row[0].clone(), is_marker: false })
+                        }
+                    }
+                    std.sys.Fs.create_dir(file)?
+                    for name in names {
+                        if name.is_empty() { continue }
+                        let dest = child_path(file, name)
+                        if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
+                        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
+                        if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
+                    }
+                    let seen: std.Set<str> = std.Set.new()
+                    for name in names {
+                        if name.is_empty() || name.ends_with("/") { continue }
+                        let k = if std.os.macos() { fold_case(name) } else { name.clone() }
+                        if seen.contains(k) { fail TransferError { message: "Conflicting local path: $name" } }
+                        let _ = seen.insert(k)
+                    }
+                    s3_run_parallel_jobs(cfg, ep, path.bucket, false, move jobs)?
+                } else {
+                    if path.key.is_empty() || path.key.ends_with("/") {
+                        fail Invalid { message: "Include a file name in the S3 key." }
+                    }
+                    s3_direct_get_file(mut client, path.bucket, path.key, file)?
+                }
+            },
+        }
+        Response {}
+}

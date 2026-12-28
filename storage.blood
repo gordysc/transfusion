@@ -37,7 +37,7 @@ priv service Storage {
     fn execute(address: str, operation: Operation) -> Response from {} fails { Invalid, TransferError, std.sys.IoError }
 }
 
-priv fn dispatch_other(scheme: str, address: str, request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn dispatch_other(scheme: str, address: str, request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError } {
     if scheme != "s3" && (!request.s3.provider.is_empty() || !request.s3.account.is_empty() || (!cloud_scheme(scheme) && !request.s3.project.is_empty())) {
         fail Invalid { message: "The selected provider options do not match this URL." }
     }
@@ -69,7 +69,7 @@ priv fn dispatch_other(scheme: str, address: str, request: Request) -> Response 
     }
 }
 
-priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError } {
     let split = request.remote.find("://") ?? 0
     if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
     let scheme = request.remote[0..split].clone()

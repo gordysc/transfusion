@@ -12,6 +12,7 @@ priv struct S3Options {
     aws_region: str = "",
     endpoint_url: str = "",
     rustfs: bool = false,
+    env: S3Env = S3Env {},
 }
 
 priv struct ObjectPath { bucket: str, key: str }
@@ -246,9 +247,17 @@ priv fn create_marker(opts: S3Options, bucket: str, key: str) needs { std.sys.Pr
     let _ = aws(opts, ["s3api", "put-object", "--bucket=$bucket", "--key=$key"])?
 }
 
-priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs } {
+priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, S3Https, std.tasks.Tasks } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let path = object_path(address)?
+        if resolve_s3_direct(opts)? is .Some(cfg) {
+            let fallback = false
+            let resp = try { execute_s3_direct(cfg, path, operation)? } catch {
+                S3Fallback {} => { fallback = true; Response {} },
+                _ => ?,
+            }
+            if !fallback { return resp }
+        }
         let uri = "s3://${path.bucket}/${path.key}"
         match operation {
             .List | .Browse => return object_listing(list_objects(opts, path, false)?, prefix(path.key))?,

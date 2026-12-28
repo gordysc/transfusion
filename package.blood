@@ -8,6 +8,6 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["transfusion_*"]
-        macos: Link { c_sources: ["macos/dock_icon.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        macos: Link { c_sources: ["macos/dock_icon.m", "macos/s3_https.m"], c_flags: ["-fobjc-arc"], libs: ["curl"], frameworks: ["AppKit"] }
     } }
 }

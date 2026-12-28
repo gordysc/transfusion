@@ -15,7 +15,7 @@ test "browse keeps filenames intact" {
 }
 
 test "desktop SFTP round trip" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, S3Https } {
         let fixture = std.sys.Env.var("TRANSFUSION_TEST_DIR")
         let root = fixture ?? "/tmp"
         let port = std.sys.Env.var("TRANSFUSION_TEST_PORT") ?? ""
@@ -144,7 +144,7 @@ test "password CLI takes no secret argument" {
 }
 
 test "Docker connection uses the project host key only on the configured loopback port" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
         let dev = DevServer { dir: "/project/.dev/sftp", host: "127.0.0.1:2222" }
         let model = Desktop { host: dev.host.clone(), dev, username: "dev" }
         act(mut model, .Connect)?

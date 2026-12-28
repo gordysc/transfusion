@@ -1,7 +1,7 @@
 namespace transfusion
 
 test "RustFS desktop connects, navigates and downloads through the S3 adapter" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
         let binary = std.sys.Env.var("TRANSFUSION_RUSTFS_BINARY") ?? ""
         let tmp = std.r#test.TempDir.with_prefix("transfusion-s3")?
         defer tmp.close_quiet()
@@ -145,4 +145,251 @@ test "S3 list_objects_args bounds remove-empty checks without affecting full lis
     assert object_listing(Objects { folders: [], files: [["folder/", "0"]] }, "folder/")?.items.is_empty()
     assert !object_listing(Objects { folders: [], files: [["folder/", "0"], ["folder/a", "1"]] }, "folder/")?.items.is_empty()
     assert !object_listing(Objects { folders: ["folder/sub/"], files: [["folder/", "0"]] }, "folder/")?.items.is_empty()
+}
+
+test "AWS SigV4 official S3 test vectors (GET Object, PUT Object, List Objects)" {
+    let scope = SigV4Scope {
+        access_key: "AKIAIOSFODNN7EXAMPLE",
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        aws_region: "us-east-1",
+        service: "s3",
+        amz_date: "20130524T000000Z",
+    }
+
+    // Vector 1: GET Object with Range header
+    let v1 = sigv4_sign_request(
+        SigV4Input {
+            method: "GET",
+            canonical_uri: "/test.txt",
+            canonical_query: "",
+            headers: [
+                S3Header { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+                S3Header { name: "Range", value: "bytes=0-9" },
+                S3Header { name: "x-amz-content-sha256", value: S3_EMPTY_SHA256 },
+                S3Header { name: "x-amz-date", value: "20130524T000000Z" },
+            ],
+            payload_hash: S3_EMPTY_SHA256,
+        },
+        scope,
+    )
+    assert v1.signed_headers == "host;range;x-amz-content-sha256;x-amz-date"
+    assert v1.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert v1.authorization == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+    // Vector 2: PUT Object with special URI character ($) and non-empty payload
+    let uri2 = "/${sigv4_uri_encode("test$$file.text", false)}"
+    assert uri2 == "/test%24file.text"
+    let payload2 = sha256_str_hex("Welcome to Amazon S3.")
+    assert payload2 == "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+    let v2 = sigv4_sign_request(
+        SigV4Input {
+            method: "PUT",
+            canonical_uri: uri2,
+            canonical_query: "",
+            headers: [
+                S3Header { name: "Date", value: "Fri, 24 May 2013 00:00:00 GMT" },
+                S3Header { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+                S3Header { name: "x-amz-content-sha256", value: payload2.clone() },
+                S3Header { name: "x-amz-date", value: "20130524T000000Z" },
+                S3Header { name: "x-amz-storage-class", value: "REDUCED_REDUNDANCY" },
+            ],
+            payload_hash: payload2,
+        },
+        scope,
+    )
+    assert v2.signed_headers == "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
+    assert v2.signature == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+
+    // Vector 3: GET Bucket (List Objects) with unsorted query params
+    let q3 = sigv4_canonical_query([
+        S3Param { key: "prefix", value: "J" },
+        S3Param { key: "max-keys", value: "2" },
+    ])
+    assert q3 == "max-keys=2&prefix=J"
+    let v3 = sigv4_sign_request(
+        SigV4Input {
+            method: "GET",
+            canonical_uri: "/",
+            canonical_query: q3,
+            headers: [
+                S3Header { name: "Host", value: "examplebucket.s3.amazonaws.com" },
+                S3Header { name: "x-amz-content-sha256", value: S3_EMPTY_SHA256 },
+                S3Header { name: "x-amz-date", value: "20130524T000000Z" },
+            ],
+            payload_hash: S3_EMPTY_SHA256,
+        },
+        scope,
+    )
+    assert v3.signature == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+
+    // UTF-8 and slash encoding rules
+    assert sigv4_uri_encode("dir/snow ☃.bin", false) == "dir/snow%20%E2%98%83.bin"
+    assert sigv4_uri_encode("dir/snow ☃.bin", true) == "dir%2Fsnow%20%E2%98%83.bin"
+}
+
+test "S3 ListObjectsV2 XML parser handles entities, Unicode, pagination and errors" {
+    let xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>demo</Name>
+  <Prefix>docs/</Prefix>
+  <KeyCount>3</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok&amp;1+2/3==</NextContinuationToken>
+  <Contents>
+    <Key>docs/</Key>
+    <Size>0</Size>
+    <ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag>
+  </Contents>
+  <Contents>
+    <Key>docs/a &amp; b &lt;1&gt; &#x2603;.txt</Key>
+    <LastModified>2026-01-01T00:00:00.000Z</LastModified>
+    <ETag>&quot;abc123&quot;</ETag>
+    <Size>42</Size>
+  </Contents>
+  <CommonPrefixes>
+    <Prefix>docs/sub &apos;dir&apos;/</Prefix>
+  </CommonPrefixes>
+  <CommonPrefixes>
+    <Prefix>docs/nested&#32;folder/</Prefix>
+  </CommonPrefixes>
+</ListBucketResult>
+"""
+    let page = parse_list_objects_xml(xml)?
+    assert page.truncated
+    assert page.next_token == "tok&1+2/3=="
+    assert page.folders.len() == 2
+    assert page.folders[0] == "docs/sub 'dir'/"
+    assert page.folders[1] == "docs/nested folder/"
+    assert page.files.len() == 2
+    assert page.files[0][0] == "docs/" && page.files[0][1] == "0"
+    assert page.files[1][0] == "docs/a & b <1> ☃.txt"
+    assert page.files[1][1] == "42"
+    assert page.files[1][2] == "\"abc123\""
+
+    let listing = object_listing(Objects { folders: page.folders, files: page.files }, "docs/")?
+    assert listing.items.len() == 3
+    assert listing.items[0].folder && listing.items[0].name == "nested folder"
+    assert listing.items[1].folder && listing.items[1].name == "sub 'dir'"
+    assert !listing.items[2].folder && listing.items[2].name == "a & b <1> ☃.txt" && listing.items[2].version == "\"abc123\""
+
+    // Reject DOCTYPE and non-ListBucketResult documents
+    assert (try parse_list_objects_xml("<!DOCTYPE foo><ListBucketResult/>")).is_err()
+    assert (try parse_list_objects_xml("<Error><Code>AccessDenied</Code></Error>")).is_err()
+
+    // Error XML parsing and fallback status checks
+    let err = parse_s3_error_xml("<Error><Code>SignatureDoesNotMatch</Code><Message>Bad &amp; sig</Message></Error>")
+    assert err.code == "SignatureDoesNotMatch" && err.message == "Bad & sig"
+    let is_fb = try { s3_check_status(S3Response { status: 301 }, false)?; false } catch {
+        S3Fallback {} => true,
+        TransferError { .. } => false,
+    }
+    assert is_fb
+    let copy_err = try { s3_check_status(S3Response { status: 200, body: "<Error><Code>EntityTooLarge</Code><Message>too big</Message></Error>" }, false)?; false } catch {
+        S3Fallback {} => true,
+        TransferError { .. } => false,
+    }
+    assert copy_err
+}
+
+test "AWS INI parser, credential precedence, presets and safe CLI fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-s3-cfg")?
+        defer tmp.close_quiet()
+        let cfg_file = "${tmp.path()}/config"
+        let cred_file = "${tmp.path()}/credentials"
+        std.sys.Fs.write_atomic(cfg_file, """
+            [default]
+            region = us-west-2
+            s3 =
+                addressing_style = path
+
+            [profile work]
+            region = eu-central-1
+            endpoint_url = https://storage.example.org:9443/prefix/
+
+            [profile sso-prod]
+            sso_start_url = https://example.awsapps.com/start
+            sso_region = us-east-1
+            region = us-east-1
+
+            [profile assumed]
+            role_arn = arn:aws:iam::123456789012:role/Admin
+            source_profile = work
+            region = us-east-1
+            """)?
+        std.sys.Fs.write_atomic(cred_file, """
+            [default]
+            aws_access_key_id = AK_DEFAULT
+            aws_secret_access_key = SK_DEFAULT
+
+            [work]
+            aws_access_key_id = AK_WORK
+            aws_secret_access_key = SK_WORK
+            aws_session_token = TOK_WORK
+            """)?
+
+        let base_env = S3Env { config_file: cfg_file.clone(), credentials_file: cred_file.clone() }
+
+        // Static profile from files
+        let work_cfg = resolve_s3_direct(S3Options { profile: "work", env: base_env.clone() })?
+        let .Some(w) = work_cfg else { assert false; return }
+        assert w.access_key == "AK_WORK" && w.secret_key == "SK_WORK" && w.session_token == "TOK_WORK"
+        assert w.aws_region == "eu-central-1" && w.endpoint_url == "https://storage.example.org:9443/prefix/"
+        let ep_w = resolve_s3_endpoint(w, "my-bucket")?
+        assert ep_w.https && ep_w.host == "storage.example.org" && ep_w.port == 9443u16
+        assert ep_w.host_header == "storage.example.org:9443" && ep_w.base_path == "/prefix" && ep_w.path_style
+        assert s3_canonical_uri(ep_w, "my-bucket", "a/b c") == "/prefix/my-bucket/a/b%20c"
+
+        // Env vars override default profile when --profile is omitted, but NOT when --profile is explicit
+        let env_override = S3Env {
+            config_file: cfg_file.clone(),
+            credentials_file: cred_file.clone(),
+            access_key: "AK_ENV",
+            secret_key: "SK_ENV",
+            aws_region: "ap-northeast-1",
+        }
+        let .Some(from_env) = resolve_s3_direct(S3Options { env: env_override.clone() })? else { assert false; return }
+        assert from_env.access_key == "AK_ENV" && from_env.aws_region == "ap-northeast-1"
+        let .Some(from_explicit) = resolve_s3_direct(S3Options { profile: "work", env: env_override })? else { assert false; return }
+        assert from_explicit.access_key == "AK_WORK" && from_explicit.aws_region == "eu-central-1"
+
+        // Dynamic profiles (SSO, role_arn) and TRANSFUSION_S3_CLI=1 cleanly fall back to aws CLI
+        assert resolve_s3_direct(S3Options { profile: "sso-prod", env: base_env.clone() })?.is_none()
+        assert resolve_s3_direct(S3Options { profile: "assumed", env: base_env.clone() })?.is_none()
+        assert resolve_s3_direct(S3Options { profile: "missing", env: base_env.clone() })?.is_none()
+        assert resolve_s3_direct(S3Options {
+            rustfs: true,
+            endpoint_url: "http://127.0.0.1:9000",
+            env: S3Env { force_cli: "1" },
+        })?.is_none()
+
+        // --rustfs ignores user env/profile and binds strictly to local loopback credentials
+        let .Some(rfs) = resolve_s3_direct(S3Options { rustfs: true, endpoint_url: "http://127.0.0.1:9123", env: base_env.clone() })? else { assert false; return }
+        assert rfs.rustfs && rfs.access_key == "transfusion" && rfs.secret_key == "transfusion-local" && rfs.aws_region == "us-east-1"
+        let ep_rfs = resolve_s3_endpoint(rfs, "transfusion")?
+        assert !ep_rfs.https && ep_rfs.host == "127.0.0.1" && ep_rfs.port == 9123u16 && ep_rfs.path_style
+
+        // Native AWS S3 virtual-hosted vs dotted-bucket path-style routing
+        let aws_cfg = S3DirectConfig { access_key: "AK", secret_key: "SK", aws_region: "us-west-2" }
+        let ep_vh = resolve_s3_endpoint(aws_cfg, "clean-bucket")?
+        assert ep_vh.https && !ep_vh.path_style && ep_vh.host_header == "clean-bucket.s3.us-west-2.amazonaws.com"
+        assert s3_canonical_uri(ep_vh, "clean-bucket", "dir/file.txt") == "/dir/file.txt"
+        let ep_dot = resolve_s3_endpoint(aws_cfg, "dotted.bucket")?
+        assert ep_dot.https && ep_dot.path_style && ep_dot.host_header == "s3.us-west-2.amazonaws.com"
+        assert s3_canonical_uri(ep_dot, "dotted.bucket", "dir/file.txt") == "/dotted.bucket/dir/file.txt"
+
+        // All S3 presets produce valid direct HTTPS endpoints and regions
+        let r2 = resolve_s3(S3Options { provider: "r2", account: "0123456789abcdef0123456789abcdef", profile: "work", env: base_env.clone() })?
+        let .Some(r2_cfg) = resolve_s3_direct(r2)? else { assert false; return }
+        let ep_r2 = resolve_s3_endpoint(r2_cfg, "photos")?
+        assert ep_r2.https && ep_r2.path_style && ep_r2.host_header == "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
+        assert r2_cfg.aws_region == "auto"
+
+        let b2 = resolve_s3(S3Options { provider: "b2", aws_region: "us-west-004", profile: "work", env: base_env })?
+        let .Some(b2_cfg) = resolve_s3_direct(b2)? else { assert false; return }
+        let ep_b2 = resolve_s3_endpoint(b2_cfg, "archive")?
+        assert ep_b2.https && ep_b2.path_style && ep_b2.host_header == "s3.us-west-004.backblazeb2.com"
+    }
 }

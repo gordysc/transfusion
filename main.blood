@@ -179,7 +179,7 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
         let args = std.os.args()
         try {
             if args.len() == 1 && args[0] == "--sftp-daemon" {
@@ -213,6 +213,7 @@ pub fn main() -> u8 {
             request.s3.rclone_config = rclone_config_env()
             request.s3.rcd_idle_secs = rcd_idle_seconds()
             request.s3.rclone_extra_env = cloud_has_extra_rclone_env()
+            request.s3.env = s3_env_snapshot()
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
             let is_classic = classic_scheme(request.remote.split("://")[0])
             request.ca_file = std.sys.Env.var("TRANSFUSION_CA_FILE") ?? ""

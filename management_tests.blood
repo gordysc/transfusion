@@ -22,7 +22,7 @@ test "management prompts, validation and cancellation do not write" {
     }
 }
 
-priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError } {
+priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, S3Https, std.tasks.Tasks } fails { std.sys.IoError } {
     while s.pending.clone() is .Some(job) {
         finish(mut s, run_job(job))?
         if s.error { std.sys.Stdio.eprintln(s.status); return }
@@ -30,7 +30,7 @@ priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys
 }
 
 test "manage disposable remote files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
         assert valid_mode("600") && !valid_mode("6000")
         let .Some(binary) = std.sys.Env.var("TF_MANAGE_BINARY") else { return }
         let tmp = std.r#test.TempDir.with_prefix("tf-actions")?
