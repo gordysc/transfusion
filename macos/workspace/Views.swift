@@ -240,11 +240,15 @@ struct Preview: View {
     @ObservedObject var queue: QueueModel
     @Environment(\.dismiss) var dismiss
     @State private var mirror = false
-    @State private var confirm = false
     @State private var error = ""
     @State private var skip = false
     var approved: [Change] { plan.approved(mirror: mirror).filter { !skip || $0.step != .replace } }
     var body: some View {
+        let changes = approved
+        let deletions = changes.count(where: \.destructive)
+        let deleteOnly = deletions > 0 && deletions == changes.count
+        let action = deleteOnly ? (queue.running ? "Queue deletion" : "Delete permanently")
+            : (queue.running ? "Queue " : "Apply ") + "\(changes.count) changes"
         VStack(alignment: .leading, spacing: 14) {
             Text(plan.title + " preview").font(.title2.bold())
             if let first = plan.changes.first(where: { $0.source != nil }), let src = first.source {
@@ -256,8 +260,14 @@ struct Preview: View {
                 Toggle("Skip existing files", isOn: $skip)
             }
             if plan.sync { Toggle("Delete unmatched destination items", isOn: $mirror).tint(red) }
-            Text("Includes hidden files and nested folders. Review all replacements.")
-                .foregroundStyle(.secondary)
+            if !deleteOnly {
+                Text("Includes hidden files and nested folders. Review all replacements.")
+                    .foregroundStyle(.secondary)
+            }
+            if deletions > 0 {
+                Text(deletions == 1 ? "1 item will be permanently deleted." : "\(deletions) items will be permanently deleted.")
+                    .foregroundStyle(red)
+            }
             List(plan.changes) { c in
                 HStack {
                     Text(skip && c.step == .replace ? "Skip" : c.step == .keep ? (mirror ? "Delete" : "Keep") : c.step.rawValue)
@@ -278,22 +288,16 @@ struct Preview: View {
             HStack {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Spacer()
-                Button((queue.running ? "Queue " : "Apply ") + "\(approved.count) changes") {
-                    if approved.contains(where: \.destructive) { confirm = true } else { apply() }
-                }.buttonStyle(.borderedProminent).disabled(approved.isEmpty || queue.paused)
+                Button(action) { apply(changes) }
+                    .tint(deletions > 0 ? .red : nil)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(changes.isEmpty || queue.paused)
             }
         }.padding(22).frame(width: 720, height: 480)
-            .confirmationDialog(
-                "Permanently delete \(approved.filter(\.destructive).count) items?",
-                isPresented: $confirm,
-                titleVisibility: .visible
-            ) {
-                Button("Apply and delete", role: .destructive) { apply() }
-            }
     }
 
-    func apply() {
-        do { try queue.start(approved); dismiss() } catch { self.error = error.localizedDescription }
+    func apply(_ changes: [Change]) {
+        do { try queue.start(changes); dismiss() } catch { self.error = error.localizedDescription }
     }
 }
 
