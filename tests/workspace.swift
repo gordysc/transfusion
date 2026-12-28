@@ -1,5 +1,29 @@
 import Foundation
 
+/// Starts the workspace checks: `make test/workspace` builds and runs them.
+///
+/// `@main` marks where the program starts. The app has its own `@main` in `App.swift`, and a program can
+/// have only one, so the test build leaves that file out. The other app files are compiled in, which lets
+/// the checks call them directly.
+@main
+struct WorkspaceTest {
+    /// Runs every check, then ends the process with code 0 on success or 1 on failure.
+    ///
+    /// `@MainActor` keeps the checks on the main thread, where the app itself uses these types.
+    /// A failed `precondition` stops the process at once, so only thrown errors reach `catch`.
+    @MainActor static func main() {
+        do {
+            try smokeTest()
+            print("Workspace checks passed")
+            exit(0)
+        } catch {
+            // Inside `catch`, Swift provides the thrown value as `error`.
+            FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+            exit(1)
+        }
+    }
+}
+
 func smokeTest() throws {
     let tab = Pair()
     precondition(tab.left.place.local && !tab.left.disconnected)

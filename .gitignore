@@ -8,6 +8,7 @@
 *.obj
 /transfusion
 /transfusion-ui
+/transfusion-ui-test
 /Transfusion.app/
 /.dev/sftp/
 /.dev/rustfs/

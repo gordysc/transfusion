@@ -10,7 +10,7 @@ endef
 
 # $(call print_targets,<prefix>): print matching ## descriptions with target names in cyan
 define print_targets
-	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|app/install|test/workspace):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
+	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|app/install|test/workspace|test/workspace-build):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
 endef
 
 # ==================================================================================== #
@@ -79,6 +79,7 @@ OPEN_TARGET := app/bundle
 OPEN := open ./Transfusion.app
 OPEN_SERVER := open -n ./Transfusion.app --args
 WORKSPACE_TEST := test/workspace
+WORKSPACE_TEST_BUILD := test/workspace-build
 
 ## app/workspace: build the native multi-connection window
 .PHONY: app/workspace
@@ -125,7 +126,7 @@ app/run: app/build
 ## app/clean: remove the compiled client
 .PHONY: app/clean
 app/clean:
-	rm -f ./transfusion ./transfusion-ui
+	rm -f ./transfusion ./transfusion-ui ./transfusion-ui-test
 	rm -rf ./Transfusion.app ./Workspace.app
 
 # ==================================================================================== #
@@ -276,8 +277,13 @@ test/workspace-click:
 
 ## test/workspace: exercise local sync, conflict handling and transfer recovery without Docker
 .PHONY: test/workspace
-test/workspace: app/workspace
-	./transfusion-ui --test-workspace
+test/workspace: test/workspace-build
+	./transfusion-ui-test
+
+## test/workspace-build: build the workspace checks as ./transfusion-ui-test
+.PHONY: test/workspace-build
+test/workspace-build:
+	sh macos/workspace/build.sh test
 endif
 
 ## test/all: run unit, workspace and integration tests
@@ -286,12 +292,12 @@ test/all: test/unit $(WORKSPACE_TEST) test/integration
 
 ## test/docker: test every storage provider and the workspace against Docker servers
 .PHONY: test/docker
-test/docker: docker/up $(OPEN_TARGET)
+test/docker: docker/up $(OPEN_TARGET) $(WORKSPACE_TEST_BUILD)
 	sh docker/test-sftp.sh
 	sh docker/test-rustfs.sh
 	sh docker/test-management.sh
 ifdef WORKSPACE_TEST
-	TF_TEST_SERVERS=1 ./transfusion-ui --test-workspace
+	TF_TEST_SERVERS=1 ./transfusion-ui-test
 endif
 	sh docker/classic/test.sh
 	sh docker/test-objects.sh

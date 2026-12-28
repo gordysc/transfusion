@@ -146,11 +146,12 @@ repeat one test afterwards, run its command from the repository root:
 | `sh docker/test-sftp.sh` | SSH key and password sign-in |
 | `sh docker/test-rustfs.sh` | The S3 adapter |
 | `sh docker/test-management.sh` | File operations on both servers |
-| `TF_TEST_SERVERS=1 ./transfusion-ui --test-workspace` | Sync, transfers, editing and recovery on both servers |
+| `TF_TEST_SERVERS=1 ./transfusion-ui-test` | Sync, transfers, editing and recovery on both servers |
 | `sh docker/classic/test.sh` | FTP, both FTPS modes and WebDAV |
 | `sh docker/test-objects.sh` | The S3 presets, Azure Blob and Swift |
 
-These use the last build, so rebuild with `make app/bundle` after a change.
+These use the last build, so rebuild with `make app/bundle` after a change. The
+workspace checks are a separate program: rebuild them with `make test/workspace-build`.
 
 The S3 test uses a temporary prefix and a temporary AWS profile
 against RustFS. It checks the GUI model, binary files, Unicode names,
