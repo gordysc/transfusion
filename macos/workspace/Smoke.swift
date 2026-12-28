@@ -1,0 +1,121 @@
+import Foundation
+
+func smokeTest() throws {
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath()
+        .appendingPathComponent("workspace-" + UUID().uuidString)
+    try privateFolder(root)
+    defer { try? fm.removeItem(at: root) }
+    let local = Place(path: root.path)
+    let a = try local.child("left"), b = try local.child("right")
+    try a.makeFolder(); try b.makeFolder()
+    let first = try a.child("a file"), second = try a.child("nested")
+    try Data("first".utf8).write(to: first.url)
+    try second.makeFolder()
+    try Data("second".utf8).write(to: second.child("two").url)
+    let extra = try b.child("extra")
+    try Data("extra".utf8).write(to: extra.url)
+    let dir = root.appendingPathComponent("queue")
+    func execute(_ changes: [Change]) throws {
+        try privateFolder(dir)
+        try JSONEncoder().encode(Checkpoint(pending: changes))
+            .write(to: dir.appendingPathComponent("queue.json"))
+        try QueueModel(dir).execute()
+    }
+    let preview = try Plan.build(a, b, items: [], mode: "Sync")
+    precondition(preview.approved(mirror: false).count == 3)
+    try execute(preview.approved(mirror: false))
+    let mirror = try Plan.build(a, b, items: [], mode: "Sync")
+    precondition(mirror.approved(mirror: false).isEmpty && mirror.approved(mirror: true).count == 1)
+    try execute(mirror.approved(mirror: true))
+    precondition(!fm.fileExists(atPath: extra.path))
+    let renamed = try Plan.build(a, a, items: a.list().filter(\.folder), mode: "Rename", name: "new")
+    try execute(renamed.approved(mirror: false))
+    precondition(!fm.fileExists(atPath: second.path))
+    let stale = try Plan.build(a, b, items: a.list().filter { !$0.folder }, mode: "Copy")
+    try Data("changed".utf8).write(to: first.url)
+    do { try execute(stale.approved(mirror: false)); fatalError("stale preview accepted") } catch {}
+    let restore = try Plan.build(a, b, items: a.list().filter { !$0.folder }, mode: "Copy")
+    try Data("dest changed".utf8).write(to: b.child("a file").url)
+    do { try execute(restore.approved(mirror: false)); fatalError("changed destination accepted") } catch {}
+    let paused = try QueueModel(dir)
+    paused.pause()
+    do { try paused.execute(); fatalError("pause ignored") } catch Halt.paused {}
+    paused.cancel()
+    let cleared = try QueueModel(dir)
+    precondition(cleared.rows.isEmpty)
+    // Add work while an earlier group is active, then verify both destination files.
+    let groupDir = root.appendingPathComponent("groups")
+    let scheduler = try QueueModel(groupDir)
+    let sourceHash = try first.fingerprint()
+    let groupA = try b.child("group A"), groupB = try b.child("group B")
+    try scheduler.start([Change(step: .copy, target: groupA, source: first, original: sourceHash)])
+    do {
+        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceHash)])
+    } catch {
+        while scheduler.running { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceHash)])
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while scheduler.running, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    guard !scheduler.running, !scheduler.paused, try groupA.fingerprint() == sourceHash,
+          try groupB.fingerprint() == sourceHash else { throw Problem("Queue did not finish both groups") }
+    guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
+    var checkout = binary.deletingLastPathComponent()
+    if checkout
+        .lastPathComponent ==
+        "MacOS"
+    {
+        checkout = checkout.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+    let base = checkout.appendingPathComponent(".dev/sftp")
+    let known = base.appendingPathComponent("known_hosts")
+    let port = try String(contentsOf: known, encoding: .utf8).split(separator: " ")[0].dropFirst(12)
+    let ssh = try Place.parse(
+        "sftp://dev@127.0.0.1:\(port)/~",
+        flags: ["-i", base.appendingPathComponent("id_ed25519").path, "--known-hosts", known.path]
+    ).child(root.lastPathComponent)
+    let s3 = try Place.parse("s3://transfusion", flags: ["--rustfs"]).child(root.lastPathComponent)
+    try ssh.makeFolder(); try s3.makeFolder()
+    defer {
+        for p in [ssh, s3] {
+            if let entries = try? p.list() {
+                for item in entries where !item.folder { try? p.child(item.name).remove(folder: false) }
+            }
+            try? p.remove(folder: true)
+        }
+    }
+    let remote = try ssh.child("a file")
+    try remote.write(from: first.url)
+    let sshDuplicate = try Plan.build(ssh, ssh, items: ssh.list(), mode: "Duplicate", name: "duplicate")
+    try execute(sshDuplicate.approved(mirror: false))
+    let relay = try Plan.build(ssh, s3, items: ssh.list(), mode: "Copy")
+    try execute(relay.approved(mirror: false))
+    let cloud = try s3.child("a file")
+    let copy = try Plan.build(
+        s3,
+        s3,
+        items: s3.list().filter { $0.name == "a file" },
+        mode: "Duplicate",
+        name: "copy"
+    )
+    try execute(copy.approved(mirror: false))
+    var edit = try Edit.begin(cloud)
+    defer { try? fm.removeItem(at: edit.url.deletingLastPathComponent()) }
+    try Data("edited".utf8).write(to: edit.url)
+    try edit.upload()
+    try cloud.write(from: first.url)
+    do { try edit.upload(); fatalError("overwrote newer edit") } catch {}
+    let data = Data(repeating: 65, count: chunk + 512)
+    try data.write(to: first.url)
+    let big = try s3.child("large")
+    try big.write(from: first.url)
+    let c = try Change(step: .copy, target: extra, source: big, original: big.fingerprint(), size: data.count)
+    let partial = dir.appendingPathComponent(c.id.uuidString).appendingPathComponent("partial")
+    try privateFolder(partial.deletingLastPathComponent())
+    try data.prefix(chunk).write(to: partial)
+    try JSONEncoder().encode(Checkpoint(pending: [c], partial: [c.id.uuidString: digest(partial)]))
+        .write(to: dir.appendingPathComponent("queue.json"))
+    try QueueModel(dir).execute()
+    let result = try Data(contentsOf: extra.url)
+    precondition(result == data)
+}

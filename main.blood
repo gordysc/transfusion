@@ -79,6 +79,17 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]
     let count = args.len() - i - 1
+    if count == 1 && (verb == "entries" || verb == "remove-file" || verb == "remove-empty" || verb == "version-of") {
+        let operation: Operation = if verb == "entries" { .Browse } else if verb == "version-of" { .Version }
+            else if verb == "remove-empty" { .RemoveEmpty } else { .Manage { kind: .Delete, value: "" } }
+        return Request { remote: args[i+1].clone(), operation, options, s3 }
+    }
+    if count == 4 && verb == "read-range" {
+        return Request { remote: args[i+1].clone(), operation: .Range { local: args[i+2].clone(), span: args[i+3].clone(), etag: args[i+4].clone() }, options, s3 }
+    }
+    if count == 2 && verb == "clone-file" {
+        return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Duplicate, value: args[i+2].clone() }, options, s3 }
+    }
     if count == 2 && (verb == "put" || verb == "get") {
         let upload = verb == "put"
         let local = args[if upload { i + 1 } else { i + 2 }].clone()
@@ -107,13 +118,19 @@ pub fn main() -> u8 {
             let request = parse(args)?
             request.s3.home = std.sys.Env.var("HOME") ?? ""
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
+            if request.options.password && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
+                request.options.socket = socket
+                request.options.askpass = askpass_path()?
+            }
             let output = dispatch(request)?
             match request.operation {
                 .Upload { .. } => std.sys.Stdio.eprintln("Upload complete."),
                 .Download { .. } => std.sys.Stdio.eprintln("Download complete."),
                 .MakeDirectory => std.sys.Stdio.eprintln("Directory created."),
                 .List => std.sys.Stdio.write_out(output.text)?,
-                .Browse | .Manage { .. } => (),
+                .Browse => std.sys.Stdio.write_out(std.json.encode(output.items))?,
+                .Version => std.sys.Stdio.write_out(output.text)?,
+                .Range { .. } | .RemoveEmpty | .Manage { .. } => (),
             }
             0
         } catch {

@@ -3,6 +3,8 @@ set -eu
 
 contents=Transfusion.app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources"
+rm -rf "$contents/MacOS/Workspace.app"
+cp -R Workspace.app "$contents/MacOS/"
 cp macos/Info.plist "$contents/"
 install -m 755 transfusion "$contents/MacOS/transfusion"
 install -m 755 macos/askpass "$contents/Resources/askpass"

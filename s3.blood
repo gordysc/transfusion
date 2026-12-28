@@ -201,6 +201,19 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs 
                     }
                 }
             },
+            .Version => {
+                let text = aws(opts, ["s3api", "head-object", "--bucket=${path.bucket}", "--key=${path.key}", "--query", "{etag:ETag,size:ContentLength}"])?
+                return Response { text }
+            },
+            .Range { local, span, etag } => {
+                let _ = aws(opts, ["s3api", "get-object", "--bucket=${path.bucket}", "--key=${path.key}", "--range=bytes=$span", "--if-match=$etag", local_operand(local)?])?
+            },
+            .RemoveEmpty => {
+                if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
+                let objects = list_objects(opts, path, false)?
+                if !object_listing(objects, prefix(path.key))?.items.is_empty() { fail Invalid { message: "Folder no longer empty" } }
+                let _ = aws(opts, ["s3api", "delete-object", "--bucket=${path.bucket}", "--key=${prefix(path.key)}"])?
+            },
             .MakeDirectory => {
                 if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
                 create_marker(opts, path.bucket, prefix(path.key))?
