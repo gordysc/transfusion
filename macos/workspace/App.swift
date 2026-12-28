@@ -1,7 +1,20 @@
 import SwiftUI
 
+// Launch Services can deliver only the argument event on a cold --folders launch.
+// Request a normal reopen once if SwiftUI has not presented its scene.
+final class LaunchDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) {
+                NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: .init())
+            }
+        }
+    }
+}
+
 @main
 struct TransfusionWorkspace: App {
+    @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
     @StateObject var desk: Desk
     init() {
         do {
