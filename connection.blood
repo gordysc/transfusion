@@ -114,56 +114,67 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                     }
                     if s.choosing_provider {
                         v.col("presets", ui.Box { gap: 3.0 }) { mut v =>
-                            for name in ["", "b2", "dreamobjects", "azure", "swift", "rackspace", "r2", "spaces", "wasabi", "minio", "rustfs"] {
+                            for name in ["", "dropbox", "gdrive", "onedrive", "business", "box", "b2", "dreamobjects", "azure", "swift", "rackspace", "r2", "spaces", "wasabi", "minio", "rustfs"] {
                                 auth_choice(mut v, if name.is_empty() { "Amazon S3 or custom" } else { provider_title(name) },
                                     "externaldrive.fill", name == chosen, .Preset { name: name.clone() })
                             }
                         }
                     }
-                    v.col("bucket", ui.Box { gap: 6.0 }) { mut v =>
-                        strong(mut v, if cloud { "Container or prefix" } else { "Bucket or S3 path" }, 13.0)
-                        v.field("uri", if cloud { "container/photos" } else { "s3://my-bucket/photos" }, s.bucket, field) { move value => Event.Bucket { value } }
-                    }
-                    v.row("config", ui.Box { gap: 10.0 }) { mut v =>
-                        v.col("profile", ui.Box { gap: 6.0 }) { mut v =>
-                            strong(mut v, if cloud { "rclone remote" } else { "AWS profile" }, 13.0)
-                            v.field("value", if cloud { "Remote name" } else { "Default" }, s.aws_options.profile, field) { move value => Event.Profile { value } }
+                    if drive_scheme(chosen) {
+                        strong(mut v, "Account label or starting folder", 13.0)
+                        v.field("drive-label", "work or work/Reports", s.bucket, field) { move value => Event.Bucket { value } }
+                        caption(mut v, "Choose a local label, then sign in using your browser.")
+                        v.row("drive-actions", ui.Box { gap: 10.0 }) { mut v =>
+                            action(mut v, "signin", "Sign in", .DriveAuth { action: "signin" })
+                            action(mut v, "signout", "Sign out on this Mac", .DriveAuth { action: "signout" })
                         }
-                        if chosen != "azure" && chosen != "r2" {
-                            v.col("region", ui.Box { gap: 6.0 }) { mut v =>
-                                strong(mut v, "Region", 13.0)
-                                let hint = if chosen == "dreamobjects" { "us-east-005" }
-                                    else if chosen == "minio" || chosen == "rustfs" { "us-east-1" }
-                                    else if cloud || chosen.is_empty() { "From profile" } else { "Required" }
-                                v.field("value", hint, s.aws_options.aws_region, field) { move value => Event.Region { value } }
+                        caption(mut v, "Connect reopens a signed-in account.")
+                    } else {
+                        v.col("bucket", ui.Box { gap: 6.0 }) { mut v =>
+                            strong(mut v, if cloud { "Container or prefix" } else { "Bucket or S3 path" }, 13.0)
+                            v.field("uri", if cloud { "container/photos" } else { "s3://my-bucket/photos" }, s.bucket, field) { move value => Event.Bucket { value } }
+                        }
+                        v.row("config", ui.Box { gap: 10.0 }) { mut v =>
+                            v.col("profile", ui.Box { gap: 6.0 }) { mut v =>
+                                strong(mut v, if cloud { "rclone remote" } else { "AWS profile" }, 13.0)
+                                v.field("value", if cloud { "Remote name" } else { "Default" }, s.aws_options.profile, field) { move value => Event.Profile { value } }
+                            }
+                            if chosen != "azure" && chosen != "r2" {
+                                v.col("region", ui.Box { gap: 6.0 }) { mut v =>
+                                    strong(mut v, "Region", 13.0)
+                                    let hint = if chosen == "dreamobjects" { "us-east-005" }
+                                        else if chosen == "minio" || chosen == "rustfs" { "us-east-1" }
+                                        else if cloud || chosen.is_empty() { "From profile" } else { "Required" }
+                                    v.field("value", hint, s.aws_options.aws_region, field) { move value => Event.Region { value } }
+                                }
                             }
                         }
-                    }
-                    if chosen == "r2" {
-                        v.field("account-id", "Cloudflare account ID", s.aws_options.account, field) { move value => Event.AccountId { value } }
-                    }
-                    if chosen == "swift" {
-                        v.field("project", "Project (defaults to remote)", s.aws_options.project, field) { move value => Event.CloudProject { value } }
-                    }
-                    if cloud {
-                        caption(mut v, "Uses credentials from rclone config.")
-                    } else if chosen == "minio" || chosen == "rustfs" {
-                        strong(mut v, "Server URL", 13.0)
-                        v.field("endpoint", "https://storage.example.com:9000", s.aws_options.endpoint_url, field) { move value => Event.EndpointUrl { value } }
-                    } else if !chosen.is_empty() {
-                        match try resolve_s3(s.aws_options) {
-                            .Ok(opts) => caption(mut v, opts.endpoint_url),
-                            .Err(Invalid { message }) => caption(mut v, message),
+                        if chosen == "r2" {
+                            v.field("account-id", "Cloudflare account ID", s.aws_options.account, field) { move value => Event.AccountId { value } }
                         }
-                    } else {
-                        caption(mut v, "Uses AWS CLI v2 credentials.")
-                        v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                            v.on_click(.Settings)
-                            icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
-                            text_line(mut v, "Custom S3 endpoint", 13.0, ui.FACE_MONO, accent())
+                        if chosen == "swift" {
+                            v.field("project", "Project (defaults to remote)", s.aws_options.project, field) { move value => Event.CloudProject { value } }
                         }
-                        if s.settings || !s.aws_options.endpoint_url.is_empty() {
-                            v.field("endpoint", "https://storage.example.com", s.aws_options.endpoint_url, field) { move value => Event.EndpointUrl { value } }
+                        if cloud {
+                            caption(mut v, "Uses credentials from rclone config.")
+                        } else if chosen == "minio" || chosen == "rustfs" {
+                            strong(mut v, "Server URL", 13.0)
+                            v.field("endpoint", "https://storage.example.com:9000", s.aws_options.endpoint_url, field) { move value => Event.EndpointUrl { value } }
+                        } else if !chosen.is_empty() {
+                            match try resolve_s3(s.aws_options) {
+                                .Ok(opts) => caption(mut v, opts.endpoint_url),
+                                .Err(Invalid { message }) => caption(mut v, message),
+                            }
+                        } else {
+                            caption(mut v, "Uses AWS CLI v2 credentials.")
+                            v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                                v.on_click(.Settings)
+                                icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
+                                text_line(mut v, "Custom S3 endpoint", 13.0, ui.FACE_MONO, accent())
+                            }
+                            if s.settings || !s.aws_options.endpoint_url.is_empty() {
+                                v.field("endpoint", "https://storage.example.com", s.aws_options.endpoint_url, field) { move value => Event.EndpointUrl { value } }
+                            }
                         }
                     }
                 } else if !s.scheme.is_empty() {

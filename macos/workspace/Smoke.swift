@@ -5,6 +5,11 @@ func smokeTest() throws {
     let saved = try JSONDecoder().decode(Saved.self, from: Data(json.utf8)).place()
     precondition(saved.address == "swift://files/start" && saved.virtualFolders)
     precondition(saved.flags == ["--project", "work", "--profile", "team", "--region", "DFW"])
+    for provider in ["dropbox", "gdrive", "onedrive", "business", "box"] {
+        let data = #"{"host":"work/Docs","username":"","identity":"","known_hosts":"","password_mode":false,"s3":true,"provider":"\#(provider)"}"#
+        let drive = try JSONDecoder().decode(Saved.self, from: Data(data.utf8)).place()
+        precondition(drive.address == provider + "://work/Docs" && drive.flags.isEmpty)
+    }
     let root = fm.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("workspace-" + UUID().uuidString)
     try privateFolder(root)

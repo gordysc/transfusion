@@ -22,11 +22,13 @@ priv service Storage {
 priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
     let split = request.remote.find("://") ?? 0
     if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
-    let scheme = request.remote[0..split]
+    let scheme = request.remote[0..split].clone()
     let address = request.remote[split + 3..request.remote.len()].clone()
     if scheme != "s3" && (!request.s3.provider.is_empty() || !request.s3.account.is_empty() || (!cloud_scheme(scheme) && !request.s3.project.is_empty())) {
         fail Invalid { message: "The selected provider options do not match this URL." }
     }
+    if drive_scheme(scheme) { return drive_request(scheme, address, request)? }
+    if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
     match scheme {
         "s3" => {
             if request.options.password || !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() {

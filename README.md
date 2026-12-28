@@ -6,6 +6,9 @@ A native macOS file transfer app written in [Blood](https://blood-lang.org/).
 Connect to SFTP, FTP, FTPS, WebDAV, Amazon S3 and [ten more object
 storage providers](docs/object-storage.md), including B2, Azure Blob and Swift.
 
+[Cloud drives](docs/drives.md) include Dropbox, Google Drive, OneDrive,
+OneDrive for Business and Box. Choose **Storage** and open **Provider** to sign in.
+
 ## Quick start
 
 Install Blood and the Xcode command line tools, then build and open the app:

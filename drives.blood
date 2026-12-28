@@ -1,0 +1,51 @@
+namespace transfusion
+
+priv fn drive_scheme(name: str) -> bool {
+    name == "dropbox" || name == "gdrive" || name == "onedrive" || name == "business" || name == "box"
+}
+
+priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+    if !job.s3.profile.is_empty() || !job.s3.aws_region.is_empty() || !job.s3.project.is_empty() ||
+        job.s3.rustfs || !job.s3.endpoint_url.is_empty() || job.options.password ||
+        !job.options.identity.is_empty() || !job.options.known_hosts.is_empty() {
+        fail Invalid { message: "Use a drive account label in the URL without SSH or storage options." }
+    }
+    let path = cloud_path(address)?
+    let value = ""
+    let action = match job.operation {
+        .List | .Browse => if job.drive_auth.is_empty() { "ls" } else { job.drive_auth.clone() },
+        .MakeDirectory => "mkdir",
+        .RemoveEmpty => "rmdir",
+        .Upload { local, recursive } => { value = local_operand(local)?; if recursive { "put-r" } else { "put" } },
+        .Download { local, recursive } => { value = local_operand(local)?; if recursive { "get-r" } else { "get" } },
+        .Manage { kind, value: target } => {
+            if kind == .Permissions { fail Invalid { message: "Permissions require SFTP." } }
+            if kind != .Delete {
+                let base = "$scheme://${path.bucket}/"
+                if !target.starts_with(base) { fail Invalid { message: "Choose a destination in this drive." } }
+                value = target[base.len()..target.len()].clone()
+                check_key(value)?
+                if value.is_empty() || value.ends_with("/") || value == path.key { fail Invalid { message: "Choose another filename." } }
+            }
+            action_name(kind)
+        },
+        .Version | .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+    }
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
+    let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/macos/drives.py" }
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", helper, scheme.clone(), path.bucket.clone(), path.key.clone(), action.clone(), value]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }
+    if action != "ls" { return Response {} }
+    let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Invalid cloud drive listing." },
+    }
+    order(mut items)
+    let text = ""
+    for item in items {
+        let suffix = if item.folder { "/" } else { "" }
+        text.push("${item.name}$suffix\n")
+    }
+    Response { items, text }
+}

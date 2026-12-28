@@ -207,3 +207,8 @@ docker/classic-test: app/deps
 .PHONY: docker/objects-test
 docker/objects-test: docker/rustfs-up app/build
 	sh docker/test-objects.sh
+
+## test/drives: exercise cloud drive accounts and transfers locally with rclone
+.PHONY: test/drives
+test/drives: app/build
+	/usr/bin/python3 tests/drives.py

@@ -78,7 +78,7 @@ struct Place: Codable, Hashable {
 
     static func parse(_ raw: String, flags: [String] = []) throws -> Place {
         if raw.hasPrefix("/") { return Place(path: (raw as NSString).standardizingPath) }
-        guard let sep = raw.range(of: "://"), ["sftp", "s3", "swift", "rackspace", "azure"].contains(String(raw[..<sep.lowerBound])) else {
+        guard let sep = raw.range(of: "://"), ["sftp", "s3", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box", "azure"].contains(String(raw[..<sep.lowerBound])) else {
             throw Problem("Enter an absolute path, sftp://user@host/~/ or s3://bucket/")
         }
         let tail = raw[sep.upperBound...]

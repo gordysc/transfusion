@@ -10,6 +10,11 @@ priv fn usage() -> str {
       transfusion [options] get REMOTE LOCAL
       transfusion [options] ls REMOTE
       transfusion [options] mkdir REMOTE
+      transfusion signin DRIVE
+      transfusion signout DRIVE
+
+    DRIVE uses dropbox://work, gdrive://personal, onedrive://home,
+    business://work or box://work. Append a folder or filename for transfers.
 
     REMOTE is sftp://[user@]host[:port]/path or sftp://host/~/relative-path.
     For FTP use ftp://[user@]host[:port]/path, ftps:// for explicit TLS
@@ -41,6 +46,7 @@ priv fn usage() -> str {
 priv struct Invalid { message: str }
 
 priv struct Request {
+    drive_auth: str = "",
     secret: str = "",
     remote: str,
     operation: Operation,
@@ -92,6 +98,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]
     let count = args.len() - i - 1
+    if count == 1 && !recursive && (verb == "signin" || verb == "signout") {
+        return Request { drive_auth: verb.clone(), remote: args[i+1].clone(), operation: .List, options, s3 }
+    }
     if count == 1 && (verb == "entries" || verb == "remove-file" || verb == "remove-empty" || verb == "version-of") {
         let operation: Operation = if verb == "entries" { .Browse } else if verb == "version-of" { .Version }
             else if verb == "remove-empty" { .RemoveEmpty } else { .Manage { kind: .Delete, value: "" } }
