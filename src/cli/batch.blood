@@ -1,0 +1,61 @@
+namespace transfusion
+
+// Both commands read one JSON operation per line from stdin and return the exit code.
+
+priv fn run_sftp_batch(request: Request) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Invalid, TransferError, std.sys.IoError } {
+    if !request.remote.starts_with("sftp://") {
+        fail Invalid { message: "sftp-batch requires an sftp:// target." }
+    }
+    let server = endpoint(request.remote[7u64..request.remote.len()])?
+    let raw = std.sys.Stdio.read_all_bytes(16_777_216u64)?
+    let body = raw.to_str() catch {
+        std.Malformed { .. } => fail Invalid { message: "Invalid UTF-8 in SFTP batch input." },
+    }
+    let ops: Vec<DaemonOp> = []
+    for line in body.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let op = std.json.decode<DaemonOp>(trimmed) catch {
+            std.json.Bad { .. } => fail Invalid { message: "Invalid JSON line in SFTP batch input." },
+        }
+        ops.push(move op)
+    }
+    let results = daemon_execute_batch(server, request.options, ops)?
+    std.sys.Stdio.write_out(std.json.encode(results))?
+    let failed = false
+    for err in results {
+        if !err.is_empty() { failed = true }
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn run_s3_batch(request: Request) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Dns, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError } {
+    if !request.remote.starts_with("s3://") {
+        fail Invalid { message: "s3-batch requires an s3:// target." }
+    }
+    if request.options.password || !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() {
+        fail Invalid { message: "SSH options cannot be used with S3." }
+    }
+    let target = object_path(request.remote[5u64..request.remote.len()])?
+    let resolved = resolve_s3(request.s3)?
+    let raw = std.sys.Stdio.read_all_bytes(16_777_216u64)?
+    let body = raw.to_str() catch {
+        std.Malformed { .. } => fail Invalid { message: "Invalid UTF-8 in S3 batch input." },
+    }
+    let ops: Vec<S3DaemonOp> = []
+    for line in body.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let op = std.json.decode<S3DaemonOp>(trimmed) catch {
+            std.json.Bad { .. } => fail Invalid { message: "Invalid JSON line in S3 batch input." },
+        }
+        ops.push(move op)
+    }
+    let results = s3_execute_batch_items(resolved, target.bucket, ops)?
+    std.sys.Stdio.write_out(std.json.encode(results))?
+    let failed = false
+    for item in results {
+        if !item.ok { failed = true }
+    }
+    if failed { 1 } else { 0 }
+}

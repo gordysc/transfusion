@@ -1,0 +1,43 @@
+namespace transfusion
+
+priv fn warn_if_unencrypted(request: Request) needs { std.sys.Stdio } {
+    let machine_output = request.command == .SftpBatch ||
+        request.command == .S3Batch ||
+        request.operation is .Browse ||
+        request.operation is .BrowseTree ||
+        request.operation is .Version ||
+        request.operation is .Batch { .. }
+    if !machine_output && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
+        std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
+    }
+}
+
+/// Prints the result and returns the exit code.
+priv fn print_response(operation: Operation, output: Response) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match operation {
+        .Upload { .. } => std.sys.Stdio.eprintln("Upload complete."),
+        .Download { .. } => std.sys.Stdio.eprintln("Download complete."),
+        .MakeDirectory => std.sys.Stdio.eprintln("Directory created."),
+        .List => std.sys.Stdio.write_out(output.text)?,
+        .Browse | .BrowseTree => std.sys.Stdio.write_out(std.json.encode(output.items))?,
+        .Version => std.sys.Stdio.write_out(output.text)?,
+        .Batch { .. } => {
+            if !output.text.is_empty() {
+                std.sys.Stdio.write_out(output.text)?
+            } else {
+                std.sys.Stdio.write_out(std.json.encode(BatchReport {
+                    completed: output.completed,
+                    failures: output.failures.clone(),
+                }))?
+            }
+            if !output.failures.is_empty() {
+                for failure in output.failures {
+                    std.sys.Stdio.eprintln("transfusion: ${failure.message}")
+                }
+                return 1
+            }
+        },
+        .Range { .. } | .RemoveEmpty | .Manage { .. } => (),
+    }
+    0
+}
