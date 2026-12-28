@@ -36,7 +36,7 @@ Replace the example profiles, buckets and account ID with your own.
 ./transfusion --provider rustfs --profile local --endpoint-url http://127.0.0.1:9000 ls s3://transfusion
 ```
 
-For the repository's local RustFS service, run `make docker/rustfs-up`.
+For the repository's local RustFS service, run `make rustfs/up`.
 The last example uses a profile named `local` with the Docker access key
 `transfusion` and secret `transfusion-local`. The existing `--rustfs` shortcut
 supplies these automatically and reads the published port.

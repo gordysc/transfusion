@@ -87,7 +87,7 @@ final class PaneModel: ObservableObject, Identifiable {
             let known = base.appendingPathComponent("known_hosts")
             let fields = try String(contentsOf: known, encoding: .utf8).split(separator: " ")
             guard let host = fields.first, host.hasPrefix("[127.0.0.1]:"),
-                  let port = UInt16(host.dropFirst(12)) else { throw Problem("Run make docker/up first.") }
+                  let port = UInt16(host.dropFirst(12)) else { throw Problem("Run make sftp/up first.") }
             try load(Place.parse(
                 "sftp://dev@127.0.0.1:\(port)/~",
                 flags: ["-i", base.appendingPathComponent("id_ed25519").path, "--known-hosts", known.path]
