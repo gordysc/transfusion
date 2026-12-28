@@ -90,6 +90,39 @@ files without a confirmation prompt.
 - Exit codes are `0` for success, `1` for transfer or I/O errors and `2` for
   invalid arguments. Listings go to stdout and status messages go to stderr.
 
+## Local SFTP server
+
+With Docker Compose running, start the development server from the repo root.
+
+```sh
+make docker/up
+```
+
+This starts an OpenSSH container bound to loopback, creates a development
+client key in `.dev/sftp/`, and reads the server's public key directly from
+the container. It prints absolute paths for the GUI. Your personal SSH
+configuration and known hosts file stay unchanged.
+
+| GUI field | Value |
+| --- | --- |
+| Server | `127.0.0.1:2222` |
+| Sign in with | **Password** |
+| Username | `dev` |
+| SSH options → Known hosts | Absolute path to `.dev/sftp/known_hosts` printed by `make docker/up` |
+| Password when prompted | `transfusion` |
+
+For **SSH key**, enter `dev@127.0.0.1:2222` and use the printed private key
+and known hosts paths. Use the numeric address so it matches the host entry.
+Both methods start in the writable `/files` directory with a sample
+`welcome.txt`. These credentials are public and intended only for local testing.
+
+- `make docker/ls` lists files through the Transfusion CLI using the test key.
+- `make docker/status` and `make docker/logs` show container health and logs.
+- `make docker/down` stops the server. The Docker volume preserves uploads and
+  the server host key across restarts.
+- If port 2222 is busy, use `make docker/up SFTP_PORT=2223` and connect to
+  the address printed by the command.
+
 ## Development
 
 Run `make` for all targets or `make test/help` for one section.

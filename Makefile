@@ -1,4 +1,4 @@
-SECTIONS := app check test
+SECTIONS := app docker check test
 
 # $(call section,<ansi color code>,<title>): print a colored section header with dividers
 define section
@@ -23,6 +23,8 @@ help:
 	$(call print_targets,help)
 	$(call section,36,🩸 APPLICATION)
 	$(call print_targets,app/)
+	$(call section,34,🐳 DOCKER)
+	$(call print_targets,docker/)
 	$(call section,35,🔎 CHECKS)
 	$(call print_targets,check/)
 	$(call section,32,🧪 TESTS)
@@ -76,6 +78,38 @@ app/run: app/build
 app/clean:
 	rm -f ./transfusion
 	rm -rf ./Transfusion.app
+
+# ==================================================================================== #
+# DOCKER
+# ==================================================================================== #
+
+## docker/help: show the help for the local SFTP server
+
+## docker/up: start the local SFTP server and prepare development SSH keys
+.PHONY: docker/up
+docker/up:
+	docker compose up -d --build --wait sftp
+	@sh docker/setup-sftp.sh
+
+## docker/down: stop the server and preserve uploaded files and host keys
+.PHONY: docker/down
+docker/down:
+	docker compose down
+
+## docker/status: show the server status and published port
+.PHONY: docker/status
+docker/status:
+	docker compose ps
+
+## docker/logs: follow the SFTP server logs
+.PHONY: docker/logs
+docker/logs:
+	docker compose logs -f sftp
+
+## docker/ls: list the running server's files with Transfusion
+.PHONY: docker/ls
+docker/ls: app/build
+	./transfusion -i .dev/sftp/id_ed25519 --known-hosts .dev/sftp/known_hosts ls "sftp://dev@$$(docker compose port sftp 22)"
 
 # ==================================================================================== #
 # CHECKS

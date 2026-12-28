@@ -1,0 +1,10 @@
+HostKey /data/host_ed25519
+AllowUsers dev
+PasswordAuthentication yes
+PubkeyAuthentication yes
+AuthorizedKeysFile /data/authorized_keys
+DisableForwarding yes
+PermitTTY no
+ChrootDirectory /data/home
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp -d /files

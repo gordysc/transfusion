@@ -1,0 +1,15 @@
+services:
+  sftp:
+    build: ./docker/sftp
+    ports:
+      - "127.0.0.1:${SFTP_PORT:-2222}:22"
+    volumes:
+      - sftp-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /var/run/sshd.pid && /usr/sbin/sshd -t"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+volumes:
+  sftp-data:

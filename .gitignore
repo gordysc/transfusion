@@ -8,3 +8,4 @@
 *.obj
 /transfusion
 /Transfusion.app/
+/.dev/sftp/
