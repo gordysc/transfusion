@@ -366,7 +366,11 @@ struct Place: Codable, Hashable {
         local ? "This Mac" : flags.contains("--rustfs") ? "RustFS" : String(root.components(separatedBy: "://").last ?? root)
     }
 
-    var socket: String { "/tmp/tf-" + session.uuidString + "/ssh" }
+    var socket: String {
+        let key = root + "\n" + flags.joined(separator: "\n")
+        let tag = SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "/tmp/tf-" + session.uuidString.prefix(12) + "/" + tag
+    }
     var parent: Place {
         var p = self
         p.path = (path as NSString).deletingLastPathComponent
@@ -419,7 +423,9 @@ struct Place: Codable, Hashable {
     @discardableResult func run(_ args: [String], register: ((Process) -> Void)? = nil) throws -> Data {
         let password = flags.contains("--password")
         let sftp = root.hasPrefix("sftp://")
-        let bulk = args.first == "put" || args.first == "get"
+        let serialize = sftp && !fm.fileExists(atPath: socket)
+        if serialize { loginLock.lock() }
+        defer { if serialize { loginLock.unlock() } }
         var secret: Data?
         if password && !sftp {
             secret = try loginLock.withLock {
@@ -442,9 +448,10 @@ struct Place: Codable, Hashable {
             var env = ProcessInfo.processInfo.environment
             env["TF_CLASSIC_STDIN"] = "1"
             process.environment = env
-        } else if sftp && (password || !bulk) {
+        } else if sftp {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
-            try loginLock.withLock { try privateFolder(dir) }
+            if serialize { try privateFolder(dir) }
+            else { try loginLock.withLock { try privateFolder(dir) } }
             var env = ProcessInfo.processInfo.environment
             if password { env["TF_SAVED_SERVER"] = passwordAccount }
             env["TF_WORKSPACE_SOCKET"] = socket

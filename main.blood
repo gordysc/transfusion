@@ -106,11 +106,51 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
             else if verb == "remove-empty" { .RemoveEmpty } else { .Manage { kind: .Delete, value: "" } }
         return Request { remote: args[i+1].clone(), operation, options, s3 }
     }
+    if count >= 2 && verb == "remove-file" {
+        let steps: Vec<BatchStep> = []
+        for k in 0..count {
+            let target = args[i + 1 + k].clone()
+            if !target.starts_with("sftp://") { fail Invalid { message: "Batch remove-file requires sftp:// paths." } }
+            steps.push(BatchStep { remote: target, op: .Delete })
+        }
+        return Request { remote: args[i + 1].clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
+    }
     if count == 4 && verb == "read-range" {
         return Request { remote: args[i+1].clone(), operation: .Range { local: args[i+2].clone(), span: args[i+3].clone(), etag: args[i+4].clone() }, options, s3 }
     }
     if count == 2 && verb == "set-mode" && args[i+1].starts_with("sftp://") && valid_mode(args[i+2]) {
         return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Permissions, value: args[i+2].clone() }, options, s3 }
+    }
+    if count >= 4 && count % 2 == 0 && verb == "set-mode" {
+        let steps: Vec<BatchStep> = []
+        let k: u64 = 0
+        while k < count {
+            let target = args[i + 1 + k].clone()
+            let mode = args[i + 2 + k].clone()
+            if !target.starts_with("sftp://") || !valid_mode(mode) {
+                fail Invalid { message: "Invalid SFTP path or permission mode." }
+            }
+            steps.push(BatchStep { remote: target, op: .Permissions { mode } })
+            k += 2
+        }
+        return Request { remote: args[i + 1].clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
+    }
+    if count >= 2 && count % 2 == 0 && (verb == "put-batch" || verb == "get-batch") {
+        let upload = verb == "put-batch"
+        let steps: Vec<BatchStep> = []
+        let k: u64 = 0
+        while k < count {
+            let local = args[if upload { i + 1 + k } else { i + 2 + k }].clone()
+            let remote = args[if upload { i + 2 + k } else { i + 1 + k }].clone()
+            if !remote.starts_with("sftp://") {
+                fail Invalid { message: "Batch transfers require sftp:// paths." }
+            }
+            let op: BatchOp = if upload { .Upload { local, recursive } } else { .Download { local, recursive } }
+            steps.push(BatchStep { remote, op })
+            k += 2
+        }
+        let first_remote = steps[0].remote.clone()
+        return Request { remote: first_remote, operation: .Batch { steps, stop_on_error: true }, options, s3 }
     }
     if count == 2 && verb == "clone-file" {
         return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Duplicate, value: args[i+2].clone() }, options, s3 }
@@ -156,16 +196,16 @@ pub fn main() -> u8 {
             request.s3.home = std.sys.Env.var("HOME") ?? ""
             request.s3.rclone_config = rclone_config_env()
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
-            if std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
-                if request.options.password {
+            if request.remote.starts_with("sftp://") && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
+                if !socket.is_empty() {
                     request.options.socket = socket
-                    request.options.askpass = askpass_path()?
-                    request.options.prompt_env = prompt_environment()
-                    if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
-                        request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                    if request.options.password {
+                        request.options.askpass = askpass_path()?
+                        request.options.prompt_env = prompt_environment()
+                        if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
+                            request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                        }
                     }
-                } else if request.remote.starts_with("sftp://") {
-                    request.options.socket = socket
                 }
             }
             if request.options.password && classic_scheme(request.remote.split("://")[0]) && std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {
@@ -186,6 +226,14 @@ pub fn main() -> u8 {
                 .List => std.sys.Stdio.write_out(output.text)?,
                 .Browse => std.sys.Stdio.write_out(std.json.encode(output.items))?,
                 .Version => std.sys.Stdio.write_out(output.text)?,
+                .Batch { .. } => {
+                    if !output.failures.is_empty() {
+                        for failure in output.failures {
+                            std.sys.Stdio.eprintln("transfusion: ${failure.message}")
+                        }
+                        return 1
+                    }
+                },
                 .Range { .. } | .RemoveEmpty | .Manage { .. } => (),
             }
             0
@@ -224,4 +272,18 @@ test "bad command lines" {
     assert (try parse(["put", "only-one"])).is_err()
     assert (try parse(["-r", "ls", "sftp://box"])).is_err()
     assert (try parse(["unknown", "sftp://box"])).is_err()
+    assert (try parse(["set-mode", "sftp://box/a", "640", "sftp://box/b"])).is_err()
+    assert (try parse(["remove-file", "sftp://box/a", "s3://bucket/b"])).is_err()
+    assert (try parse(["put-batch", "local", "s3://bucket/b"])).is_err()
+}
+
+test "parse multi-op SFTP batch commands" {
+    let modes = parse(["set-mode", "sftp://box/a", "640", "sftp://box/b", "755"])?
+    assert modes.operation is .Batch { .. }
+    let rms = parse(["remove-file", "sftp://box/a", "sftp://box/b"])?
+    assert rms.operation is .Batch { .. }
+    let puts = parse(["put-batch", "a", "sftp://box/a", "b", "sftp://box/b"])?
+    assert puts.operation is .Batch { .. }
+    let gets = parse(["get-batch", "sftp://box/a", "a", "sftp://box/b", "b"])?
+    assert gets.operation is .Batch { .. }
 }

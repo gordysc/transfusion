@@ -31,6 +31,7 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
         },
         .Version => "version",
         .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+        .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
     }
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
     let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/macos/drives.py" }

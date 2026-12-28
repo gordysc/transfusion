@@ -68,6 +68,7 @@ priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { 
             .List | .Browse => "ls",
             .Version => "version",
             .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
             .RemoveEmpty => "rmdir",
             .MakeDirectory => "mkdir",
             .Upload { local, recursive } => { value = local.clone(); if recursive { "put-r" } else { "put" } },

@@ -275,6 +275,7 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs 
             .Range { local, span, etag } => {
                 let _ = aws(opts, ["s3api", "get-object", "--bucket=${path.bucket}", "--key=${path.key}", "--range=bytes=$span", "--if-match=$etag", local_operand(local)?])?
             },
+            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
             .RemoveEmpty => {
                 if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
                 let objects = list_objects_limited(opts, path, false, 2)?

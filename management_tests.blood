@@ -102,10 +102,10 @@ test "bulk permissions preserve mixed bits and retry only failures" {
         assert permission_mode(s.permissions.bits, "755") == "750"
         assert changed_files(s).len() == 3
         act(mut s, .ApplyFile)?
-        finish(mut s, Reply {})?
+        let .Some(bulk) = s.pending.clone() else { assert false; return }
+        assert bulk.operation is .Batch { .. }
+        finish(mut s, Reply { data: Response { completed: 2, failures: [StepError { index: 1, message: "Access denied" }] } })?
         assert s.remote.items[0].mode == "640"
-        finish(mut s, Reply { error: "Access denied" })?
-        finish(mut s, Reply {})?
         assert s.remote.items[3].mode == "640"
         assert s.error && s.status.contains("Access denied") && s.remote.selected.len() == 1
         assert s.remote.selected[0] == 1 && s.file_value == "750"

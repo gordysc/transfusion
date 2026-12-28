@@ -85,18 +85,13 @@ priv fn end_batch(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
-priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if s.batch.stopping || s.batch.index >= s.batch.files.len() {
-        end_batch(mut s)?
-        return
-    }
-    index_batch(mut s)?
-    let upload = s.batch.upload
-    let name = s.batch.files[s.batch.index].name.clone()
-    let folder = s.batch.files[s.batch.index].folder
-    let local = child_path(s.local.path, name)
-    // Never pass an existing directory as a file target. OpenSSH would
-    // silently change the destination by appending the source basename.
+@derive(Copy)
+priv struct DestinationCheck {
+    exists: bool,
+    conflict: bool,
+}
+
+priv fn check_transfer_target(s: Desktop, upload: bool, name: str) -> DestinationCheck needs { std.sys.Fs } fails { std.sys.IoError } {
     let exists = false
     let conflict = false
     if upload {
@@ -108,11 +103,26 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         if s.batch.local_index.lookup_str(name) is .Some(kind) {
             exists = true
             conflict = kind != LOCAL_FILE
-        } else if std.sys.Fs.exists(local)? {
+        } else if std.sys.Fs.exists(child_path(s.local.path, name))? {
             conflict = true
         }
     }
-    if conflict || (exists && folder) {
+    DestinationCheck { exists, conflict }
+}
+
+priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.batch.stopping || s.batch.index >= s.batch.files.len() {
+        end_batch(mut s)?
+        return
+    }
+    index_batch(mut s)?
+    let upload = s.batch.upload
+    let name = s.batch.files[s.batch.index].name.clone()
+    let folder = s.batch.files[s.batch.index].folder
+    // Never pass an existing directory as a file target. OpenSSH would
+    // silently change the destination by appending the source basename.
+    let status = check_transfer_target(s, upload, name)?
+    if status.conflict || (status.exists && folder) {
         s.error = true
         s.status = "“$name” conflicts with a folder or link. Choose another destination."
         record(mut s, "Failed", "Folder or link conflict")
@@ -120,12 +130,43 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         end_batch(mut s)?
         return
     }
+    let local = child_path(s.local.path, name)
     let remote = child_path(s.remote.path, name)
-    let operation: Operation = if upload { .Upload { local: move local, recursive: folder } }
-        else { .Download { local: move local, recursive: folder } }
-    let request = storage_request(s, remote, move operation)
-    if exists {
+    if status.exists {
+        let operation: Operation = if upload { .Upload { local: move local, recursive: folder } }
+            else { .Download { local: move local, recursive: folder } }
+        let request = storage_request(s, remote, move operation)
         s.status = "Replace the existing file “$name”?"
         s.confirm = .Some(move request)
-    } else { s.pending = .Some(move request) }
+        return
+    }
+    if !s.use_s3 && s.scheme.is_empty() && s.remote.path.starts_with("sftp://") {
+        let steps: Vec<BatchStep> = []
+        let seen: Set<str> = Set.new()
+        let _ = seen.insert(name.clone())
+        let first_op: BatchOp = if upload { .Upload { local: local.clone(), recursive: folder } }
+            else { .Download { local: local.clone(), recursive: folder } }
+        steps.push(BatchStep { remote: remote.clone(), op: first_op })
+        let j = s.batch.index + 1
+        while j < s.batch.files.len() && steps.len() < 64 {
+            let candidate = s.batch.files[j].clone()
+            if seen.contains(candidate.name) { break }
+            let check = check_transfer_target(s, upload, candidate.name)?
+            if check.exists || check.conflict { break }
+            let _ = seen.insert(candidate.name.clone())
+            let c_local = child_path(s.local.path, candidate.name)
+            let c_remote = child_path(s.remote.path, candidate.name)
+            let c_op: BatchOp = if upload { .Upload { local: c_local, recursive: candidate.folder } }
+                else { .Download { local: c_local, recursive: candidate.folder } }
+            steps.push(BatchStep { remote: c_remote, op: c_op })
+            j += 1
+        }
+        if steps.len() > 1 {
+            s.pending = .Some(storage_request(s, s.remote.path, .Batch { steps, stop_on_error: true }))
+            return
+        }
+    }
+    let operation: Operation = if upload { .Upload { local: move local, recursive: folder } }
+        else { .Download { local: move local, recursive: folder } }
+    s.pending = .Some(storage_request(s, remote, move operation))
 }

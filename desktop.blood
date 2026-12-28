@@ -79,6 +79,8 @@ priv struct Desktop {
     host: str = "",
     username: str = "",
     options: SftpOptions = SftpOptions {},
+    session_dir: str = "",
+    active_socket: str = "",
     settings: bool = false,
     hidden: bool = false,
     local: Pane = Pane {},
@@ -191,14 +193,21 @@ priv fn remote_parent(path: str) -> str {
 priv fn connection_options(s: Desktop, url: str) -> SftpOptions {
     let options = s.options.clone()
     if options.password { saved_prompt(s, mut options) }
-    if s.dev.host.is_empty() || !url.starts_with("sftp://") { return options }
-    let end = url.find_from("/", 7) ?? url.len()
-    let target = url[7..end].clone()
-    let parts = target.split("@")
-    if parts[parts.len() - 1] != s.dev.host { return options }
-    if s.shortcut || options.known_hosts.is_empty() { options.known_hosts = "${s.dev.dir}/known_hosts" }
-    if target == "dev@${s.dev.host}" && !options.password && (s.shortcut || options.identity.is_empty()) {
-        options.identity = "${s.dev.dir}/id_ed25519"
+    if !s.dev.host.is_empty() && url.starts_with("sftp://") {
+        let end = url.find_from("/", 7) ?? url.len()
+        let target = url[7..end].clone()
+        let parts = target.split("@")
+        if parts[parts.len() - 1] == s.dev.host {
+            if s.shortcut || options.known_hosts.is_empty() { options.known_hosts = "${s.dev.dir}/known_hosts" }
+            if target == "dev@${s.dev.host}" && !options.password && (s.shortcut || options.identity.is_empty()) {
+                options.identity = "${s.dev.dir}/id_ed25519"
+            }
+        }
+    }
+    if !s.session_dir.is_empty() && url.starts_with("sftp://") {
+        if (try endpoint(url[7..url.len()])) is .Ok(server) {
+            options.socket = session_socket(s.session_dir, server.target, server.port, options)
+        }
     }
     options
 }
@@ -234,6 +243,24 @@ priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } f
     }
 }
 
+priv fn format_job_error(s: Desktop, job: Request, error: str) -> str {
+    if s.use_s3 || !s.scheme.is_empty() { error.clone() }
+    else if error.contains("Host key verification failed") {
+        if s.host == s.dev.host { "Docker host key changed. Run make sftp/up to refresh it, then reconnect." }
+        else { "Untrusted server. Choose a verified known hosts file in SSH options." }
+    } else if job.options.password && error.contains("Permission denied (") {
+        "Sign-in failed or cancelled. Check your username and password."
+    } else if error.contains("Permission denied (publickey") {
+        "Sign-in failed. Check the username and SSH key in SSH options."
+    } else if error.contains("Permission denied") {
+        "Access denied. Check the permissions for this folder."
+    } else if error.contains("Connection refused") {
+        if s.dev.host == s.host { "Local server offline. Run make sftp/up and try again." }
+        else { "Connection refused. Check the server and port." }
+    } else if error.contains("Could not resolve hostname") { "Server not found. Check the hostname or SSH alias." }
+    else { error.clone() }
+}
+
 priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(job) = std.mem.replace(mut s.pending, .None) else { return }
     if job.operation is .Manage { kind, value } {
@@ -242,23 +269,14 @@ priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { s
             return
         }
     }
+    if job.operation is .Batch { .. } && !s.permissions.changes.is_empty() {
+        finish_permissions_batch(mut s, reply)
+        return
+    }
     if !reply.error.is_empty() {
         s.error = true
         s.retry_after_refresh = false
-        s.status = if s.use_s3 || !s.scheme.is_empty() { move reply.error } else if reply.error.contains("Host key verification failed") {
-            if s.host == s.dev.host { "Docker host key changed. Run make sftp/up to refresh it, then reconnect." }
-            else { "Untrusted server. Choose a verified known hosts file in SSH options." }
-        } else if job.options.password && reply.error.contains("Permission denied (") {
-            "Sign-in failed or cancelled. Check your username and password."
-        } else if reply.error.contains("Permission denied (publickey") {
-            "Sign-in failed. Check the username and SSH key in SSH options."
-        } else if reply.error.contains("Permission denied") {
-            "Access denied. Check the permissions for this folder."
-        } else if reply.error.contains("Connection refused") {
-            if s.dev.host == s.host { "Local server offline. Run make sftp/up and try again." }
-            else { "Connection refused. Check the server and port." }
-        } else if reply.error.contains("Could not resolve hostname") { "Server not found. Check the hostname or SSH alias." }
-        else { move reply.error }
+        s.status = format_job_error(s, job, reply.error)
         if !s.batch.files.is_empty() {
             let reason = s.status.clone()
             record(mut s, "Failed", reason)
@@ -297,6 +315,29 @@ priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { s
             mark_transferred(mut s)
             s.batch.index += 1
             next_file(mut s)?
+        },
+        .Batch { .. } => {
+            if !s.batch.files.is_empty() {
+                let verb = if s.batch.upload { "Uploaded" } else { "Downloaded" }
+                for _k in 0..reply.data.completed {
+                    record(mut s, verb, "")
+                    mark_transferred(mut s)
+                    s.batch.index += 1
+                }
+                if !reply.data.failures.is_empty() {
+                    s.error = true
+                    s.retry_after_refresh = false
+                    s.status = format_job_error(s, job, reply.data.failures[0].message)
+                    let reason = s.status.clone()
+                    record(mut s, "Failed", reason)
+                    pause_batch(mut s)
+                    let name = s.batch.files[s.batch.index].name.clone()
+                    s.status = "$name · ${s.status}"
+                    end_batch(mut s)?
+                } else {
+                    next_file(mut s)?
+                }
+            }
         },
         .Manage { kind, .. } => {
             s.status = match kind {
@@ -531,12 +572,13 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
             }
             if s.options.password {
                 // A failed shutdown must never send a new login to the old host.
-                if !s.options.socket.is_empty() && std.sys.Fs.exists(s.options.socket)? {
+                let sock = connection_options(s, url).socket
+                if !sock.is_empty() && std.sys.Fs.exists(sock)? {
                     s.status = "Previous session is still closing. Retry or reopen Transfusion."
                     s.error = true
                     return
                 }
-                if s.options.socket.is_empty() || s.options.askpass.is_empty() {
+                if sock.is_empty() || s.options.askpass.is_empty() {
                     s.status = "Password dialog unavailable. Rebuild Transfusion.app with make app/bundle."
                     s.error = true
                     return
@@ -658,10 +700,9 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     let dev = dev_server(executable)
     let initial = local_pane(home) ?? Pane { path: home.clone() }
     let directory = session_directory() ?? ""
-    defer remove_session_directory(directory)
-    let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
-    let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
-    let model = Desktop { local: initial, options, home, rclone_config, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
+    defer close_session_directory(directory)
+    let options = SftpOptions { askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
+    let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
     }
@@ -704,8 +745,9 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                     if event is .Poll {
                         if wake_rd is .Some(rd) { drain_wake(rd, mut wake_buf) }
                         if output.try_recv() is .Ok(reply) {
-                            if s.scheme.is_empty() && !s.use_s3 && s.options.password && s.remote.path.is_empty() && !reply.error.is_empty() {
-                                close_session(socket)
+                            if s.scheme.is_empty() && !s.use_s3 && s.remote.path.is_empty() && !reply.error.is_empty() {
+                                close_session(s.active_socket)
+                                s.active_socket = ""
                             }
                             finish(mut s, move reply)?
                         } else {
@@ -753,16 +795,30 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         }
                         if event is .RustDev { s.rustfs = rustfs_endpoint(executable) }
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
-                        if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 { close_session(socket) }
+                        if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 {
+                            close_session(s.active_socket)
+                            s.active_socket = ""
+                        }
                         act(mut s, event)?
                         if (event is .Manage { .. } && !editing_permissions(s)) || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
                             cmds.focus(ui.key("window").child("frame").child("status").child("name"))
                         }
                     }
                     if s.pending is .Some(job) {
+                        if job.remote.starts_with("sftp://") {
+                            if !s.active_socket.is_empty() && s.active_socket != job.options.socket {
+                                close_session(s.active_socket)
+                            }
+                            s.active_socket = job.options.socket.clone()
+                        }
                         match job.operation {
                             .Upload { .. } => s.status = "Uploading…",
                             .Download { .. } => s.status = "Downloading…",
+                            .Batch { .. } => {
+                                if !s.batch.files.is_empty() {
+                                    s.status = if s.batch.upload { "Uploading…" } else { "Downloading…" }
+                                }
+                            },
                             .MakeDirectory => s.status = "Creating folder…",
                             _ => (),
                         }
@@ -778,7 +834,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
         }
         input.close()
         worker.join_ok()
-        close_session(socket)
+        close_session(model.active_socket)
         0
     }
 }

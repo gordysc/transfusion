@@ -160,35 +160,56 @@ priv fn apply_permissions(mut s: Desktop) {
     let changes = changed_files(s)
     if changes.is_empty() { return }
     s.permissions.changes = move changes
+    s.permissions.cursor = 0
+    s.permissions.failed.clear()
+    s.permissions.reason = ""
     s.editing_file = .None
     s.resume = .None
     s.error = false
-    next_permission(mut s)
+    if s.permissions.changes.len() == 1 {
+        next_permission(mut s)
+        return
+    }
+    let steps: Vec<BatchStep> = []
+    for index in s.permissions.changes {
+        let file = s.remote.items[index]
+        let source = child_path(s.remote.path, file.name)
+        let mode = permission_mode(s.permissions.bits, file.mode)
+        steps.push(BatchStep { remote: source, op: .Permissions { mode } })
+    }
+    let total = steps.len()
+    s.pending = .Some(storage_request(s, s.remote.path, .Batch { steps, stop_on_error: false }))
+    s.status = "Updating permissions · $total files"
+}
+
+priv fn complete_permissions(mut s: Desktop) {
+    let total = s.permissions.changes.len()
+    set_selection(mut s.remote, s.permissions.failed.clone())
+    let failed = s.remote.selected.len()
+    s.error = failed > 0
+    if s.error {
+        let message = "$failed of $total failed · ${s.permissions.reason}"
+        let bits = s.permissions.bits.clone()
+        begin_permissions(mut s)
+        for i in 0..9 {
+            if bits[i] != .Mixed { s.permissions.bits[i] = bits[i] }
+        }
+        sync_mode(mut s)
+        s.error = true
+        s.status = message
+    } else {
+        s.permissions = Permissions {}
+        s.status = "Permissions updated"
+        let current = s.remote.path.clone()
+        browse(mut s, current)
+    }
 }
 
 priv fn next_permission(mut s: Desktop) {
     let n = s.permissions.cursor
     let total = s.permissions.changes.len()
     if n == total {
-        set_selection(mut s.remote, s.permissions.failed.clone())
-        let failed = s.remote.selected.len()
-        s.error = failed > 0
-        if s.error {
-            let message = "$failed of $total failed · ${s.permissions.reason}"
-            let bits = s.permissions.bits.clone()
-            begin_permissions(mut s)
-            for i in 0..9 {
-                if bits[i] != .Mixed { s.permissions.bits[i] = bits[i] }
-            }
-            sync_mode(mut s)
-            s.error = true
-            s.status = message
-        } else {
-            s.permissions = Permissions {}
-            s.status = "Permissions updated"
-            let current = s.remote.path.clone()
-            browse(mut s, current)
-        }
+        complete_permissions(mut s)
         return
     }
     let file = s.remote.items[s.permissions.changes[n]]
@@ -207,6 +228,38 @@ priv fn finish_permission(mut s: Desktop, value: str, error: str) {
     }
     s.permissions.cursor += 1
     next_permission(mut s)
+}
+
+priv fn finish_permissions_batch(mut s: Desktop, reply: Reply) {
+    if !reply.error.is_empty() {
+        for index in s.permissions.changes {
+            s.permissions.failed.push(index)
+            if s.permissions.reason.is_empty() {
+                s.permissions.reason = "${s.remote.items[index].name} · ${reply.error}"
+            }
+        }
+        complete_permissions(mut s)
+        return
+    }
+    for i in 0..s.permissions.changes.len() {
+        let index = s.permissions.changes[i]
+        let failure = ""
+        for item in reply.data.failures {
+            if item.index == i {
+                failure = item.message.clone()
+                break
+            }
+        }
+        if failure.is_empty() {
+            s.remote.items[index].mode = permission_mode(s.permissions.bits, s.remote.items[index].mode)
+        } else {
+            s.permissions.failed.push(index)
+            if s.permissions.reason.is_empty() {
+                s.permissions.reason = "${s.remote.items[index].name} · $failure"
+            }
+        }
+    }
+    complete_permissions(mut s)
 }
 
 priv fn permission_preview_styled(s: Desktop, file: Entry, cap_st: ui.StyleId, hi_st: ui.StyleId, mut v: ui.View<Event>) {
