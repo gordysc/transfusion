@@ -70,7 +70,7 @@ test "classic.py streaming WebDAV XML, 201 keep-alive drain, lazy imports and FT
 import os, sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd() / "macos"))
+sys.path.insert(0, str(Path.cwd() / "helpers"))
 import classic
 
 # 1. Verify lazy imports on module load
@@ -430,7 +430,7 @@ try:
              "import sys; sys.path.insert(0, sys.argv[1]); import classic; "
              "c = classic.FTP('ftp', '127.0.0.1', int(sys.argv[2]), 'dev', 'pw'); c.close(); "
              "assert 'http.client' not in sys.modules and 'xml.etree.ElementTree' not in sys.modules",
-             str(Path.cwd() / "macos"), str(ftp_srv.port)],
+             str(Path.cwd() / "helpers"), str(ftp_srv.port)],
             capture_output=True, text=True,
         )
         assert probe_ftp.returncode == 0, probe_ftp.stderr
@@ -439,7 +439,7 @@ try:
              "import sys; sys.path.insert(0, sys.argv[1]); import classic; "
              "c = classic.WebDAV('http', '127.0.0.1', 80, 'dev', 'pw'); c.close(); "
              "assert 'ftplib' not in sys.modules and 'xml.etree.ElementTree' not in sys.modules",
-             str(Path.cwd() / "macos")],
+             str(Path.cwd() / "helpers")],
             capture_output=True, text=True,
         )
         assert probe_dav.returncode == 0, probe_dav.stderr
@@ -521,7 +521,7 @@ test "classic daemon enforces 0700 directory and falls back when unavailable or 
         let server = classic_address("alice@127.0.0.1:1/dav")?
         // Public /tmp directory must be rejected by 0700 check.
         assert !classic_dir_private("/tmp/c-0123456789abcdef.sock")
-        assert classic_try_daemon("macos/classic.py", "/tmp/ssh", "http", server, "", "", false, "ls", "").is_none()
+        assert classic_try_daemon("helpers/classic.py", "/tmp/ssh", "http", server, "", "", false, "ls", "").is_none()
 
         let dir = session_directory()?
         assert !dir.is_empty()
@@ -529,7 +529,7 @@ test "classic daemon enforces 0700 directory and falls back when unavailable or 
         let base_socket = "$dir/ssh"
 
         // Explicit opt-out falls back cleanly.
-        assert classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", true, "ls", "").is_none()
+        assert classic_try_daemon("helpers/classic.py", base_socket, "http", server, "", "", true, "ls", "").is_none()
         // Non-existent helper falls back cleanly.
         assert classic_try_daemon("/nonexistent/classic.py", base_socket, "http", server, "", "", false, "ls", "").is_none()
 
@@ -545,7 +545,7 @@ test "classic daemon enforces 0700 directory and falls back when unavailable or 
 
 test "classic daemon reuses keep-alive connections and transparently reconnects after server restart" {
     provide { std.sys.Host } {
-        if !(std.sys.Fs.exists("macos/classic.py")?) { return }
+        if !(std.sys.Fs.exists("helpers/classic.py")?) { return }
         let dir = session_directory()?
         assert !dir.is_empty()
         defer close_session_directory(dir)
@@ -626,23 +626,23 @@ srv.serve_forever()
         let file_server = classic_address("127.0.0.1:$port/dav/hello.txt")?
 
         // 1st call starts daemon and opens 1st TCP connection.
-        let r1 = classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", false, "ls", "")
+        let r1 = classic_try_daemon("helpers/classic.py", base_socket, "http", server, "", "", false, "ls", "")
         let .Some(.Ok { value: w1 }) = r1 else { assert false; return }
         assert w1.items.len() == 1 && w1.items[0].name == "hello.txt"
 
         // 2nd call reuses the SAME keep-alive TCP connection (accepts == 1).
-        let r2 = classic_try_daemon("macos/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
+        let r2 = classic_try_daemon("helpers/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
         let .Some(.Ok { value: w2 }) = r2 else { assert false; return }
         assert w2.text.contains("\\\"1\\\"")
 
         // Force server to abruptly drop the keep-alive TCP socket after the 3rd request.
         std.sys.write_text(mode_file, "drop")?
-        let r3 = classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", false, "ls", "")
+        let r3 = classic_try_daemon("helpers/classic.py", base_socket, "http", server, "", "", false, "ls", "")
         let .Some(.Ok { value: w3 }) = r3 else { assert false; return }
         assert w3.items.len() == 1
 
         // 4th call must detect dead socket / transparently reconnect and succeed (accepts == 2)!
-        let r4 = classic_try_daemon("macos/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
+        let r4 = classic_try_daemon("helpers/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
         let .Some(.Ok { value: w4 }) = r4 else { assert false; return }
         assert w4.text.contains("\\\"2\\\"")
 
