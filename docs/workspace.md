@@ -1,28 +1,30 @@
-# Transfers workspace
+# Transfusion on macOS
 
-Build with `make app/bundle` on macOS 14 or later with Swift and Blood installed.
-Click **Workspace** in the Transfusion header. On first launch it opens the
-current local and SFTP or S3 paths. Subsequent launches bring the workspace
-forward. The quick-transfer window keeps its original queue.
+Open Transfusion on macOS 14 or later. Both panes start in your home folder.
+Click **Connect…** in either pane to select a provider and enter the location.
+Choose **Save server** to keep the settings in that pane’s location menu for
+use in any tab. Select a saved server there to connect, or use **Remove saved
+server** to forget it. Passwords are requested separately.
 
 ## Connect and transfer
 
-- Use either pane's location menu for a Mac folder, a saved SFTP or S3
-  connection, Local Docker SFTP, or Local RustFS. For local servers run
-  `make docker/up` first.
-- You can also paste an absolute Mac path, `sftp://user@host/~/`, or
-  `s3://bucket/prefix` and click **Go**. New addresses use the SSH or AWS
-  defaults. Save a connection in the main window for custom profiles,
-  trusted host files, keys or password prompts. Never paste passwords.
+- Use the location menu to choose a Mac folder, saved connection, Local
+  Docker SFTP or Local RustFS. For local servers run `make docker/up` first.
+- Enter an absolute Mac path or remote URL in the address bar and click
+  **Go**. Use **Connect…** for SSH keys, known hosts, profiles, browser
+  sign-in or password authentication. Never paste passwords into addresses.
+- Select **Actions → New folder** to create a directory. Right-click a row
+  for file actions. Use **Show in Finder** on local items or **Permissions**
+  on SFTP files to review and apply changes to their modes.
 - **⌘T** opens a tab. Each pane remembers its connection, selection, and
   history. Closing a tab leaves its queued work intact.
 - Select files or folders using Command or Shift and click the directional
-  **Copy** button. **Actions** includes move, rename, duplicate and delete.
+  **Upload**, **Download** or **Copy** button. **Actions** includes move, rename, duplicate and delete.
   The preview includes hidden children. Moves copy first, then check the
   destination again before removing the source. Deletion is permanent.
 - Drag files or folders from Finder onto a list to preview a copy. Drag the
   share icon beside a remote item to Finder to export it. Finder exports
-  use their own system progress and do not join the workspace queue.
+  use their own system progress and do not join the transfer queue.
 
 ## Synchronize
 
@@ -49,9 +51,9 @@ share the queue. Pause or cancel takes effect at a safe boundary, after
 in-flight provider commands finish. Cancel discards remaining work and
 staging files. It does not undo completed writes.
 
-The workspace saves pending operations in
+Transfusion saves pending operations in
 `~/Library/Application Support/Transfusion/Transfers`. It stores connection
-metadata and paths, without passwords or access keys. Reopen the workspace
+metadata and paths, without passwords or access keys. Reopen Transfusion
 and click **Resume** to continue. Large S3 downloads and local source
 reads checkpoint every 8 MiB. Resume checks the partial file and source
 identity. SFTP reads, uploads and server-side copies restart at file
@@ -63,7 +65,7 @@ and a write are still possible.
 ## Edit a remote file
 
 Select one remote file and choose **Actions → Edit in…**. Choose an editor
-and save normally. The workspace checks working copies every three seconds.
+and save normally. Transfusion checks working copies every three seconds.
 Click **Upload saved changes** to publish. If another writer changed the
 remote version, the upload stops. Use **Reveal** to compare or recover your
 work. Working copies survive disconnects and restarts under

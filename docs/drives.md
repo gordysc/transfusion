@@ -4,16 +4,16 @@ Install rclone with `sudo pacman -S rclone` on Omarchy or `brew install rclone`
 on macOS. Transfusion uses Python 3 and a separate rclone configuration
 for each drive. No global rclone remote is required.
 
-1. Select **Storage** and choose a drive under **Provider**.
+1. Select **Connect…** on macOS or **Storage** on Omarchy and choose a drive under **Provider**.
 2. Enter a local label such as `work`. Use up to 63 lowercase letters,
    digits, underscores and hyphens, starting with a letter or digit.
    Use a distinct label for each account so saved locations and queued tasks
    always refer to the same drive.
 3. Choose **Sign in**. In the browser, check the account and approve rclone's
    request. Return to Transfusion when authorization finishes.
-4. Use **Save server** to reopen the drive from either window. For an existing
+4. Use **Save server** in the connection form on macOS or after connecting on Omarchy. For an existing
    sign-in, enter the same label or a location like `work/Reports` and choose
-   **Connect**. **Disconnect** closes the pane and keeps the account available.
+   **Connect**. Choose **Mac home** on macOS or **Disconnect** on Omarchy to leave the drive signed in.
 
 ## Provider details
 
@@ -37,7 +37,7 @@ A cancelled sign-in leaves the previous credentials in place.
 
 ## Signing out
 
-Disconnect, choose the provider and enter the account label. **Sign out locally** removes the local OAuth configuration for that label. Saved
+Disconnect, choose the provider and enter the account label. **Sign out** (**Sign out locally** on Omarchy) removes the local OAuth configuration for that label. Saved
 locations remain and require a new sign-in. Removing a favorite alone keeps
 the sign-in. To revoke the app's grant, also remove rclone in the provider's
 account settings.

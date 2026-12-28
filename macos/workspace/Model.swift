@@ -1,12 +1,21 @@
 import SwiftUI
 import AppKit
 
-struct Saved: Decodable {
+let classicSchemes = ["ftp", "ftps", "ftpsi", "http", "https"]
+
+struct Saved: Codable, Equatable {
+    var scheme: String? = nil
     let host, username, identity, known_hosts: String
     let password_mode: Bool
     let s3: Bool?
     let provider, account, project: String?
     let profile, aws_region, endpoint_url: String?
+    var label: String {
+        let key = (s3 == true ? provider : scheme) ?? ""
+        let kind = key.isEmpty ? (s3 == true ? "s3" : "sftp") : key
+        return [kind, host, username, profile ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     func place() throws -> Place {
         if s3 == true {
             let cloud = ["azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"].contains(provider ?? "")
@@ -23,6 +32,9 @@ struct Saved: Decodable {
                 if let v, !v.isEmpty { args += [key, v] }
             }
             return try Place.parse(host.hasPrefix(prefix) ? host : prefix + host, flags: args)
+        }
+        if let scheme, classicSchemes.contains(scheme) {
+            return try Place.parse(scheme + "://" + (username.isEmpty ? "" : username + "@") + host)
         }
         var args = password_mode ? ["--password"] : []
         if !identity.isEmpty, !password_mode { args += ["-i", identity] }
@@ -41,6 +53,8 @@ final class PaneModel: ObservableObject, Identifiable {
     @Published var error = ""
     @Published var loading = false
     @Published var query = ""
+    @Published var showHidden = false
+    var revision = 0
     var history = [Place]()
     var initialized = false
     var token = UUID()
@@ -58,12 +72,17 @@ final class PaneModel: ObservableObject, Identifiable {
                 case let .success(list):
                     if back { _ = self.history.popLast() }
                     else if p != self.place { self.history.append(self.place) }
-                    self.place = p; self.address = p.address; self.selection = []
-                    self.entries = list; self.query = ""
+                    if self.place == p { self.selection.formIntersection(list.map(\.id)) }
+                    else { self.selection = []; self.query = "" }
+                    self.place = p; self.address = p.address; self.entries = list
                 case let .failure(e): self.error = e.localizedDescription
                 }
             }
         }
+    }
+
+    func home() {
+        load(Place(path: fm.homeDirectoryForCurrentUser.path))
     }
 
     func go() {
@@ -147,16 +166,26 @@ final class Desk: ObservableObject {
     @Published var error = ""
     @Published var edits = [Edit]()
     @Published var changed = Set<UUID>()
+    @Published private(set) var servers = [Saved]()
+    private let serverFile = support.appendingPathComponent("servers.json")
+    func save(_ updated: [Saved]) throws {
+        let current = fm.fileExists(atPath: serverFile.path)
+            ? try JSONDecoder().decode([Saved].self, from: Data(contentsOf: serverFile)) : []
+        guard current == servers else { throw Problem("Saved servers changed. Reopen Transfusion.") }
+        try JSONEncoder().encode(updated).write(to: serverFile, options: .atomic)
+        servers = updated
+    }
+
     let queue: QueueModel
     init(queue: QueueModel) {
         self.queue = queue
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--folders"), args.count > i + 1 {
-            tabs[0].left.load(Place(path: args[i + 1]))
-            if args.count > i + 2, let p = try? Place.parse(args[i + 2], flags: Array(args.dropFirst(i + 3))) {
-                tabs[0].right.load(p)
-            }
+        if fm.fileExists(atPath: serverFile.path) {
+            do { servers = try JSONDecoder().decode([Saved].self, from: Data(contentsOf: serverFile)) }
+            catch { self.error = "Cannot read saved servers. Check servers.json." }
         }
+        let args = CommandLine.arguments
+        if args.contains("--docker") { tabs[0].right.dev() }
+        if args.contains("--rustfs") { tabs[0].right.load(Place(root: "s3://transfusion", flags: ["--rustfs"])) }
         let root = support.appendingPathComponent("Edits")
         for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
             guard let id = UUID(uuidString: dir.lastPathComponent),

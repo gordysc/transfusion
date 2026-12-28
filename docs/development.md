@@ -13,7 +13,7 @@ The first build fetches Blood’s pinned UI packages.
   helpers in `macos/` beside the executable. The Swift workspace is macOS-only.
 - On macOS, `make app/open` builds `Transfusion.app`, signs it locally and launches it.
   Use `make app/install` to build and copy it to Applications.
-- On macOS, `./transfusion` also opens the GUI after a build. Keep `macos/askpass`
+- On macOS, `./transfusion` also opens the GUI after `make app/build`. Keep `transfusion-ui`, `macos/askpass`
   and `assets/icon.png` alongside the source when running it. The app bundle
   includes its own copies.
 - The Make targets run `blood pkg fetch` to verify the packages in
@@ -130,7 +130,7 @@ repeat one test afterwards, run its command from the repository root:
 | `sh docker/test-sftp.sh` | SSH key and password sign-in |
 | `sh docker/test-rustfs.sh` | The S3 adapter |
 | `sh docker/test-management.sh` | File operations on both servers |
-| `TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace` | Sync, transfers, editing and recovery on both servers |
+| `TF_TEST_SERVERS=1 ./transfusion-ui --test-workspace` | Sync, transfers, editing and recovery on both servers |
 | `sh docker/classic/test.sh` | FTP, both FTPS modes and WebDAV |
 | `sh docker/test-objects.sh` | The S3 presets, Azure Blob and Swift |
 

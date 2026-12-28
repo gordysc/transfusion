@@ -2,11 +2,28 @@ import Foundation
 import CryptoKit
 
 let fm = FileManager.default
-let binary = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("transfusion")
+let binary = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("transfusion")
 let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Transfusion")
 let chunk = 8 * 1024 * 1024
 /// Serialize password prompts so two workers cannot establish the same master.
 private let loginLock = NSLock()
+// Access only under loginLock. Recovered transfers prompt again after relaunch.
+private var passwords = [UUID: Data]()
+
+private func prompt(_ server: String) throws -> Data {
+    let task = Process(), pipe = Pipe()
+    let dir = binary.deletingLastPathComponent()
+    task.executableURL = dir.appendingPathComponent(dir.lastPathComponent == "MacOS" ? "../Resources/askpass" : "macos/askpass")
+    let warning = server.hasPrefix("ftp:") || server.hasPrefix("http:") ? "Unencrypted connection. " : ""
+    task.arguments = [warning + "Password for " + server]
+    task.standardOutput = pipe
+    try task.run()
+    var answer = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    guard task.terminationStatus == 0 else { throw Problem("Sign-in cancelled.") }
+    if answer.last == 10 { answer.removeLast() }
+    return answer
+}
 
 struct Problem: LocalizedError {
     let errorDescription: String?
@@ -33,6 +50,7 @@ struct Item: Codable, Hashable, Identifiable {
     let name: String
     let folder: Bool
     let size: String
+    var mode: String?
     var link = false
     var id: String { (folder ? "D" : "F") + name }
 }
@@ -78,7 +96,7 @@ struct Place: Codable, Hashable {
 
     static func parse(_ raw: String, flags: [String] = []) throws -> Place {
         if raw.hasPrefix("/") { return Place(path: (raw as NSString).standardizingPath) }
-        guard let sep = raw.range(of: "://"), ["sftp", "s3", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box", "azure"].contains(String(raw[..<sep.lowerBound])) else {
+        guard let sep = raw.range(of: "://"), ["sftp", "ftp", "ftps", "ftpsi", "http", "https", "s3", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box", "azure"].contains(String(raw[..<sep.lowerBound])) else {
             throw Problem("Enter an absolute path, sftp://user@host/~/ or s3://bucket/")
         }
         let tail = raw[sep.upperBound...]
@@ -92,7 +110,11 @@ struct Place: Codable, Hashable {
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
         guard !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
         else { throw Problem("Use an absolute folder path.") }
-        return Place(root: String(raw[..<end]), path: path, flags: flags)
+        var options = flags
+        if classicSchemes.contains(String(raw[..<sep.lowerBound])), host.contains("@"), !options.contains("--password") {
+            options.append("--password")
+        }
+        return Place(root: String(raw[..<end]), path: path, flags: options)
     }
 
     @discardableResult func run(_ args: [String]) throws -> Data {
@@ -105,7 +127,16 @@ struct Place: Codable, Hashable {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
-        if password {
+        var input: Pipe?
+        var secret: Data?
+        if password && !root.hasPrefix("sftp://") {
+            secret = try passwords[session] ?? prompt(root)
+            input = Pipe()
+            process.standardInput = input
+            var env = ProcessInfo.processInfo.environment
+            env["TF_CLASSIC_STDIN"] = "1"
+            process.environment = env
+        } else if password {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
             try privateFolder(dir)
             var env = ProcessInfo.processInfo.environment
@@ -113,8 +144,13 @@ struct Place: Codable, Hashable {
             process.environment = env
         }
         try process.run()
+        if let input, let secret {
+            try input.fileHandleForWriting.write(contentsOf: secret)
+            try input.fileHandleForWriting.close()
+        }
         let result = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if let secret { passwords[session] = process.terminationStatus == 0 ? secret : nil }
         guard process.terminationStatus == 0
         else {
             throw Problem(String(decoding: result, as: UTF8.self)

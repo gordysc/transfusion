@@ -76,7 +76,6 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
     let width = v.width()
     v.row("header", ui.Box { style: bar, gap: 8.0, align: .Center, pad: ui.Insets { left: if std.os.linux() || width < 620.0 { 16.0 } else { 86.0 }, top: if std.os.macos() && width < 620.0 { 30.0 } else { 16.0 }, bottom: 16.0, right: 22.0 } }) { mut v =>
         wordmark(mut v)
-        if std.os.macos() && (width >= 780.0 || !online) { button(mut v, "workspace", "Workspace", .Workspace, false) }
         space(mut v)
         if online {
             icon(mut v, if plain { "lock.open" } else { "lock.fill" }, 13.0, accent())

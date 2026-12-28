@@ -109,6 +109,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if count == 4 && verb == "read-range" {
         return Request { remote: args[i+1].clone(), operation: .Range { local: args[i+2].clone(), span: args[i+3].clone(), etag: args[i+4].clone() }, options, s3 }
     }
+    if count == 2 && verb == "set-mode" && args[i+1].starts_with("sftp://") && valid_mode(args[i+2]) {
+        return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Permissions, value: args[i+2].clone() }, options, s3 }
+    }
     if count == 2 && verb == "clone-file" {
         return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Duplicate, value: args[i+2].clone() }, options, s3 }
     }
@@ -131,6 +134,15 @@ pub fn main() -> u8 {
         let args = std.os.args()
         try {
             if args.is_empty() || (args.len() == 1 && (args[0] == "--docker" || args[0] == "--rustfs")) {
+                if std.os.macos() {
+                    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+                    let cmd = std.sys.command("$dir/transfusion-ui")
+                    cmd.args = args.clone()
+                    let result = std.sys.Process.run_status(cmd)?
+                    if result.status == (std.sys.Exit.Code { code: 0 }) { return 0 }
+                    std.sys.Stdio.eprintln(result.stderr)
+                    return 1
+                }
                 return provide { ui.WindowHost, Dock, std.tasks.PoolTasks } { desktop(!args.is_empty(), !args.is_empty() && args[0] == "--rustfs") }
             }
             if args[0] == "--help" || args[0] == "-h" {
@@ -145,7 +157,14 @@ pub fn main() -> u8 {
                 request.options.askpass = askpass_path()?
                 request.options.prompt_env = prompt_environment()
             }
-            if request.remote.starts_with("ftp://") || request.remote.starts_with("http://") {
+            if request.options.password && classic_scheme(request.remote.split("://")[0]) && std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {
+                let input = std.sys.Stdio.read_all_bytes(65536)?
+                request.secret = input.to_str() catch {
+                    std.Malformed { .. } => fail Invalid { message: "Invalid password encoding." },
+                }
+                request.options.password = false
+            }
+            if !(request.operation is .Browse) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
             }
             let output = dispatch(request)?

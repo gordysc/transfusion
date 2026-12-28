@@ -31,6 +31,8 @@ for server in ftp://dev@127.0.0.1:2121 ftps://dev@127.0.0.1:2121 ftpsi://dev@127
     base="$server/$scheme"
     client mkdir "$base"
     client put "$tmp/source/nested folder/$name" "$base/$name"
+    printf %s "$TRANSFUSION_PASSWORD" | TRANSFUSION_PASSWORD=wrong TF_CLASSIC_STDIN=1 ./transfusion --password entries "$base" |
+        python3 -c 'import json, sys; assert json.load(sys.stdin)[0]["name"] == sys.argv[1]' "$name"
     client ls "$base" | grep -Fx "$name"
     client get "$base/$name" "$tmp/copy"
     if client get "$base/missing" "$tmp/copy"; then exit 1; fi

@@ -7,7 +7,7 @@ Connect to SFTP, FTP, FTPS, WebDAV, Amazon S3 and [ten more object
 storage providers](docs/object-storage.md), including B2, Azure Blob and Swift.
 
 [Cloud drives](docs/drives.md) include Dropbox, Google Drive, OneDrive,
-OneDrive for Business and Box. Choose **Storage** and open **Provider** to sign in.
+OneDrive for Business and Box. Choose **Connect…** on macOS or **Storage** on Omarchy, then pick a provider to sign in.
 
 ## Quick start
 
@@ -45,14 +45,15 @@ Run `make` to list every target. Start reading here:
 
 | File | What it does |
 | --- | --- |
-| `window.blood` | Draws the GUI |
+| `macos/workspace/` | macOS window and shared transfer queue |
+| `window.blood` | Draws the Linux GUI |
 | `desktop.blood` | Holds app state and handles events |
 | `main.blood` | Entry point and command line |
 | `storage.blood` | Routes requests to the SFTP, S3, FTP and WebDAV adapters |
 
 ## Learn more
 
-- [Workspace](docs/workspace.md) for tabs, sync, remote editing, Finder and resumable transfers. The native workspace requires macOS 14 and Swift.
+- [Transfusion on macOS](docs/workspace.md) for connections, tabs, sync, remote editing, Finder and resumable transfers. Requires macOS 14 and Swift.
 
 - [Using the app](docs/using-the-app.md): connecting, transferring and managing files
 - [Command line](docs/command-line.md): scripting transfers

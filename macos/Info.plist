@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>com.gordysc.transfusion</string>
-    <key>CFBundleExecutable</key><string>transfusion</string>
+    <key>CFBundleExecutable</key><string>transfusion-ui</string>
     <key>CFBundleName</key><string>Transfusion</string>
     <key>CFBundleIconFile</key><string>Transfusion.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>

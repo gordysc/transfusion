@@ -125,7 +125,7 @@ app/run: app/build
 ## app/clean: remove the compiled client
 .PHONY: app/clean
 app/clean:
-	rm -f ./transfusion
+	rm -f ./transfusion ./transfusion-ui
 	rm -rf ./Transfusion.app ./Workspace.app
 
 # ==================================================================================== #
@@ -270,7 +270,7 @@ ifdef WORKSPACE_TEST
 ## test/workspace: exercise local sync, conflict handling and transfer recovery without Docker
 .PHONY: test/workspace
 test/workspace: app/workspace
-	Workspace.app/Contents/MacOS/workspace --test-workspace
+	./transfusion-ui --test-workspace
 endif
 
 ## test/all: run unit, workspace and integration tests
@@ -284,7 +284,7 @@ test/docker: docker/up $(OPEN_TARGET)
 	sh docker/test-rustfs.sh
 	sh docker/test-management.sh
 ifdef WORKSPACE_TEST
-	TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace
+	TF_TEST_SERVERS=1 ./transfusion-ui --test-workspace
 endif
 	sh docker/classic/test.sh
 	sh docker/test-objects.sh

@@ -1,5 +1,7 @@
 # Using the app
 
+For macOS, follow [Transfusion on macOS](workspace.md). The controls below describe the Omarchy interface.
+
 See [Cloud drives](drives.md) for browser sign-in, reconnecting and sign-out.
 See [Object storage](object-storage.md) for provider setup and CLI examples.
 
@@ -111,8 +113,7 @@ are skipped. If some updates fail, the editor keeps just those files selected
 with the proposed changes ready to retry.
 
 On Omarchy, **Files** or **Ctrl+Shift+R** opens the current folder in the
-default file manager. On macOS, click **Finder** or press **⇧⌘R** to reveal selected local items. With no
-selection this opens the current local folder.
+default file manager.
 
 See the [roadmap](../ROADMAP.md) for upcoming work.
 

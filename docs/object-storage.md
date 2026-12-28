@@ -1,9 +1,9 @@
 # Object storage
 
-Choose **Storage** on the connection screen and open **Provider**. Pick a
+Choose **Connect…** on macOS or **Storage** on Omarchy and open **Provider**. Pick a
 provider, enter an existing bucket or container and optionally a prefix,
-such as `photos/2026`. Select **Connect**, then **Save server** to reuse the
-connection in the main window or Workspace. Saved connections store the
+such as `photos/2026`. On macOS choose **Save server** before connecting, then select the saved
+entry from either location menu. On Omarchy connect first, then save. Saved connections store the
 provider, location and configuration names. Keep secrets in the external
 credential tools described below.
 
