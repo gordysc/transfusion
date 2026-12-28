@@ -10,3 +10,4 @@
 /Transfusion.app/
 /.dev/sftp/
 /.dev/rustfs/
+.DS_Store
