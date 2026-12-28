@@ -467,8 +467,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         // Upload local files directly without copying gigabytes into a temporary staging folder.
         if a.local && !b.local {
             try check()
-            phase(c, "Uploading")
-            try runMonitored { try b.write(from: a.url, register: $0) }
+            try write(c, from: a.url, name: "Uploading")
             try check()
             return
         }
@@ -613,8 +612,28 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         }
         phase(c, "Checking destination")
         try b.check(c.before)
-        phase(c, b.local ? "Saving" : "Uploading")
-        try runMonitored { try b.write(from: stageFile, register: $0) }
+        try write(c, from: stageFile, name: b.local ? "Saving" : "Uploading")
+    }
+
+    /// Writes a local file to the destination of a change and shows how much has been sent.
+    /// - Parameters:
+    ///   - c: The change to carry out. Its target receives the file.
+    ///   - file: The local file to send: the source itself, or a staged copy of it.
+    ///   - name: The phase to show in the transfer row.
+    /// - Throws: A `Problem` when the write fails.
+    private func write(_ c: Change, from file: URL, name: String) throws {
+        let report = phase(c, name)
+        var stop: (() -> Void)?
+        // `defer` runs when the method ends, also after an error. `stop?()` does nothing while `stop`
+        // is still `nil`, which is the case for a local write because it starts no process.
+        defer { stop?() }
+        try runMonitored { track in
+            try c.target.write(from: file) { process in
+                track(process)
+                // Small files show no progress, so do not measure them.
+                if c.size > chunk { stop = UploadProbe(file: file, process: process)?.watch(report) }
+            }
+        }
     }
 }
 

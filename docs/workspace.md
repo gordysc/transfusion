@@ -61,7 +61,8 @@ prefer server-side copy (SFTP requires the copy-data extension). Local uploads
 stream directly from the source file without copying to a temporary staging
 folder, and same-volume local copies use APFS clones. Remote downloads stream
 with live progress and stage on the destination volume when saving to another
-drive.
+drive. Upload progress shows how much of the file the upload tool has read,
+which can be slightly ahead of what the server has received.
 
 ## Pause and recover
 

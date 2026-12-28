@@ -54,14 +54,12 @@ struct TransferRow: View {
                     Spacer()
                     if let fraction = progress.fraction(total: change.size) {
                         Text("\(Int(fraction * 100))%").bold().fixedSize()
-                    } else {
-                        ProgressView().controlSize(.small)
                     }
                 }.truncationMode(.middle).help(change.target.address)
-                if let fraction = progress.fraction(total: change.size) {
-                    ProgressView(value: fraction).progressViewStyle(.linear)
-                        .accessibilityLabel(progress.phase)
-                }
+                // With a `nil` value the bar is animated instead of filled. Steps that cannot be
+                // measured, such as a server copy, still show a bar and the row keeps its height.
+                ProgressView(value: progress.fraction(total: change.size)).progressViewStyle(.linear)
+                    .accessibilityLabel(progress.phase)
                 HStack {
                     Text(progress.stopped ?? progress.phase).fontWeight(.medium)
                     if change.size > 0 {
