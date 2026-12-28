@@ -1,6 +1,6 @@
-import Foundation
-import Combine
 import CryptoKit
+import Foundation
+import Observation
 
 struct Checkpoint: Codable {
     var pending: [Change]
@@ -15,27 +15,55 @@ private struct JournalRecord: Codable {
 
 enum Halt: Error { case paused, cancelled }
 
-final class QueueModel: ObservableObject, @unchecked Sendable {
-    @Published var rows = [Change]()
-    @Published var labels = [UUID: String]()
-    @Published var progress = [UUID: TransferProgress]()
-    @Published var running = false
-    @Published var status = "Ready"
-    @Published var paused = false
-    @Published var revision = 0
+@Observable
+final class TransferRowState: Identifiable {
+    let change: Change
+    var id: UUID { change.id }
+    var progress: TransferProgress?
+    var label: String?
+
+    init(change: Change, progress: TransferProgress? = nil, label: String? = nil) {
+        self.change = change
+        self.progress = progress
+        self.label = label
+    }
+}
+
+@Observable
+final class QueueModel: @unchecked Sendable {
+    var rowStates = [TransferRowState]()
+    var rows: [Change] { rowStates.map(\.change) }
+    var running = false
+    var status = "Ready"
+    var paused = false
+    var revision = 0
+    private(set) var multipleProgress = false
+
     let dir: URL
-    private let lock = NSLock()
-    private var pendingOrder = [UUID]()
-    private var pendingHead = 0
-    private var pendingByID = [UUID: Change]()
-    private var movedByTarget = [Place: [UUID]]()
-    private var partial = [String: String]()
-    private var snapshotHash = ""
-    private var journalHandle: FileHandle?
-    private var stop: Halt?
-    private var accepting = false
-    private var lease: FileHandle?
-    private var activeProcesses = Set<Process>()
+    @ObservationIgnored private let lock = NSLock()
+    @ObservationIgnored private var pendingOrder = [UUID]()
+    @ObservationIgnored private var pendingHead = 0
+    @ObservationIgnored private var pendingByID = [UUID: Change]()
+    @ObservationIgnored private var movedByTarget = [Place: [UUID]]()
+    @ObservationIgnored private var partial = [String: String]()
+    @ObservationIgnored private var snapshotHash = ""
+    @ObservationIgnored private var journalHandle: FileHandle?
+    @ObservationIgnored private var stop: Halt?
+    @ObservationIgnored private var accepting = false
+    @ObservationIgnored private var lease: FileHandle?
+    @ObservationIgnored private var activeProcesses = Set<Process>()
+    @ObservationIgnored private var rowStateMap = [UUID: TransferRowState]()
+    @ObservationIgnored private var activeProgressIDs = Set<UUID>()
+    @ObservationIgnored private var pendingLabels = [UUID: String]()
+    @ObservationIgnored private var labelFlushScheduled = false
+    @ObservationIgnored private var lastLabelFlush: ContinuousClock.Instant?
+    @ObservationIgnored var onProgressSample: ((UUID, TransferProgress) -> Void)?
+
+    var hasActiveProgress: Bool { !activeProgressIDs.isEmpty }
+
+    func rowState(for id: UUID) -> TransferRowState? { rowStateMap[id] }
+    func progress(for id: UUID) -> TransferProgress? { rowStateMap[id]?.progress }
+    func label(for id: UUID) -> String? { rowStateMap[id]?.label }
 
     deinit {
         try? journalHandle?.close()
@@ -117,8 +145,70 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         if replayed {
             try? saveSnapshotLocked()
         }
-        rows = checkpoint.pending
-        if !rows.isEmpty { paused = true; status = "Recovered queue · review before resuming" }
+        replaceRows(checkpoint.pending)
+        if !rowStates.isEmpty { paused = true; status = "Recovered queue · review before resuming" }
+    }
+
+    func replaceRows(_ changes: [Change]) {
+        activeProgressIDs.removeAll()
+        if multipleProgress { multipleProgress = false }
+        var map = [UUID: TransferRowState](minimumCapacity: changes.count)
+        var list = [TransferRowState]()
+        list.reserveCapacity(changes.count)
+        for c in changes {
+            let state = TransferRowState(change: c)
+            list.append(state)
+            map[c.id] = state
+        }
+        rowStateMap = map
+        rowStates = list
+    }
+
+    private func appendRows(_ changes: [Change]) {
+        var additions = [TransferRowState]()
+        additions.reserveCapacity(changes.count)
+        for c in changes {
+            let state = TransferRowState(change: c)
+            additions.append(state)
+            rowStateMap[c.id] = state
+        }
+        rowStates += additions
+    }
+
+    private func applyProgressOnMain(_ id: UUID, _ value: TransferProgress?) {
+        guard let row = rowStateMap[id] else { return }
+        row.progress = value
+        if let value {
+            activeProgressIDs.insert(id)
+            onProgressSample?(id, value)
+        } else {
+            activeProgressIDs.remove(id)
+        }
+        let multi = activeProgressIDs.count > 1
+        if multipleProgress != multi { multipleProgress = multi }
+    }
+
+    private func applyLabelOnMain(_ id: UUID, _ text: String) {
+        guard let row = rowStateMap[id] else { return }
+        row.label = text
+        if text == "Paused", row.progress?.bytes != nil {
+            row.progress?.stopped = text
+        } else if row.progress != nil {
+            applyProgressOnMain(id, nil)
+        }
+    }
+
+    private func flushPendingLabelsOnMain() {
+        let batch: [UUID: String] = lock.withLock {
+            labelFlushScheduled = false
+            lastLabelFlush = ContinuousClock.now
+            let copy = pendingLabels
+            pendingLabels.removeAll(keepingCapacity: true)
+            return copy
+        }
+        for (id, text) in batch {
+            applyLabelOnMain(id, text)
+        }
     }
 
     private func loadCheckpointLocked(_ checkpoint: Checkpoint) {
@@ -188,8 +278,12 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             }
             try saveSnapshotLocked(appending: group)
         }
-        if running { rows += group }
-        else { progress = [:]; labels = [:]; rows = group; resume() }
+        if running { appendRows(group) }
+        else {
+            lock.withLock { pendingLabels.removeAll() }
+            replaceRows(group)
+            resume()
+        }
     }
 
     func resume() {
@@ -213,11 +307,14 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             let stillRemaining = cancelled ? false : remaining
             let result = message
             DispatchQueue.main.async {
+                self.flushPendingLabelsOnMain()
                 if cancelled {
-                    self.progress = [:]
-                    var labels = self.labels
-                    for row in self.rows where labels[row.id] != "Done" { labels[row.id] = result }
-                    self.labels = labels
+                    self.activeProgressIDs.removeAll()
+                    if self.multipleProgress { self.multipleProgress = false }
+                    for row in self.rowStates {
+                        if row.progress != nil { row.progress = nil }
+                        if row.label != "Done" { row.label = result }
+                    }
                 }
                 self.status = result; self.running = false; self.paused = stillRemaining; self.revision += 1
             }
@@ -233,7 +330,13 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             }
             for proc in procs where proc.isRunning { proc.terminate() }
             status = "Cancelling…"
-        } else { discard(); progress = [:]; paused = false; rows = []; status = "Cancelled" }
+        } else {
+            discard()
+            lock.withLock { pendingLabels.removeAll() }
+            replaceRows([])
+            paused = false
+            status = "Cancelled"
+        }
     }
 
     private func trackProcess(_ process: Process) -> () -> Void {
@@ -296,14 +399,24 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     }
 
     private func check() throws { if let halt = lock.withLock({ stop }) { throw halt } }
+
+    // Coalesce rapid small-file label bursts (~30 Hz max) while keeping idle updates immediate.
     private func label(_ c: Change, _ text: String) {
-        DispatchQueue.main.async {
-            self.labels[c.id] = text
-            if text == "Paused", self.progress[c.id]?.bytes != nil {
-                self.progress[c.id]?.stopped = text
-            } else if self.progress[c.id] != nil {
-                self.progress[c.id] = nil
+        let delay: DispatchTimeInterval? = lock.withLock {
+            pendingLabels[c.id] = text
+            if labelFlushScheduled { return nil }
+            labelFlushScheduled = true
+            let now = ContinuousClock.now
+            if let last = lastLabelFlush, now - last < .milliseconds(33) {
+                return .milliseconds(33)
             }
+            return .milliseconds(0)
+        }
+        guard let delay else { return }
+        if case .milliseconds(0) = delay {
+            DispatchQueue.main.async { self.flushPendingLabelsOnMain() }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.flushPendingLabelsOnMain() }
         }
     }
 
@@ -314,7 +427,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             return { _ in }
         }
         let initial = TransferProgress(name, offset: offset)
-        DispatchQueue.main.async { self.progress[c.id] = initial }
+        DispatchQueue.main.async { self.applyProgressOnMain(c.id, initial) }
         var last = initial.started
         return { bytes in
             let now = ContinuousClock.now
@@ -324,7 +437,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             var sample = initial
             sample.bytes = bytes
             let snapshot = sample
-            DispatchQueue.main.async { self.progress[c.id] = snapshot }
+            DispatchQueue.main.async { self.applyProgressOnMain(c.id, snapshot) }
         }
     }
 

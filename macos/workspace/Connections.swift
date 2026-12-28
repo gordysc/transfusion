@@ -114,7 +114,7 @@ struct ConnectionDraft {
 }
 
 struct ConnectionForm: View {
-    @ObservedObject var desk: Desk
+    var desk: Desk
     let pane: PaneModel
     let close: (() -> Void)?
     let original: Saved?
@@ -218,8 +218,8 @@ struct ConnectionForm: View {
 }
 
 struct ConnectionStart: View {
-    @ObservedObject var desk: Desk
-    @ObservedObject var pane: PaneModel
+    var desk: Desk
+    @Bindable var pane: PaneModel
     private struct EditServer: Identifiable {
         let id = UUID()
         let server: Saved
