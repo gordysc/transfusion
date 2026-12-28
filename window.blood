@@ -94,7 +94,6 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
     let bg = paint(mut v, if s.error { tint() } else { ground() })
     let width = v.width()
     let history = !s.drawer && (!s.remote.path.is_empty() || !s.receipts.is_empty())
-    let show_hidden = s.pending.is_none() && (!s.error || width > 960.0)
     let busy = s.pending.is_some()
     v.row("status", ui.Box { style: bg, min_h: 53.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
         if s.editing_file is .Some(kind) { manage_editor(s, kind, mut v) }
@@ -154,12 +153,11 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
                 else if s.status.contains("complete") || s.status.contains("finished") { "checkmark.circle.fill" } else { "info.circle" }
             icon(mut v, glyph, 15.0, color)
             let first = s.status.find("\n") ?? s.status.len()
-            let status = fit(mut v, s.status[0..first].clone(), width - 80.0 - (if can_resume(s) { 80.0 } else { 0.0 }) - (if history { 150.0 } else { 0.0 }) - (if show_hidden { 155.0 } else { 0.0 }), 13.0)
+            let status = fit(mut v, s.status[0..first].clone(), width - 80.0 - (if can_resume(s) { 80.0 } else { 0.0 }) - (if history { 150.0 } else { 0.0 }), 13.0)
             text_line(mut v, status, 13.0, ui.FACE_MONO, color)
             space(mut v)
             if can_resume(s) { button(mut v, "retry", "Retry", .Retry, true) }
             if history { action(mut v, "history", "Transfers (${s.receipts.len()})", .Activity) }
-            if show_hidden { action(mut v, "hidden", if s.hidden { "Hide hidden files" } else { "Show hidden files" }, .Hidden) }
         }
     }
 }

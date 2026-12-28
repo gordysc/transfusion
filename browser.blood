@@ -85,6 +85,16 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     }
 }
 
+priv fn hidden_toggle(shown: bool, width: f32, mut v: ui.View<Event>) {
+    if width >= 470.0 { action(mut v, "hidden", if shown { "Hide hidden" } else { "Show hidden" }, .Hidden) }
+    else {
+        v.row("hidden", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+            v.on_click(.Hidden)
+            icon(mut v, if shown { "eye.slash" } else { "eye" }, 15.0, ink())
+        }
+    }
+}
+
 priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let over = if s.drag is .Some(d) { d.remote != remote && d.over } else { false }
     let bg = paint(mut v, if over { tint() } else { ground() })
@@ -118,6 +128,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
         breadcrumbs(p, remote, s.home, mut v)
         v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
+            hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
             if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
             if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
             action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })

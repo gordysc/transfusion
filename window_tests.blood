@@ -27,6 +27,7 @@ test "render window" {
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-start.png")
         let panes = ui.key("frame").child("panes")
+        assert cursor_for(scene, panes.child("This Mac").child("filter").child("hidden")) is .Pointer
         let form = panes.child("connection").child("details").child("form")
         let host = form.child("address").child("host")
         let .Some(field) = scene.rect_of(host) else { assert false; return }
