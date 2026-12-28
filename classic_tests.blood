@@ -63,3 +63,396 @@ test "FTP and WebDAV forms expose transport choices and login fields" {
         }
     }
 }
+
+test "classic.py streaming WebDAV XML, 201 keep-alive drain, lazy imports and FTP 421 fallback" {
+    provide { std.sys.Host } {
+        let script = r#"
+import os, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "macos"))
+import classic
+
+# 1. Verify lazy imports on module load
+for mod in ("ftplib", "http.client", "xml.etree.ElementTree", "ssl"):
+    assert mod not in sys.modules, f"{mod} should not be eagerly imported"
+
+import http.server, io, shutil, socket, socketserver, subprocess, tempfile, threading, time, urllib.parse
+from xml.sax.saxutils import escape
+
+# 2. Streaming dav_entries: valid, split <!DOCTYPE across chunk boundaries, NUL, size cap, root check
+class ChunkedReader:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+    def read(self, size=-1):
+        if not self._chunks:
+            return b""
+        if size is not None and size > 0 and len(self._chunks[0]) > size:
+            out = self._chunks[0][:size]
+            self._chunks[0] = self._chunks[0][size:]
+            return out
+        return self._chunks.pop(0)
+
+valid_xml = (
+    b'<?xml version="1.0" encoding="utf-8"?>'
+    b'<D:multistatus xmlns:D="DAV:">'
+    b'<D:response><D:href>/dav/</D:href><D:propstat>'
+    b'<D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    b'<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+    b'<D:response><D:href>/dav/caf%C3%A9.txt</D:href><D:propstat>'
+    b'<D:prop><D:resourcetype/><D:getcontentlength>42</D:getcontentlength><D:getetag>"abc"</D:getetag></D:prop>'
+    b'<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+    b'<D:response><D:href>/dav/sub/</D:href><D:propstat>'
+    b'<D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+    b'<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+    b'</D:multistatus>'
+)
+entries = list(classic.dav_entries(ChunkedReader([valid_xml[i:i+7] for i in range(0, len(valid_xml), 7)]), "/dav"))
+assert entries == [
+    {"name": "café.txt", "folder": False, "size": "42", "version": 'dav:42:"abc"'},
+    {"name": "sub", "folder": True, "size": "", "version": ""},
+], entries
+
+# <!DOCTYPE split across arbitrary tiny chunks and mixed case
+for chunks in (
+    [b"<?xml version='1.0'?><!D", b"OC", b"TY", b"PE x><D:multistatus xmlns:D='DAV:'/>"],
+    [b"<?xml version='1.0'?>", b"<!doc", b"Type foo><D:multistatus xmlns:D='DAV:'/>"],
+    [bytes([b]) for b in b"<?xml version='1.0'?><!DoCtYpE x><D:multistatus xmlns:D='DAV:'/>"],
+    [b" " * 16380 + b"<!DO", b"CTYPE x><D:multistatus xmlns:D='DAV:'/>"],
+):
+    try:
+        list(classic.dav_entries(ChunkedReader(chunks), "/dav"))
+        assert False, "expected <!DOCTYPE rejection"
+    except ValueError as e:
+        assert "Unsupported WebDAV XML" in str(e), e
+
+# NUL byte rejection across chunks
+try:
+    list(classic.dav_entries(ChunkedReader([b"<D:multistatus xmlns:D='DAV:'>", b"\x00</D:multistatus>"]), "/dav"))
+    assert False, "expected NUL rejection"
+except ValueError as e:
+    assert "Unsupported WebDAV XML" in str(e), e
+
+# Hard size cap rejection (never silently truncates)
+try:
+    list(classic.dav_entries(valid_xml, "/dav", max_bytes=len(valid_xml) - 1))
+    assert False, "expected size limit error"
+except ValueError as e:
+    assert "size limit" in str(e), e
+
+# Non-multistatus root rejected immediately
+try:
+    list(classic.dav_entries(b"<html><body/></html>", "/dav"))
+    assert False, "expected root tag error"
+except ValueError as e:
+    assert "multistatus" in str(e), e
+
+# 3. WebDAV 201 Created HTML body keep-alive drain + parallel put-r/get-r + version + conflict check
+tmp = Path(tempfile.mkdtemp(prefix="classic-test-"))
+try:
+    dav_root = tmp / "dav_root"
+    (dav_root / "dav").mkdir(parents=True)
+
+    class ThreadedHTTP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class DAVHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def _p(self):
+            raw = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+            return raw, dav_root / raw.lstrip("/")
+        def _send_201(self, raw):
+            body = f"<!DOCTYPE HTML><html><body>Created {escape(raw)}</body></html>".encode()
+            self.send_response(201, "Created")
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(0.001)
+            self.wfile.write(body)
+            self.wfile.flush()
+        def do_MKCOL(self):
+            raw, p = self._p()
+            p.mkdir(parents=True, exist_ok=True)
+            self._send_201(raw)
+        def do_PUT(self):
+            raw, p = self._p()
+            n = int(self.headers.get("Content-Length", "0"))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(self.rfile.read(n))
+            self._send_201(raw)
+        def do_GET(self):
+            _, p = self._p()
+            data = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def do_DELETE(self):
+            raw, p = self._p()
+            if p.is_file(): p.unlink()
+            self._send_201(raw)
+        def do_PROPFIND(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n: self.rfile.read(n)
+            depth = self.headers.get("Depth", "1")
+            raw, p = self._p()
+            clean = raw.rstrip("/")
+            if depth == "0" and p.is_file():
+                body = (
+                    f'<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+                    f'<D:response><D:href>{urllib.parse.quote(clean)}</D:href><D:propstat>'
+                    f'<D:prop><D:resourcetype/><D:getcontentlength>{p.stat().st_size}</D:getcontentlength>'
+                    f'<D:getetag>"v1"</D:getetag></D:prop>'
+                    f'<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>'
+                ).encode()
+            elif clean == "/dav/conflict":
+                body = (
+                    '<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">'
+                    '<D:response><D:href>/dav/conflict/Readme.txt</D:href><D:propstat>'
+                    '<D:prop><D:resourcetype/><D:getcontentlength>1</D:getcontentlength></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+                    '<D:response><D:href>/dav/conflict/readme.txt</D:href><D:propstat>'
+                    '<D:prop><D:resourcetype/><D:getcontentlength>1</D:getcontentlength></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+                    '</D:multistatus>'
+                ).encode()
+            else:
+                parts = ['<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">',
+                         f'<D:response><D:href>{urllib.parse.quote(clean)}/</D:href><D:propstat>'
+                         '<D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+                         '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>']
+                for c in sorted(p.iterdir(), key=lambda x: x.name):
+                    h = urllib.parse.quote(clean + "/" + c.name)
+                    if c.is_dir():
+                        parts.append(f'<D:response><D:href>{h}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>')
+                    else:
+                        parts.append(f'<D:response><D:href>{h}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>{c.stat().st_size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>')
+                parts.append('</D:multistatus>')
+                body = "".join(parts).encode()
+            self.send_response(207)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    dav_srv = ThreadedHTTP(("127.0.0.1", 0), DAVHandler)
+    threading.Thread(target=dav_srv.serve_forever, daemon=True).start()
+    src = tmp / "src"
+    for d in ("a", "b", "a/nested"):
+        (src / d).mkdir(parents=True)
+    for i in range(12):
+        sub = ("a", "b", "a/nested")[i % 3]
+        (src / sub / f"f{i}.bin").write_bytes(f"payload-{i}".encode() * 64)
+
+    dav = classic.WebDAV("http", "127.0.0.1", dav_srv.server_address[1], "dev", "pw")
+    try:
+        classic.transfer(dav, "put", "/dav/tree", src, True)
+        ver = dav.version("/dav/tree/a/f0.bin")
+        assert ver["size"] == len(b"payload-0" * 64) and '"v1"' in ver["etag"], ver
+        dst = tmp / "dav_dst"
+        classic.transfer(dav, "get", "/dav/tree", dst, True)
+        for i in range(12):
+            sub = ("a", "b", "a/nested")[i % 3]
+            assert (dst / sub / f"f{i}.bin").read_bytes() == f"payload-{i}".encode() * 64
+        # Delete over same keep-alive connection after 201 responses
+        dav.manage("Delete", "/dav/tree/a/f0.bin", "")
+        # Case-insensitive remote conflict detection in get-r
+        try:
+            classic.transfer(dav, "get", "/dav/conflict", tmp / "conflict_out", True)
+            assert False, "expected conflict error"
+        except ValueError as e:
+            assert "Conflicting names" in str(e), e
+    finally:
+        dav.close()
+        dav_srv.shutdown()
+
+    # 4. FTP parallel put-r/get-r, 421 fallback (connect & mid-transfer), and dropped conn cleanup
+    ftp_root = tmp / "ftp_root"
+    (ftp_root / "ftp").mkdir(parents=True)
+
+    class MockFTP:
+        def __init__(self):
+            self.max_conns = 64
+            self.limit_mid_stor = False
+            self.drop_on_stor = 0
+            self.active = 0
+            self.stor_n = 0
+            self.lock = threading.Lock()
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(64)
+            self.stop = False
+            threading.Thread(target=self._accept, daemon=True).start()
+        def close(self):
+            self.stop = True
+            self.sock.close()
+        def _accept(self):
+            while not self.stop:
+                try: c, _ = self.sock.accept()
+                except OSError: break
+                threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+        def _handle(self, c):
+            counted = False; ds = None; cwd = "/"
+            try:
+                with self.lock:
+                    if self.active >= self.max_conns:
+                        c.sendall(b"421 Too many connections from this IP\r\n")
+                        return
+                    self.active += 1; counted = True
+                c.sendall(b"220 Ready\r\n")
+                f = c.makefile("r", encoding="utf-8", errors="replace", newline="\r\n")
+                while True:
+                    line = f.readline()
+                    if not line: break
+                    parts = line.rstrip("\r\n").split(" ", 1)
+                    cmd, arg = parts[0].upper(), (parts[1] if len(parts) > 1 else "")
+                    if cmd == "USER": c.sendall(b"331 PW\r\n")
+                    elif cmd == "PASS": c.sendall(b"230 OK\r\n")
+                    elif cmd == "TYPE": c.sendall(b"200 OK\r\n")
+                    elif cmd == "QUIT": c.sendall(b"221 Bye\r\n"); break
+                    elif cmd == "CWD": cwd = arg; c.sendall(b"250 OK\r\n")
+                    elif cmd == "MKD":
+                        (ftp_root / arg.lstrip("/")).mkdir(parents=True, exist_ok=True)
+                        c.sendall(b"257 OK\r\n")
+                    elif cmd == "PASV":
+                        if ds: ds.close()
+                        ds = socket.socket(); ds.bind(("127.0.0.1", 0)); ds.listen(1)
+                        p = ds.getsockname()[1]
+                        c.sendall(f"227 Passive (127,0,0,1,{p>>8},{p&255})\r\n".encode())
+                    elif cmd == "MLSD":
+                        p = ftp_root / (arg or cwd).lstrip("/")
+                        c.sendall(b"150 OK\r\n"); dc, _ = ds.accept()
+                        try:
+                            out = "".join(f"type={'dir' if x.is_dir() else 'file;size='+str(x.stat().st_size)}; {x.name}\r\n" for x in sorted(p.iterdir(), key=lambda y: y.name))
+                            dc.sendall(out.encode())
+                        finally:
+                            dc.close(); ds.close(); ds = None
+                        c.sendall(b"226 OK\r\n")
+                    elif cmd == "STOR":
+                        with self.lock:
+                            self.stor_n += 1; cur = self.stor_n; act = self.active
+                        if self.limit_mid_stor and act > 1:
+                            if ds: ds.close(); ds = None
+                            c.sendall(b"421 Too many concurrent transfers\r\n")
+                            return
+                        if self.drop_on_stor and cur == self.drop_on_stor:
+                            if ds: ds.close(); ds = None
+                            return
+                        p = ftp_root / arg.lstrip("/")
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        c.sendall(b"150 OK\r\n"); dc, _ = ds.accept()
+                        try:
+                            chunks = []
+                            while True:
+                                b = dc.recv(65536)
+                                if not b: break
+                                chunks.append(b)
+                            p.write_bytes(b"".join(chunks))
+                        finally:
+                            dc.close(); ds.close(); ds = None
+                        c.sendall(b"226 OK\r\n")
+                    elif cmd == "RETR":
+                        p = ftp_root / arg.lstrip("/")
+                        c.sendall(b"150 OK\r\n"); dc, _ = ds.accept()
+                        try: dc.sendall(p.read_bytes())
+                        finally: dc.close(); ds.close(); ds = None
+                        c.sendall(b"226 OK\r\n")
+                    else:
+                        c.sendall(b"502 No\r\n")
+            except OSError:
+                pass
+            finally:
+                if ds:
+                    try: ds.close()
+                    except OSError: pass
+                try: c.close()
+                except OSError: pass
+                if counted:
+                    with self.lock: self.active -= 1
+
+    ftp_srv = MockFTP()
+    try:
+        # 4a. Normal parallel put-r & get-r
+        fc = classic.FTP("ftp", "127.0.0.1", ftp_srv.port, "dev", "pw")
+        try:
+            classic.transfer(fc, "put", "/ftp/par", src, True)
+            dst1 = tmp / "ftp_dst1"
+            classic.transfer(fc, "get", "/ftp/par", dst1, True)
+            assert sum(1 for _ in dst1.rglob("*.bin")) == 12
+        finally:
+            fc.close()
+
+        # 4b. 421 Too many connections at connect() (max_conns = 1)
+        ftp_srv.max_conns = 1
+        fc = classic.FTP("ftp", "127.0.0.1", ftp_srv.port, "dev", "pw")
+        try:
+            classic.transfer(fc, "put", "/ftp/lim1", src, True)
+            dst2 = tmp / "ftp_dst2"
+            classic.transfer(fc, "get", "/ftp/lim1", dst2, True)
+            assert sum(1 for _ in dst2.rglob("*.bin")) == 12
+        finally:
+            fc.close()
+
+        # 4c. 421 triggered mid-transfer during concurrent STOR
+        ftp_srv.max_conns = 64
+        ftp_srv.limit_mid_stor = True
+        fc = classic.FTP("ftp", "127.0.0.1", ftp_srv.port, "dev", "pw")
+        try:
+            classic.transfer(fc, "put", "/ftp/lim_mid", src, True)
+            assert sum(1 for _ in (ftp_root / "ftp" / "lim_mid").rglob("*.bin")) == 12
+        finally:
+            fc.close()
+        ftp_srv.limit_mid_stor = False
+
+        # 4d. Dropped connection mid-transfer cleans up all worker sockets
+        ftp_srv.stor_n = 0
+        ftp_srv.drop_on_stor = 3
+        fc = classic.FTP("ftp", "127.0.0.1", ftp_srv.port, "dev", "pw")
+        try:
+            failed = False
+            try:
+                classic.transfer(fc, "put", "/ftp/drop", src, True)
+            except Exception:
+                failed = True
+            assert failed, "expected dropped connection failure"
+        finally:
+            fc.close()
+        time.sleep(0.05)
+        assert ftp_srv.active == 0, f"leaked FTP sockets: {ftp_srv.active}"
+
+        # 4e. Verify protocol-isolated lazy imports in clean processes
+        probe_ftp = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import classic; "
+             "c = classic.FTP('ftp', '127.0.0.1', int(sys.argv[2]), 'dev', 'pw'); c.close(); "
+             "assert 'http.client' not in sys.modules and 'xml.etree.ElementTree' not in sys.modules",
+             str(Path.cwd() / "macos"), str(ftp_srv.port)],
+            capture_output=True, text=True,
+        )
+        assert probe_ftp.returncode == 0, probe_ftp.stderr
+        probe_dav = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import classic; "
+             "c = classic.WebDAV('http', '127.0.0.1', 80, 'dev', 'pw'); c.close(); "
+             "assert 'ftplib' not in sys.modules and 'xml.etree.ElementTree' not in sys.modules",
+             str(Path.cwd() / "macos")],
+            capture_output=True, text=True,
+        )
+        assert probe_dav.returncode == 0, probe_dav.stderr
+    finally:
+        ftp_srv.close()
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+print("CLASSIC_TESTS_OK")
+"#
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["-I", "-c", script]
+        let result = std.sys.Process.run_status(cmd)?
+        assert result.status == (std.sys.Exit.Code { code: 0 })
+        assert result.stdout.contains("CLASSIC_TESTS_OK")
+    }
+}
