@@ -1,5 +1,7 @@
-import SwiftUI
 import AppKit
+import Darwin
+import Observation
+import SwiftUI
 
 let classicSchemes = ["ftp", "ftps", "ftpsi", "http", "https"]
 
@@ -57,29 +59,171 @@ struct Saved: Codable, Equatable {
     }
 }
 
-final class PaneModel: ObservableObject, Identifiable {
+struct PaneListIdentity: Hashable {
+    let place: Place
+    let bySize: Bool
+    let descending: Bool
+}
+
+@Observable
+final class PaneModel: Identifiable {
     let id = UUID()
-    @Published var place: Place
-    @Published var address: String
-    @Published var entries = [Item]()
-    @Published var selection = Set<String>()
-    @Published var error = ""
-    @Published var loading = false
-    @Published var query = ""
-    @Published var showHidden = false
-    var revision = 0
+    var place: Place {
+        didSet {
+            if place != oldValue && !suppressRebuild { updateListIdentity() }
+        }
+    }
+    var address: String
+    var entries = [Item]() {
+        didSet {
+            preparedCache = nil
+            indexByID = nil
+            let nextHasEntries = !entries.isEmpty
+            if hasEntries != nextHasEntries { hasEntries = nextHasEntries }
+            if !suppressRebuild { rebuildVisible() }
+        }
+    }
+    private(set) var visible = [Item]()
+    private(set) var hasEntries = false
+    private(set) var listIdentity: PaneListIdentity
+    var selection = Set<String>()
+    var error = ""
+    var loading = false
+    var query = "" {
+        didSet {
+            if query != oldValue && !suppressRebuild { rebuildVisible() }
+        }
+    }
+    var showHidden = false {
+        didSet {
+            if showHidden != oldValue && !suppressRebuild { rebuildVisible() }
+        }
+    }
+    var bySize = false {
+        didSet {
+            if bySize != oldValue && !suppressRebuild {
+                updateListIdentity()
+                rebuildVisible()
+            }
+        }
+    }
+    var descending = false {
+        didSet {
+            if descending != oldValue && !suppressRebuild {
+                updateListIdentity()
+                rebuildVisible()
+            }
+        }
+    }
     var history = [Place]()
-    var initialized = false
-    var token = UUID()
-    var selected: [Item] { entries.filter { selection.contains($0.id) } }
+    @ObservationIgnored var revision = 0
+    @ObservationIgnored var initialized = false
+    @ObservationIgnored var token = UUID()
+    @ObservationIgnored private var suppressRebuild = false
+    @ObservationIgnored private var preparedCache: [Item]?
+    @ObservationIgnored private var indexByID: [String: Int]?
+
+    var selected: [Item] { items(for: selection) }
     let remoteOnly: Bool
     var disconnected: Bool { remoteOnly && place.local }
+
     init(remoteOnly: Bool = false) {
         self.remoteOnly = remoteOnly
         let home = Place(path: fm.homeDirectoryForCurrentUser.path)
         place = home
         address = remoteOnly ? "" : home.address
+        listIdentity = PaneListIdentity(place: home, bySize: false, descending: false)
     }
+
+    private func updateListIdentity() {
+        let next = PaneListIdentity(place: place, bySize: bySize, descending: descending)
+        if listIdentity != next { listIdentity = next }
+    }
+
+    private func ensureIndex() -> [String: Int] {
+        if let indexByID { return indexByID }
+        var map = [String: Int](minimumCapacity: entries.count)
+        for (i, item) in entries.enumerated() { map[item.id] = i }
+        indexByID = map
+        return map
+    }
+
+    func item(for id: String) -> Item? {
+        guard !entries.isEmpty else { return nil }
+        guard let idx = ensureIndex()[id], idx < entries.count else { return nil }
+        return entries[idx]
+    }
+
+    func items(for ids: Set<String>) -> [Item] {
+        guard !ids.isEmpty, !entries.isEmpty else { return [] }
+        if ids.count == 1, let only = ids.first {
+            return item(for: only).map { [$0] } ?? []
+        }
+        return entries.filter { ids.contains($0.id) }
+    }
+
+    func hasEditable(in ids: Set<String>) -> Bool {
+        guard !ids.isEmpty, !entries.isEmpty else { return false }
+        let index = ensureIndex()
+        for id in ids {
+            if let i = index[id], i < entries.count, entries[i].editable { return true }
+        }
+        return false
+    }
+
+    func toggleSort(bySize size: Bool) {
+        let nextDescending = (size == bySize) && !descending
+        let nextBySize = size
+        if bySize == nextBySize && descending == nextDescending { return }
+        suppressRebuild = true
+        bySize = nextBySize
+        descending = nextDescending
+        suppressRebuild = false
+        updateListIdentity()
+        rebuildVisible()
+    }
+
+    private func rebuildVisible() {
+        let base: [Item]
+        if entries.count <= 1 || entries.first?.nameOrder != -1 {
+            base = entries
+        } else if let cached = preparedCache {
+            base = cached
+        } else {
+            let prepared = Item.prepare(entries, alreadySorted: false, formatSizes: false)
+            preparedCache = prepared
+            base = prepared
+        }
+
+        var list: [Item]
+        if showHidden && query.isEmpty {
+            list = base
+        } else {
+            let show = showHidden
+            let q = query
+            list = base.filter {
+                (show || !$0.name.hasPrefix(".")) &&
+                    (q.isEmpty || $0.name.localizedCaseInsensitiveContains(q))
+            }
+        }
+
+        if !bySize {
+            if descending {
+                let split = list.firstIndex { !$0.folder } ?? list.count
+                list[..<split].reverse()
+                list[split...].reverse()
+            }
+        } else {
+            let desc = descending
+            list.sort { a, b in
+                if a.folder != b.folder { return a.folder }
+                if a.sizeInt != b.sizeInt { return desc ? a.sizeInt > b.sizeInt : a.sizeInt < b.sizeInt }
+                return desc ? a.nameOrder > b.nameOrder : a.nameOrder < b.nameOrder
+            }
+        }
+        visible = list
+    }
+
     func load(_ p: Place, back: Bool = false) {
         guard !remoteOnly || !p.local else {
             error = "Enter a remote URL. Choose Mac folders in the left pane."
@@ -88,7 +232,10 @@ final class PaneModel: ObservableObject, Identifiable {
         let current = UUID()
         initialized = true; token = current; loading = true; error = ""
         DispatchQueue.global().async {
-            let result = Result { try p.list().filter { !$0.link } }
+            let result = Result {
+                let raw = try p.list().filter { !$0.link }
+                return Item.prepare(raw, alreadySorted: p.local, formatSizes: true)
+            }
             DispatchQueue.main.async {
                 guard self.token == current else { return }
                 self.loading = false
@@ -96,9 +243,18 @@ final class PaneModel: ObservableObject, Identifiable {
                 case let .success(list):
                     if back { _ = self.history.popLast() }
                     else if !self.disconnected && p != self.place { self.history.append(self.place) }
-                    if self.place == p { self.selection.formIntersection(list.map(\.id)) }
-                    else { self.selection = []; self.query = "" }
-                    self.place = p; self.address = p.address; self.entries = list
+                    self.suppressRebuild = true
+                    if self.place == p {
+                        if !self.selection.isEmpty { self.selection.formIntersection(list.map(\.id)) }
+                    } else {
+                        if !self.selection.isEmpty { self.selection = [] }
+                        if !self.query.isEmpty { self.query = "" }
+                    }
+                    self.place = p
+                    self.address = p.address
+                    self.suppressRebuild = false
+                    self.updateListIdentity()
+                    self.entries = list
                 case let .failure(e): self.error = e.localizedDescription
                 }
             }
@@ -111,12 +267,15 @@ final class PaneModel: ObservableObject, Identifiable {
         token = UUID()
         loading = false
         history = []
-        entries = []
-        selection = []
-        query = ""
+        suppressRebuild = true
+        if !selection.isEmpty { selection = [] }
+        if !query.isEmpty { query = "" }
         error = ""
         address = ""
         place = home
+        suppressRebuild = false
+        updateListIdentity()
+        entries = []
     }
 
     func go() {
@@ -197,16 +356,49 @@ struct Edit: Codable, Identifiable {
     }
 }
 
-final class Desk: ObservableObject {
-    @Published var tabs = [Pair()]
-    @Published var active = 0
-    @Published var preview: Plan?
-    @Published var busy = ""
-    @Published var error = ""
-    @Published var edits = [Edit]()
-    @Published var changed = Set<UUID>()
-    @Published private(set) var servers = [Saved]()
-    private let serverFile = support.appendingPathComponent("servers.json")
+struct FileStamp: Equatable {
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let ctimeSec: Int
+    let ctimeNsec: Int
+    let inode: UInt64
+
+    static func read(_ url: URL) -> FileStamp? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return FileStamp(
+            size: Int64(st.st_size),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec,
+            inode: st.st_ino
+        )
+    }
+}
+
+private struct CachedEditScan {
+    let stamp: FileStamp
+    let saved: String
+    let isChanged: Bool
+}
+
+@Observable
+final class Desk {
+    var tabs = [Pair()]
+    var active = 0
+    var preview: Plan?
+    var busy = ""
+    var error = ""
+    var edits = [Edit]()
+    var changed = Set<UUID>()
+    private(set) var servers = [Saved]()
+    @ObservationIgnored private let serverFile = support.appendingPathComponent("servers.json")
+    @ObservationIgnored private var scanCache = [UUID: CachedEditScan]()
+    @ObservationIgnored private var scanInFlight = false
+    @ObservationIgnored private(set) var scanHashCount = 0
+
     func save(_ updated: [Saved]) throws {
         let current = fm.fileExists(atPath: serverFile.path)
             ? try JSONDecoder().decode([Saved].self, from: Data(contentsOf: serverFile)) : []
@@ -316,16 +508,41 @@ final class Desk: ObservableObject {
     }
 
     func scan() {
-        guard busy.isEmpty, !edits.isEmpty else { return }
+        guard busy.isEmpty else { return }
+        guard !edits.isEmpty else {
+            scanCache.removeAll()
+            if !changed.isEmpty { changed.removeAll() }
+            return
+        }
+        guard !scanInFlight else { return }
+        scanInFlight = true
         let current = edits
+        let cache = scanCache
         DispatchQueue.global(qos: .utility).async {
-            let ids = Set(current.filter { edit in
-                if let savedStat = edit.savedStat, (try? localVersion(edit.url.path).etag) == savedStat {
-                    return false
+            var nextCache = [UUID: CachedEditScan](minimumCapacity: current.count)
+            var ids = Set<UUID>()
+            var hashes = 0
+            for edit in current {
+                let beforeStamp = FileStamp.read(edit.url)
+                if let stamp = beforeStamp, let cached = cache[edit.id],
+                   cached.stamp == stamp, cached.saved == edit.saved {
+                    nextCache[edit.id] = cached
+                    if cached.isChanged { ids.insert(edit.id) }
+                    continue
                 }
-                return (try? digest(edit.url)) != edit.saved
-            }.map(\.id))
-            DispatchQueue.main.async { self.changed = ids }
+                hashes += 1
+                let isChanged = (try? digest(edit.url)) != edit.saved
+                if let stamp = beforeStamp, stamp == FileStamp.read(edit.url) {
+                    nextCache[edit.id] = CachedEditScan(stamp: stamp, saved: edit.saved, isChanged: isChanged)
+                }
+                if isChanged { ids.insert(edit.id) }
+            }
+            DispatchQueue.main.async {
+                self.scanInFlight = false
+                self.scanCache = nextCache
+                self.scanHashCount += hashes
+                if self.changed != ids { self.changed = ids }
+            }
         }
     }
 }

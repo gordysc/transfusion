@@ -15,7 +15,7 @@ final class LaunchDelegate: NSObject, NSApplicationDelegate {
 @main
 struct TransfusionApp: App {
     @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
-    @StateObject var desk: Desk
+    @State var desk: Desk
     init() {
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--askpass" {
             requestPassword(CommandLine.arguments[2])
@@ -28,7 +28,7 @@ struct TransfusionApp: App {
             }
             let queue = try QueueModel(support.appendingPathComponent("Transfers"))
             try queue.claim()
-            _desk = StateObject(wrappedValue: Desk(queue: queue))
+            _desk = State(initialValue: Desk(queue: queue))
         } catch {
             if CommandLine.arguments.contains("--test-workspace") {
                 FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
