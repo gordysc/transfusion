@@ -87,7 +87,7 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
             }
         } else {
             icon(mut v, if plain { "lock.open" } else { "lock.shield" }, 15.0, accent())
-            text_line(mut v, if s.use_s3 { "S3" } else { protocol_name(s.scheme) }, 13.0, ui.FACE_SEMIBOLD, ink())
+            text_line(mut v, if s.use_s3 { provider_title(s.aws_options.provider) } else { protocol_name(s.scheme) }, 13.0, ui.FACE_SEMIBOLD, ink())
         }
     }
 }

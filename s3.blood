@@ -1,6 +1,9 @@
 namespace transfusion
 
 priv struct S3Options {
+    provider: str = "",
+    account: str = "",
+    project: str = "",
     home: str = "",
     profile: str = "",
     aws_region: str = "",
@@ -69,7 +72,7 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
     } else {
         if !opts.profile.is_empty() { args.push("--profile=${opts.profile}") }
         if !opts.aws_region.is_empty() { args.push("--region=${opts.aws_region}") }
-        if !endpoint.is_empty() && (!endpoint.starts_with("https://") || endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#")) {
+        if !endpoint.is_empty() && ((!endpoint.starts_with("https://") && !local_endpoint(opts)) || endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#")) {
             fail Invalid { message: "Use an HTTPS endpoint without credentials, or select Local RustFS." }
         }
     }
@@ -84,6 +87,9 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
     }
     if result.status != (std.sys.Exit.Code { code: 0 }) {
         let error = result.stderr.trim()
+        if error.contains("InvalidAccessKeyId") || error.contains("AccessDenied") || error.contains("SignatureDoesNotMatch") || error.contains("Forbidden") {
+            fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
+        }
         if error.contains("Unable to locate credentials") { fail TransferError { message: "Configure AWS credentials with aws configure or choose an AWS profile." } }
         if opts.rustfs && error.contains("Could not connect") { fail TransferError { message: "RustFS is offline. Run make docker/rustfs-up." } }
         fail TransferError { message: if error.is_empty() { "S3 operation failed." } else { error } }

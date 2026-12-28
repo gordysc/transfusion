@@ -1,0 +1,139 @@
+namespace transfusion
+
+@derive(std.Json)
+priv struct CloudRemote { name: str, r#type: str }
+
+@derive(std.Json)
+priv struct CloudItem { Name: str, Size: i64, IsDir: bool }
+
+priv fn cloud_path(address: str) -> ObjectPath fails { Invalid } {
+    let slash = address.find("/") ?? address.len()
+    let bucket = address[0..slash].clone()
+    if bucket.is_empty() || bucket.contains(":") || bucket.contains("@") || bucket.contains("?") || bucket.contains("#") {
+        fail Invalid { message: "Enter a container name without credentials." }
+    }
+    check_key(address)?
+    let key = if slash == address.len() { "" } else { address[slash + 1..address.len()].clone() }
+    ObjectPath { bucket, key }
+}
+
+priv fn rclone_program(home: str) -> str needs { std.sys.Fs } {
+    for file in ["$home/.local/bin/rclone", "/opt/homebrew/bin/rclone", "/usr/local/bin/rclone"] {
+        if std.sys.Fs.exists(file) ?? false { return file.clone() }
+    }
+    "rclone"
+}
+
+priv fn cloud_run(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { TransferError } {
+    let cmd = std.sys.command(program)
+    args.push("--ask-password=false")
+    args.push("--retries=1")
+    args.push("--low-level-retries=2")
+    cmd.args = move args
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Install rclone with brew install rclone." },
+    }
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        // Remote diagnostics may contain SAS query parameters or temporary URLs.
+        let error = result.stderr
+        if error.contains("403") || error.contains("401") || error.contains("Unauthorized") || error.contains("Forbidden") || error.contains("forbidden") || error.contains("AuthenticationFailed") {
+            fail TransferError { message: "Access denied. Check the rclone credentials and container permissions." }
+        }
+        fail TransferError { message: "Storage operation failed. Verify the rclone profile, region, container and path." }
+    }
+    result.stdout
+}
+
+priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> needs { std.sys.Process } fails { TransferError, Invalid } {
+    if opts.profile.is_empty() { fail Invalid { message: "Select a named rclone remote with --profile." } }
+    for c in opts.profile.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+            fail Invalid { message: "Use an rclone name containing letters, digits, underscores or hyphens." }
+        }
+    }
+    if opts.profile.starts_with("-") { fail Invalid { message: "Invalid rclone profile." } }
+    let data = cloud_run(program, ["listremotes", "--json"])?
+    let remotes = std.json.decode<Vec<CloudRemote>>(data) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Cannot read rclone remotes. Update rclone." },
+    }
+    let backend = if scheme == "azure" { "azureblob" } else { "swift" }
+    let found = false
+    for item in remotes {
+        if item.name == opts.profile && item.r#type == backend { found = true }
+    }
+    if !found { fail Invalid { message: "Configure a $backend remote named ${opts.profile} with rclone config." } }
+    if scheme == "azure" {
+        if !opts.project.is_empty() || !opts.aws_region.is_empty() { fail Invalid { message: "Configure the Azure account in rclone." } }
+        return ["--azureblob-directory-markers", "--azureblob-no-check-container"]
+    }
+    let flags: Vec<str> = []
+    if !opts.aws_region.is_empty() { flags.push("--swift-region=${opts.aws_region}") }
+    if !opts.project.is_empty() {
+        if scheme != "swift" { fail Invalid { message: "Only OpenStack Swift uses --project." } }
+        flags.push("--swift-tenant=${opts.project}")
+    }
+    flags
+}
+
+priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs } {
+    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
+        let path = cloud_path(address)?
+        let program = rclone_program(opts.home)
+        let args = cloud_flags(program, scheme, opts)?
+        let remote = "${opts.profile}:$address"
+        match operation {
+            .List | .Browse => {
+                args.push("lsjson")
+                args.push("--no-modtime")
+                args.push("--no-mimetype")
+                args.push(remote)
+                let data = cloud_run(program, move args)?
+                let rows = std.json.decode<Vec<CloudItem>>(data) catch {
+                    std.json.Bad { .. } => fail TransferError { message: "Invalid container listing from rclone." },
+                }
+                let objects = Objects { folders: [], files: [] }
+                for row in rows {
+                    if row.Name.is_empty() || row.Name.contains("/") { fail Invalid { message: "Invalid object name." } }
+                    check_key(row.Name)?
+                    if row.IsDir { objects.folders.push("${row.Name}/") }
+                    else { objects.files.push([row.Name.clone(), "${row.Size}"]) }
+                }
+                return object_listing(objects, "")?
+            },
+            .Upload { local, recursive } | .Download { local, recursive } => {
+                let upload = operation is .Upload { .. }
+                let file = local_operand(local)?
+                if !recursive && (path.key.is_empty() || path.key.ends_with("/")) { fail Invalid { message: "Include an object name." } }
+                if recursive && !upload { std.sys.Fs.create_dir(file)? }
+                args.push(if recursive { "copy" } else { "copyto" })
+                args.push("--ignore-times")
+                if recursive { args.push("--create-empty-src-dirs") }
+                args.push(if upload { file.clone() } else { remote.clone() })
+                args.push(if upload { remote.clone() } else { file.clone() })
+            },
+            .Manage { kind, value } => {
+                if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions { fail Invalid { message: "Select an object." } }
+                if kind == .Delete { args.push("deletefile"); args.push(remote) }
+                else {
+                    let root = "$scheme://${path.bucket}/"
+                    if !value.starts_with(root) { fail Invalid { message: "Choose a destination in this container." } }
+                    let dest = cloud_path(value[scheme.len() + 3..value.len()])?
+                    if dest.key.is_empty() || dest.key.ends_with("/") || dest.key == path.key { fail Invalid { message: "Choose a different object name." } }
+                    args.push(if kind == .Duplicate { "copyto" } else { "moveto" })
+                    args.push("--immutable")
+                    args.push(remote)
+                    args.push("${opts.profile}:${dest.bucket}/${dest.key}")
+                }
+            },
+            .MakeDirectory | .RemoveEmpty => {
+                if path.key.is_empty() { fail Invalid { message: "Choose a folder inside the container." } }
+                if scheme != "azure" { fail Invalid { message: "Swift folders are virtual. Upload a folder containing files." } }
+                args.push(if operation is .MakeDirectory { "mkdir" } else { "rmdir" })
+                args.push(remote)
+            },
+            .Range { .. } | .Version => fail Invalid { message: "Ranged reads require S3." },
+        }
+        let _ = cloud_run(program, move args)?
+        Response {}
+    }
+}

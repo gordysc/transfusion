@@ -5,6 +5,9 @@ namespace transfusion
 priv struct Favorite {
     scheme: str = "",
     s3: bool = false,
+    provider: str = "",
+    account: str = "",
+    project: str = "",
     profile: str = "",
     aws_region: str = "",
     endpoint_url: str = "",
@@ -17,7 +20,8 @@ priv struct Favorite {
 
 priv fn favorite(s: Desktop) -> Favorite {
     if s.use_s3 {
-        return Favorite { s3: true, host: s.bucket.trim(), profile: s.aws_options.profile.trim(),
+        return Favorite { s3: true, provider: s.aws_options.provider.clone(), account: s.aws_options.account.trim(),
+            project: s.aws_options.project.trim(), host: s.bucket.trim(), profile: s.aws_options.profile.trim(),
             aws_region: s.aws_options.aws_region.trim(), endpoint_url: s.aws_options.endpoint_url.trim(),
             username: "", password_mode: false, identity: "", known_hosts: "" }
     }
@@ -70,7 +74,8 @@ priv fn use_server(mut s: Desktop, item: Favorite) {
     s.use_s3 = item.s3
     if item.s3 {
         s.bucket = item.host.clone()
-        s.aws_options = S3Options { profile: item.profile.clone(), aws_region: item.aws_region.clone(), endpoint_url: item.endpoint_url.clone() }
+        s.choosing_provider = false
+        s.aws_options = S3Options { provider: item.provider.clone(), account: item.account.clone(), project: item.project.clone(), profile: item.profile.clone(), aws_region: item.aws_region.clone(), endpoint_url: item.endpoint_url.clone() }
         return
     }
     s.host = item.host.clone()

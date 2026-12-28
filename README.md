@@ -3,7 +3,8 @@
 # Transfusion
 
 A native macOS file transfer app written in [Blood](https://blood-lang.org/).
-Connect to SFTP, S3, FTP, explicit or implicit FTPS, and WebDAV over HTTP or HTTPS.
+Connect to SFTP, FTP, FTPS, WebDAV, Amazon S3 and [ten more object
+storage providers](docs/object-storage.md), including B2, Azure Blob and Swift.
 
 ## Quick start
 

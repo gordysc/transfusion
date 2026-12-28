@@ -100,7 +100,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let bg = paint(mut v, if over { tint() } else { ground() })
     let width = v.width()
     let short = width < 940.0 || v.height() < 680.0
-    let title = if remote && s.use_s3 { "S3 bucket" } else if remote { "Remote server" } else { "This Mac" }
+    let title = if remote && s.use_s3 { if s.shortcut || s.aws_options.provider.is_empty() { "S3 bucket" } else { provider_title(s.aws_options.provider) } } else if remote { "Remote server" } else { "This Mac" }
     let count = p.selected.len()
     let online = !s.remote.path.is_empty()
     let ready = online && count > 0 && idle(s)

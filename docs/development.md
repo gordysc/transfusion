@@ -90,7 +90,7 @@ the SFTP and S3 development servers.
 ## Local S3 server
 
 Run `make docker/rustfs-open` to start RustFS, create `s3://transfusion`
-and open the app. To reconnect, select **S3** and click **Local RustFS**.
+and open the app. To reconnect, select **Storage** and click **Local RustFS**.
 The shortcut and `--rustfs` use isolated development credentials and the
 port recorded in `.dev/rustfs/port`. No real AWS account is required.
 
@@ -120,3 +120,12 @@ untrusted certificates, Unicode filenames and recursive binary transfers.
 Keep `macos/classic.py` beside the checkout binary in its original directory.
 The bundle copies the helper into Resources. It requires Python 3.9 or later
 and uses only the standard library.
+
+## Object storage integration tests
+
+Install Docker Desktop, AWS CLI v2 and rclone. Run `make docker/objects-test`.
+The test uses the Compose RustFS bucket, starts a disposable Azurite container
+on loopback port 10000 and serves a small Swift identity and object API on
+an ephemeral loopback port. It checks each S3 preset's generated endpoint,
+profile and region before routing the AWS CLI request to local RustFS.
+The tests use isolated credentials and do not contact live provider accounts.

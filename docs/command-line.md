@@ -1,5 +1,7 @@
 # Command line
 
+See [Object storage](object-storage.md) for provider setup and CLI examples.
+
 The same executable accepts commands for scripts. Run `./transfusion --help`
 for all options. Use `--password` to prompt for a password on the terminal.
 Keep passwords out of URLs and command arguments. CLI commands can overwrite

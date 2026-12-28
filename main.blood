@@ -17,10 +17,15 @@ priv fn usage() -> str {
     FTP and HTTP send credentials and data unencrypted. Use --password
     with a username to prompt or read TRANSFUSION_PASSWORD.
     For S3 use s3://bucket/key with AWS CLI v2 credentials.
+    Azure Blob, Swift and Rackspace use azure://container/key, swift://container/key
+    and rackspace://container/key with --profile RCLONE_REMOTE.
     Use a trusted SSH host alias or a known host. SSH keys are the default.
 
       --rustfs            Use the local RustFS server (alone opens the GUI)
-      --profile NAME      AWS credentials profile
+      --provider NAME     S3 preset: b2, dreamobjects, r2, spaces, wasabi, minio, rustfs
+      --account ID        R2 account ID
+      --project NAME      OpenStack Swift project
+      --profile NAME      AWS profile or rclone remote for azure://, swift://, rackspace://
       --region REGION     AWS region
       --endpoint-url URL  HTTPS endpoint for S3-compatible services
       --password          Prompt for the account password
@@ -50,9 +55,12 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
         if args[i] == "--rustfs" { s3.rustfs = true }
-        else if args[i] == "--profile" || args[i] == "--region" || args[i] == "--endpoint-url" {
+        else if args[i] == "--provider" || args[i] == "--account" || args[i] == "--project" || args[i] == "--profile" || args[i] == "--region" || args[i] == "--endpoint-url" {
             if i + 1 >= args.len() || args[i + 1].is_empty() { fail Invalid { message: "Missing value for ${args[i]}" } }
-            if args[i] == "--profile" { s3.profile = args[i + 1].clone() }
+            if args[i] == "--provider" { s3.provider = args[i + 1].clone() }
+            else if args[i] == "--account" { s3.account = args[i + 1].clone() }
+            else if args[i] == "--project" { s3.project = args[i + 1].clone() }
+            else if args[i] == "--profile" { s3.profile = args[i + 1].clone() }
             else if args[i] == "--region" { s3.aws_region = args[i + 1].clone() }
             else { s3.endpoint_url = args[i + 1].clone() }
             i += 1
@@ -75,7 +83,7 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
         }
         i += 1
     }
-    if s3.rustfs && (!s3.profile.is_empty() || !s3.aws_region.is_empty() || !s3.endpoint_url.is_empty()) {
+    if s3.rustfs && (!s3.provider.is_empty() || !s3.account.is_empty() || !s3.project.is_empty() || !s3.profile.is_empty() || !s3.aws_region.is_empty() || !s3.endpoint_url.is_empty()) {
         fail Invalid { message: "--rustfs uses a dedicated local profile and endpoint." }
     }
     if options.password && !options.identity.is_empty() {

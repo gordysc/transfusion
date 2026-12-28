@@ -1,0 +1,70 @@
+namespace transfusion
+
+priv fn cloud_scheme(name: str) -> bool { name == "azure" || name == "swift" || name == "rackspace" }
+
+priv fn provider_title(name: str) -> str {
+    match name {
+        "b2" => "Backblaze B2",
+        "dreamobjects" => "DreamObjects",
+        "r2" => "Cloudflare R2",
+        "spaces" => "DigitalOcean Spaces",
+        "wasabi" => "Wasabi",
+        "minio" => "MinIO",
+        "rustfs" => "RustFS",
+        "azure" => "Azure Blob",
+        "swift" => "OpenStack Swift",
+        "rackspace" => "Rackspace Cloud Files",
+        _ => "S3",
+    }
+}
+
+priv fn local_endpoint(opts: S3Options) -> bool {
+    let start = "http://127.0.0.1:"
+    let url = opts.endpoint_url
+    if (opts.provider != "minio" && opts.provider != "rustfs") || !url.starts_with(start) { return false }
+    let port = std.num.parse_u64(url[start.len()..url.len()]) ?? 0
+    port > 0 && port <= 65535 && url == "$start$port"
+}
+
+priv fn resolve_s3(input: S3Options) -> S3Options fails { Invalid } {
+    let opts = input.clone()
+    let name = opts.provider
+    if !opts.project.is_empty() || (name != "r2" && !opts.account.is_empty()) {
+        fail Invalid { message: "Only R2 uses --account. Only Swift uses --project." }
+    }
+    if name.is_empty() { return opts }
+    if opts.rustfs { fail Invalid { message: "Use --rustfs alone for the Docker shortcut." } }
+    if name == "minio" || name == "rustfs" {
+        if opts.aws_region.is_empty() { opts.aws_region = "us-east-1" }
+        let url = opts.endpoint_url
+        if !local_endpoint(opts) && (!url.starts_with("https://") || url.len() <= 8 || url.contains("@") || url.contains("?") || url.contains("#")) {
+            fail Invalid { message: "Enter an HTTPS server URL or http://127.0.0.1:PORT for local storage." }
+        }
+        return opts
+    }
+    if !opts.endpoint_url.is_empty() { fail Invalid { message: "This preset builds its own endpoint. Remove --endpoint-url." } }
+    if name == "dreamobjects" && opts.aws_region.is_empty() { opts.aws_region = "us-east-005" }
+    if name == "r2" {
+        if opts.account.len() != 32 { fail Invalid { message: "Enter your 32-character Cloudflare account ID." } }
+        for c in opts.account.chars() {
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail Invalid { message: "Invalid Cloudflare account ID." } }
+        }
+        opts.aws_region = "auto"
+    }
+    let zone = opts.aws_region.clone()
+    if zone.is_empty() || zone.len() > 63 || zone.starts_with("-") || zone.ends_with("-") {
+        fail Invalid { message: "Enter the provider region." }
+    }
+    for c in zone.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { fail Invalid { message: "Invalid region." } }
+    }
+    opts.endpoint_url = match name {
+        "r2" => "https://${opts.account}.r2.cloudflarestorage.com",
+        "spaces" => "https://${zone}.digitaloceanspaces.com",
+        "wasabi" => "https://s3.${zone}.wasabisys.com",
+        "dreamobjects" => "https://s3.${zone}.dream.io",
+        "b2" => "https://s3.${zone}.backblazeb2.com",
+        _ => fail Invalid { message: "Unknown S3 preset. See --help." },
+    }
+    opts
+}

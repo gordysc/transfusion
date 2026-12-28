@@ -1,0 +1,71 @@
+namespace transfusion
+
+test "object storage preset validation and derived endpoints" {
+    let spaces = resolve_s3(S3Options { provider: "spaces", aws_region: "sfo3" })?
+    assert spaces.endpoint_url == "https://sfo3.digitaloceanspaces.com"
+    let wasabi = resolve_s3(S3Options { provider: "wasabi", aws_region: "us-west-1" })?
+    assert wasabi.endpoint_url == "https://s3.us-west-1.wasabisys.com" && wasabi.aws_region == "us-west-1"
+    let r2 = resolve_s3(S3Options { provider: "r2", account: "0123456789abcdef0123456789abcdef" })?
+    assert r2.aws_region == "auto" && r2.endpoint_url == "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com"
+    for invalid in [
+        S3Options { provider: "spaces", aws_region: "x.invalid/" },
+        S3Options { provider: "r2", account: "account" },
+        S3Options { provider: "b2", aws_region: "us-west-004", endpoint_url: "https://other" },
+        S3Options { provider: "minio", endpoint_url: "http://127.0.0.1:1234@other" },
+        S3Options { provider: "rustfs", endpoint_url: "https://user:secret@host" },
+        S3Options { provider: "azure" },
+    ] { assert (try resolve_s3(invalid)).is_err() }
+    assert (try parse(["--rustfs", "--provider", "rustfs", "ls", "s3://demo"])).is_err()
+    assert (try cloud_path("container/../file")).is_err()
+    assert (try cloud_path("user:password@container")).is_err()
+}
+
+test "all object providers preserve connection settings across favorite reloads" {
+    provide { std.sys.Host } {
+        for name in ["b2", "dreamobjects", "azure", "swift", "rackspace", "r2", "spaces", "wasabi", "minio", "rustfs"] {
+            let s = Desktop { secret: "PRIVATE", username: "old-login" }
+            act(mut s, .Provider { s3: true })?
+            act(mut s, .Preset { name: name.clone() })?
+            act(mut s, .Bucket { value: "sample/prefix/" })?
+            act(mut s, .Profile { value: "work" })?
+            if name == "swift" { act(mut s, .CloudProject { value: "team" })? }
+            if name == "r2" { act(mut s, .AccountId { value: "0123456789abcdef0123456789abcdef" })? }
+            else if name != "azure" { act(mut s, .Region { value: "us-east-1" })? }
+            if name == "minio" || name == "rustfs" { act(mut s, .EndpointUrl { value: "https://example.com:9000" })? }
+            let data = std.json.encode(favorite(s))
+            assert !data.contains("PRIVATE") && !data.contains("old-login")
+            let next = Desktop { servers: [std.json.decode<Favorite>(data)?] }
+            act(mut next, .Reconnect { index: 0 })?
+            let .Some(job) = next.pending else { assert false; return }
+            let scheme = if cloud_scheme(name) { name.clone() } else { "s3" }
+            assert job.remote == "$scheme://sample/prefix"
+            assert job.s3.profile == "work" && next.aws_options.provider == name
+            assert job.s3.aws_region == s.aws_options.aws_region && job.s3.endpoint_url == s.aws_options.endpoint_url
+            assert job.s3.project == s.aws_options.project && job.s3.account == s.aws_options.account
+            if !cloud_scheme(name) { assert !resolve_s3(job.s3)?.endpoint_url.is_empty() }
+        }
+    }
+}
+
+test "object storage picker and provider fields render" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let app = Desktop { use_s3: true }
+        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        act(mut app, .ShowProviders)?
+        let start = scene.step_host(app, mut sh)
+        let _ = sh.present(mut scene, start, true)
+        assert cursor_for(scene, form.child("presets").child("Backblaze B2")) is .Pointer
+        for name in ["swift", "r2", "minio"] {
+            act(mut app, .Preset { name: name.clone() })?
+            scene.invalidate()
+            let frame = scene.step_host(app, mut sh)
+            let _ = sh.present(mut scene, frame, true)
+            let field = if name == "swift" { "project" } else if name == "r2" { "account-id" } else { "endpoint" }
+            assert cursor_for(scene, form.child(field)) is .Text
+        }
+    }
+}

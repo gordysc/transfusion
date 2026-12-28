@@ -53,6 +53,7 @@ struct Plan: Identifiable {
                 try remove(p.child(entry.name), folder: entry.folder, extra: extra)
             }
         }
+        if folder && p.virtualFolders { return }
         try changes.append(Change(
             step: extra ? .keep : folder ? .rmdir : .delete,
             target: p,
@@ -83,9 +84,13 @@ struct Plan: Identifiable {
                 changes.append(Change(step: .conflict, target: b)); continue
             }
             if item.folder {
-                if matches.isEmpty { changes.append(Change(step: .mkdir, target: b)) }
-                try compare(a, b, items: a.list(), existing: matches.isEmpty ? [] : b.list())
-                if moving { changes.append(Change(step: .rmdir, target: a)) }
+                let children = try a.list()
+                if b.virtualFolders && children.isEmpty {
+                    throw Problem("Swift cannot represent empty folders. Choose files or a populated folder.")
+                }
+                if matches.isEmpty && !b.virtualFolders { changes.append(Change(step: .mkdir, target: b)) }
+                try compare(a, b, items: children, existing: matches.isEmpty ? [] : b.list())
+                if moving && !a.virtualFolders { changes.append(Change(step: .rmdir, target: a)) }
             } else {
                 let old = matches.isEmpty ? nil : try b.fingerprint()
                 let stamp = try a.fingerprint()

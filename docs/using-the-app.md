@@ -1,5 +1,7 @@
 # Using the app
 
+See [Object storage](object-storage.md) for provider setup and CLI examples.
+
 ## SSH setup
 
 Use a server you already trust. For a new server, obtain its SSH host key
@@ -38,7 +40,7 @@ FTP duplication uses a temporary local file. WebDAV uses server-side COPY.
    account, configure a profile with `aws configure --profile work` or use
    your existing AWS sign-in. Refresh an SSO session with
    `aws sso login --profile work` before connecting.
-2. Click **S3**. Enter a bucket name or an address like
+2. Click **Storage**. Enter a bucket name or an address like
    `s3://my-bucket/reports`. Enter your profile and region, or leave them
    blank for the AWS CLI defaults. For another compatible service, expand
    **Custom S3 endpoint** and enter its HTTPS URL.

@@ -202,3 +202,8 @@ test/all: test/unit test/workspace test/integration
 docker/classic-test: app/deps
 	blood build
 	sh docker/classic/test.sh
+
+## docker/objects-test: exercise all object providers with RustFS, Azurite and a Swift fixture
+.PHONY: docker/objects-test
+docker/objects-test: docker/rustfs-up app/build
+	sh docker/test-objects.sh

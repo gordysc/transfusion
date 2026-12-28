@@ -5,18 +5,24 @@ struct Saved: Decodable {
     let host, username, identity, known_hosts: String
     let password_mode: Bool
     let s3: Bool?
+    let provider, account, project: String?
     let profile, aws_region, endpoint_url: String?
     func place() throws -> Place {
         if s3 == true {
+            let cloud = ["azure", "swift", "rackspace"].contains(provider ?? "")
+            let prefix = cloud ? (provider ?? "") + "://" : "s3://"
             var args = [String]()
             for (key, v) in [
+                ("--provider", cloud ? nil : provider),
+                ("--account", account),
+                ("--project", project),
                 ("--profile", profile),
                 ("--region", aws_region),
                 ("--endpoint-url", endpoint_url),
             ] {
                 if let v, !v.isEmpty { args += [key, v] }
             }
-            return try Place.parse(host.hasPrefix("s3://") ? host : "s3://" + host, flags: args)
+            return try Place.parse(host.hasPrefix(prefix) ? host : prefix + host, flags: args)
         }
         var args = password_mode ? ["--password"] : []
         if !identity.isEmpty, !password_mode { args += ["-i", identity] }

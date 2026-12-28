@@ -45,12 +45,13 @@ struct Place: Codable, Hashable {
     var flags: [String] = []
     var session = UUID()
     var local: Bool { root.isEmpty }
+    var virtualFolders: Bool { root.hasPrefix("swift://") || root.hasPrefix("rackspace://") }
     var s3: Bool { root.hasPrefix("s3://") }
     var address: String { root + path }
     var url: URL { URL(fileURLWithPath: path) }
     var leaf: String { (path as NSString).lastPathComponent }
     var title: String {
-        local ? "This Mac" : flags.contains("--rustfs") ? "RustFS" : String(root.dropFirst(s3 ? 5 : 7))
+        local ? "This Mac" : flags.contains("--rustfs") ? "RustFS" : String(root.components(separatedBy: "://").last ?? root)
     }
 
     var socket: String { "/tmp/tf-" + session.uuidString + "/ssh" }
@@ -77,7 +78,7 @@ struct Place: Codable, Hashable {
 
     static func parse(_ raw: String, flags: [String] = []) throws -> Place {
         if raw.hasPrefix("/") { return Place(path: (raw as NSString).standardizingPath) }
-        guard let sep = raw.range(of: "://"), ["sftp", "s3"].contains(String(raw[..<sep.lowerBound])) else {
+        guard let sep = raw.range(of: "://"), ["sftp", "s3", "swift", "rackspace", "azure"].contains(String(raw[..<sep.lowerBound])) else {
             throw Problem("Enter an absolute path, sftp://user@host/~/ or s3://bucket/")
         }
         let tail = raw[sep.upperBound...]

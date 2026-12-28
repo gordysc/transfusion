@@ -1,6 +1,10 @@
 import Foundation
 
 func smokeTest() throws {
+    let json = #"{"host":"files/start","username":"","identity":"","known_hosts":"","password_mode":false,"s3":true,"profile":"team","provider":"swift","project":"work","aws_region":"DFW"}"#
+    let saved = try JSONDecoder().decode(Saved.self, from: Data(json.utf8)).place()
+    precondition(saved.address == "swift://files/start" && saved.virtualFolders)
+    precondition(saved.flags == ["--project", "work", "--profile", "team", "--region", "DFW"])
     let root = fm.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("workspace-" + UUID().uuidString)
     try privateFolder(root)
