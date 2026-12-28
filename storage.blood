@@ -37,11 +37,7 @@ priv service Storage {
     fn execute(address: str, operation: Operation) -> Response from {} fails { Invalid, TransferError, std.sys.IoError }
 }
 
-priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
-    let split = request.remote.find("://") ?? 0
-    if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
-    let scheme = request.remote[0..split].clone()
-    let address = request.remote[split + 3..request.remote.len()].clone()
+priv fn dispatch_other(scheme: str, address: str, request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
     if scheme != "s3" && (!request.s3.provider.is_empty() || !request.s3.account.is_empty() || (!cloud_scheme(scheme) && !request.s3.project.is_empty())) {
         fail Invalid { message: "The selected provider options do not match this URL." }
     }
@@ -62,12 +58,6 @@ priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.
             }
             provide { OpenCloud(scheme, request.s3) } { Storage.execute(address, request.operation)? }
         },
-        "sftp" => {
-            if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
-                fail Invalid { message: "AWS options require an s3:// address." }
-            }
-            provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? }
-        },
         _ => {
             if !classic_scheme(scheme) { fail Invalid { message: "Unsupported storage provider. See transfusion --help." } }
             if !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() ||
@@ -77,6 +67,24 @@ priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.
             provide { OpenClassic(scheme, request.secret, request.options.password, request.options.socket, request.ca_file, request.no_daemon, request.env_password) } { Storage.execute(address, request.operation)? }
         },
     }
+}
+
+priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Invalid, TransferError, std.sys.IoError } {
+    let split = request.remote.find("://") ?? 0
+    if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
+    let scheme = request.remote[0..split].clone()
+    let address = request.remote[split + 3..request.remote.len()].clone()
+    if scheme == "sftp" {
+        if !request.s3.provider.is_empty() || !request.s3.account.is_empty() || !request.s3.project.is_empty() {
+            fail Invalid { message: "The selected provider options do not match this URL." }
+        }
+        if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
+        if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
+            fail Invalid { message: "AWS options require an s3:// address." }
+        }
+        return provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? }
+    }
+    dispatch_other(scheme, address, request)?
 }
 
 @derive(std.Json)

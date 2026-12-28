@@ -416,9 +416,6 @@ struct Place: Codable, Hashable {
     var s3: Bool { root.hasPrefix("s3://") }
     var sftp: Bool { root.hasPrefix("sftp://") }
     var classic: Bool { classicSchemes.contains(where: { root.hasPrefix($0 + "://") }) }
-    private var hasSftpGlob: Bool {
-        path == "/" || path == "/~" || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
-    }
     var address: String { root + path }
     var url: URL { URL(fileURLWithPath: path) }
     var leaf: String { (path as NSString).lastPathComponent }
@@ -639,6 +636,40 @@ struct Place: Codable, Hashable {
         return items
     }
 
+    func runSftpBatch(_ ops: [[String: Any]]) throws -> [String] {
+        guard sftp, !ops.isEmpty else { return [] }
+        let password = flags.contains("--password")
+        let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
+        try loginLock.withLock { try privateFolder(dir) }
+        var payload = Data()
+        for op in ops {
+            payload.append(try JSONSerialization.data(withJSONObject: op))
+            payload.append(0x0A)
+        }
+        let process = Process(), outPipe = Pipe(), errPipe = Pipe(), inPipe = Pipe()
+        process.executableURL = binary
+        process.arguments = flags + ["sftp-batch", root]
+        var env = ProcessInfo.processInfo.environment
+        if password { env["TF_SAVED_SERVER"] = passwordAccount }
+        env["TF_WORKSPACE_SOCKET"] = socket
+        process.environment = env
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        try process.run()
+        try inPipe.fileHandleForWriting.write(contentsOf: payload)
+        try inPipe.fileHandleForWriting.close()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if let decoded = try? JSONDecoder().decode([String].self, from: outData), decoded.count == ops.count {
+            return decoded
+        }
+        let msg = String(decoding: errData.isEmpty ? outData : errData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        throw Problem(msg.isEmpty ? "SFTP batch operation failed" : msg)
+    }
+
     func version() throws -> Version {
         if local { return try localVersion(path) }
         return try JSONDecoder().decode(Version.self, from: run(["version-of", address]))
@@ -716,7 +747,7 @@ struct Place: Codable, Hashable {
             guard ok else { throw Problem("Destination changed. Preview again: " + address) }
             return
         }
-        if !local && sftp && !hasSftpGlob {
+        if !local && sftp {
             do {
                 _ = try version()
                 throw Problem("Destination changed. Preview again: " + address)

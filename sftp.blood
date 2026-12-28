@@ -176,6 +176,8 @@ priv struct SftpOptions {
     socket: str = "",
     identity: str = "",
     known_hosts: str = "",
+    io_timeout_ns: u64 = 0u64,
+    legacy: bool = false,
 }
 
 priv fn uses_mux(options: SftpOptions) -> bool {
@@ -279,83 +281,165 @@ priv fn run_sftp(
     }
 }
 
-priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process, std.sys.Fs } {
+priv fn execute_legacy_sftp(options: SftpOptions, server: Endpoint, operation: Operation) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    let base_args = base_sftp_args(options, server)?
+    if operation is .Batch { steps, stop_on_error } {
+        let lines: Vec<str> = []
+        let tuned_window = false
+        for step in steps {
+            if step.op is .Upload { .. } || step.op is .Download { .. } { tuned_window = true }
+            lines.push(batch_step_line(server, step)?)
+        }
+        if lines.is_empty() { return Response {} }
+        let cursor: u64 = 0
+        let completed: u64 = 0
+        let failures: Vec<StepError> = []
+        while cursor < lines.len() {
+            let start = cursor
+            let end = start
+            let chunk_input = ""
+            while end < lines.len() && (end - start) < 64 {
+                if !chunk_input.is_empty() && chunk_input.len() + lines[end].len() > 4096 { break }
+                chunk_input.push(lines[end])
+                end += 1
+            }
+            let result = run_sftp(options, server, base_args, tuned_window, chunk_input)?
+            if result.status == (std.sys.Exit.Code { code: 0 }) {
+                completed += end - start
+                cursor = end
+                continue
+            }
+            let reason = result.stderr.trim()
+            if reason.is_empty() { reason = "SFTP operation failed" }
+            let ran = count_sftp_prompts(result.stdout)
+            if ran == 0 {
+                if completed == 0 && failures.is_empty() {
+                    fail TransferError { message: reason }
+                }
+                failures.push(StepError { index: start, message: reason })
+                break
+            }
+            let chunk_len = end - start
+            if ran > chunk_len { ran = chunk_len }
+            let ok_count = ran - 1
+            completed += ok_count
+            let failed_index = start + ok_count
+            failures.push(StepError { index: failed_index, message: reason })
+            cursor = failed_index + 1
+            if stop_on_error { break }
+        }
+        return Response { completed, failures }
+    }
+    let input = batch(operation, server.path)?
+    let tuned_window = operation is .Upload { .. } || operation is .Download { .. }
+    let result = run_sftp(options, server, base_args, tuned_window, input)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        let reason = result.stderr.trim()
+        fail TransferError { message: if reason.is_empty() { "SFTP operation failed" } else { reason } }
+    }
+    if operation is .Browse {
+        Response { items: listing(result.stdout)? }
+    } else if operation is .Version {
+        if !has_sftp_glob(server.path) {
+            return Response { text: std.json.encode(sftp_version(result.stdout)?) }
+        }
+        let target = split_sftp_file(server.path)?
+        for item in listing(result.stdout)? {
+            if item.name == target.leaf {
+                if item.folder || item.link { fail TransferError { message: "Expected a regular remote file" } }
+                let size = std.num.parse_u64(item.size) ?? 0
+                return Response { text: std.json.encode(FileVersion { etag: item.version.clone(), size }) }
+            }
+        }
+        fail TransferError { message: "Remote file not found" }
+    } else {
+        Response { text: result.stdout }
+    }
+}
+
+priv fn validate_sftp_operation(operation: Operation, path: str) fails { Invalid } {
+    check_sftp_path(path)?
+    match operation {
+        .Upload { local, .. } | .Download { local, .. } => check_sftp_path(local)?,
+        .Version => { let _ = split_sftp_file(path)? },
+        .Range { local, span, .. } => {
+            check_sftp_path(local)?
+            let _ = parse_byte_span(span)?
+        },
+        .RemoveEmpty => check_sftp_safe_modify(path)?,
+        .Manage { kind, value } => {
+            check_sftp_safe_modify(path)?
+            match kind {
+                .Delete => (),
+                .Permissions => { let _ = parse_octal_mode(value)? },
+                .Rename | .Move | .Duplicate => {
+                    if !value.starts_with("sftp://") { fail Invalid { message: "Expected an SFTP destination." } }
+                    let target = endpoint(value[7u64..value.len()])?
+                    check_sftp_path(target.path)?
+                },
+            }
+        },
+        .Batch { steps, .. } => {
+            for step in steps {
+                if !step.remote.starts_with("sftp://") { fail Invalid { message: "Expected an SFTP address." } }
+                let target = endpoint(step.remote[7u64..step.remote.len()])?
+                match step.op {
+                    .Upload { local, .. } | .Download { local, .. } => {
+                        check_sftp_path(target.path)?
+                        check_sftp_path(local)?
+                    },
+                    .Delete => check_sftp_safe_modify(target.path)?,
+                    .Permissions { mode } => {
+                        check_sftp_safe_modify(target.path)?
+                        let _ = parse_octal_mode(mode)?
+                    },
+                }
+            }
+        },
+        .List | .Browse | .MakeDirectory => (),
+    }
+}
+
+priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let server = endpoint(address)?
-        let base_args = base_sftp_args(options, server)?
-        if operation is .Batch { steps, stop_on_error } {
-            let lines: Vec<str> = []
-            let tuned_window = false
-            for step in steps {
-                if step.op is .Upload { .. } || step.op is .Download { .. } { tuned_window = true }
-                lines.push(batch_step_line(server, step)?)
-            }
-            if lines.is_empty() { return Response {} }
-            let cursor: u64 = 0
-            let completed: u64 = 0
-            let failures: Vec<StepError> = []
-            while cursor < lines.len() {
-                let start = cursor
-                let end = start
-                let chunk_input = ""
-                // Bound each chunk well below the OS pipe buffer to prevent stdin/stdout deadlock.
-                while end < lines.len() && (end - start) < 64 {
-                    if !chunk_input.is_empty() && chunk_input.len() + lines[end].len() > 4096 { break }
-                    chunk_input.push(lines[end])
-                    end += 1
-                }
-                let result = run_sftp(options, server, base_args, tuned_window, chunk_input)?
-                if result.status == (std.sys.Exit.Code { code: 0 }) {
-                    completed += end - start
-                    cursor = end
-                    continue
-                }
-                let reason = result.stderr.trim()
-                if reason.is_empty() { reason = "SFTP operation failed" }
-                let ran = count_sftp_prompts(result.stdout)
-                if ran == 0 {
-                    if completed == 0 && failures.is_empty() {
-                        fail TransferError { message: reason }
-                    }
-                    failures.push(StepError { index: start, message: reason })
-                    break
-                }
-                let chunk_len = end - start
-                if ran > chunk_len { ran = chunk_len }
-                let ok_count = ran - 1
-                completed += ok_count
-                let failed_index = start + ok_count
-                failures.push(StepError { index: failed_index, message: reason })
-                cursor = failed_index + 1
-                if stop_on_error { break }
-            }
-            return Response { completed, failures }
+        let eff_options = options.clone()
+        if eff_options.io_timeout_ns == 0u64 { eff_options.io_timeout_ns = sftp_configured_timeout_ns() }
+        if eff_options.legacy || std.sys.Env.var("TF_SFTP_LEGACY") == .Some("1") {
+            return execute_legacy_sftp(eff_options, server, operation)?
         }
-        let input = batch(operation, server.path)?
-        let tuned_window = operation is .Upload { .. } || operation is .Download { .. }
-        let result = run_sftp(options, server, base_args, tuned_window, input)?
-        if result.status != (std.sys.Exit.Code { code: 0 }) {
-            let reason = result.stderr.trim()
-            fail TransferError { message: if reason.is_empty() { "SFTP operation failed" } else { reason } }
-        }
-        if operation is .Browse {
-            Response { items: listing(result.stdout)? }
-        } else if operation is .Version {
-            if !has_sftp_glob(server.path) {
-                return Response { text: std.json.encode(sftp_version(result.stdout)?) }
+        validate_sftp_operation(operation, server.path)?
+        if !eff_options.socket.is_empty() {
+            let use_fallback = false
+            let resp = try {
+                return daemon_execute(server, eff_options, operation)?
+            } catch {
+                Invalid { message } => fail Invalid { message },
+                TransferError { message } => fail TransferError { message },
+                std.sys.IoError { .. } => {
+                    use_fallback = true
+                    Response {}
+                },
             }
-            let target = split_sftp_file(server.path)?
-            for item in listing(result.stdout)? {
-                if item.name == target.leaf {
-                    if item.folder || item.link { fail TransferError { message: "Expected a regular remote file" } }
-                    let size = std.num.parse_u64(item.size) ?? 0
-                    return Response { text: std.json.encode(FileVersion { etag: item.version.clone(), size }) }
+            if !use_fallback { return resp }
+            if eff_options.password && !eff_options.askpass.is_empty() && !(operation is .Range { .. }) {
+                return execute_legacy_sftp(eff_options, server, operation)?
+            }
+        }
+        let client_res = try {
+            sftp_connect(server, eff_options)?
+        } catch {
+            Invalid { message } => fail Invalid { message },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            TransferError { message } => {
+                if message.contains("SFTP version") && !(operation is .Range { .. }) {
+                    return execute_legacy_sftp(eff_options, server, operation)?
                 }
-            }
-            fail TransferError { message: "Remote file not found" }
-        } else {
-            Response { text: result.stdout }
+                fail TransferError { message }
+            },
         }
+        defer close_sftp_client(move client_res)
+        sftp_execute_on(mut client_res, server.path, operation)?
     }
 }
 

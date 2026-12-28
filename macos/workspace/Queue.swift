@@ -619,7 +619,8 @@ final class QueueModel: @unchecked Sendable {
                 }
             }
         }
-        if (a.local || (a.s3 && hasSavedPartial)), c.size > chunk {
+        let resumable = a.s3 || a.sftp
+        if (a.local || (resumable && hasSavedPartial)), c.size > chunk {
             var offset = 0
             var hash = SHA256()
             if let stamp = savedStamp, fm.fileExists(atPath: part.path) {
@@ -644,8 +645,8 @@ final class QueueModel: @unchecked Sendable {
             let input: FileHandle? = a.local ? try FileHandle(forReadingFrom: a.url) : nil
             defer { try? input?.close() }
             if let input, offset > 0 { try input.seek(toOffset: UInt64(offset)) }
-            let report = phase(c, a.s3 ? "Downloading" : "Copying", offset: offset)
-            let stepSize = a.s3 ? resumeChunk : chunk
+            let report = phase(c, resumable ? "Downloading" : "Copying", offset: offset)
+            let stepSize = resumable ? resumeChunk : chunk
             var sinceCheckpoint = 0
             var unsynced = 0
             do {
@@ -655,7 +656,7 @@ final class QueueModel: @unchecked Sendable {
                     let expectedLen = end - offset
                     try autoreleasepool {
                         let data: Data
-                        if a.s3 {
+                        if resumable {
                             let range = tmp.appendingPathComponent("range")
                             defer { try? fm.removeItem(at: range) }
                             try runMonitored {
@@ -695,7 +696,7 @@ final class QueueModel: @unchecked Sendable {
                 throw error
             }
             try check()
-            if !a.s3, let original = c.original, !original.hasPrefix("local:") {
+            if !resumable, let original = c.original, !original.hasPrefix("local:") {
                 let finalDigest = Data(hash.finalize()).base64EncodedString()
                 guard finalDigest == original else { throw Problem("Source changed during copy") }
             } else if let original = c.original {

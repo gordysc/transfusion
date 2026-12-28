@@ -137,11 +137,28 @@ struct PermissionSheet: View {
         DispatchQueue.global().async {
             var failures = [PermissionTarget]()
             var message = ""
-            for (target, value) in batch {
+            if parent.sftp, batch.count > 1 {
                 do {
-                    let file = try parent.child(target.item.name)
-                    try file.run(["set-mode", file.address, value])
-                } catch { failures.append(target); message = error.localizedDescription }
+                    let ops: [[String: Any]] = try batch.map { target, value in
+                        let file = try parent.child(target.item.name)
+                        return ["op": "set-mode", "remote": file.address, "mode": value]
+                    }
+                    let results = try parent.runSftpBatch(ops)
+                    for (idx, err) in results.enumerated() where !err.isEmpty {
+                        failures.append(batch[idx].0)
+                        if message.isEmpty { message = err }
+                    }
+                } catch {
+                    failures = batch.map(\.0)
+                    message = error.localizedDescription
+                }
+            } else {
+                for (target, value) in batch {
+                    do {
+                        let file = try parent.child(target.item.name)
+                        try file.run(["set-mode", file.address, value])
+                    } catch { failures.append(target); message = error.localizedDescription }
+                }
             }
             let failed = failures, reason = message
             DispatchQueue.main.async {

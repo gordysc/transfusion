@@ -45,12 +45,15 @@ priv fn session_socket(directory: str, target: str, port: str, options: SftpOpti
     "$directory/s-$tag"
 }
 
-priv fn close_session(socket: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net } {
-    if socket.is_empty() || !(std.sys.Fs.exists(socket) ?? false) { return }
-    if socket.ends_with(".sock") {
-        shutdown_classic_socket(socket)
+priv fn close_session(socket: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if socket.is_empty() { return }
+    let name = std.path.file_name(socket) ?? ""
+    if name.starts_with("c-") && name.ends_with(".sock") {
+        if std.sys.Fs.exists(socket) ?? false { shutdown_classic_socket(socket) }
         return
     }
+    if shutdown_sftp_daemon(socket) { return }
+    if !(std.sys.Fs.exists(socket) ?? false) { return }
     let cmd = std.sys.command("/usr/bin/ssh")
     cmd.args = ["-F", "/dev/null", "-S", socket.clone(), "-O", "exit", "localhost"]
     cmd.timeout_ns = 2_000_000_000
@@ -62,12 +65,12 @@ priv fn remove_stale_socket(socket: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove(socket)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn close_session_directory(directory: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+priv fn close_session_directory(directory: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     if directory.is_empty() { return }
     let entries = std.sys.Fs.list(directory) catch { std.sys.IoError { .. } => [] }
     for entry in entries {
         let path = "$directory/${entry.name}"
-        if !entry.name.ends_with(".sock.lock") {
+        if !entry.name.ends_with(".lock") {
             close_session(path)
         }
         let _ = remove_stale_socket(path)

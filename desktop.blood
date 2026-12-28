@@ -100,7 +100,7 @@ priv struct Desktop {
 
 priv struct Reply { secret: str = "", data: Response = Response {}, error: str = "" }
 
-priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } {
     try {
         if job.operation is .Manage { kind, value } {
             if kind == .Rename || kind == .Move || kind == .Duplicate { check_destination(job, value)? }
@@ -111,6 +111,113 @@ priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.
             return Reply { data: dispatch(request)?, secret: request.secret.clone() }
         }
         Reply { data: dispatch(job)? }
+    } catch {
+        Invalid { message } => Reply { error: message },
+        TransferError { message } => Reply { error: message },
+        std.sys.IoError { kind, .. } => Reply { error: "I/O error $kind" },
+    }
+}
+
+priv fn worker_sftp_exec(
+    address: str,
+    options: SftpOptions,
+    operation: Operation,
+    mut sftp_slot: Option<SftpClient>,
+) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Invalid, TransferError, std.sys.IoError } {
+    let server = endpoint(address)?
+    if options.legacy {
+        return execute_legacy_sftp(options, server, operation)?
+    }
+    validate_sftp_operation(operation, server.path)?
+    let key = session_key_of(server, options)
+    let idempotent = operation is .Browse || operation is .List || operation is .Version
+    let attempt: u64 = 0u64
+    while attempt < 2u64 {
+        let reuse = match sftp_slot {
+            .Some(c) => !c.broken && c.key == key,
+            .None => false,
+        }
+        let freshly_connected = false
+        if !reuse {
+            let old = std.mem.replace(mut sftp_slot, .None)
+            close_opt_sftp_client(move old)
+            let fresh = sftp_connect(server, options)?
+            let old2 = std.mem.replace(mut sftp_slot, .Some(move fresh))
+            close_opt_sftp_client(move old2)
+            freshly_connected = true
+        }
+        let .Some(client) = std.mem.replace(mut sftp_slot, .None) else {
+            fail TransferError { message: "SFTP session unavailable" }
+        }
+        let outcome: Result<Response, TransferError> = try {
+            try { sftp_execute_on(mut client, server.path, operation)? } catch {
+                Invalid { message } => fail TransferError { message },
+                TransferError { message } => fail TransferError { message },
+                std.sys.IoError { kind, path } => fail TransferError { message: "I/O error $kind ($path)" },
+            }
+        }
+        let was_broken = client.broken
+        if was_broken {
+            close_sftp_client(move client)
+        } else {
+            let old = std.mem.replace(mut sftp_slot, .Some(move client))
+            close_opt_sftp_client(move old)
+        }
+        match move outcome {
+            .Ok(resp) => return resp,
+            .Err(TransferError { message }) => {
+                if was_broken && !freshly_connected && idempotent && attempt == 0u64 && !message.contains("timed out") {
+                    attempt += 1u64
+                    continue
+                }
+                fail TransferError { message }
+            },
+        }
+    }
+    fail TransferError { message: "SFTP operation failed" }
+}
+
+priv fn worker_dispatch(request: Request, mut sftp_slot: Option<SftpClient>) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
+    let split = request.remote.find("://") ?? 0
+    if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
+    let scheme = request.remote[0..split].clone()
+    let address = request.remote[split + 3..request.remote.len()].clone()
+    if scheme == "sftp" {
+        if !request.s3.provider.is_empty() || !request.s3.account.is_empty() || !request.s3.project.is_empty() {
+            fail Invalid { message: "The selected provider options do not match this URL." }
+        }
+        if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
+        if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
+            fail Invalid { message: "AWS options require an s3:// address." }
+        }
+        return worker_sftp_exec(address, request.options, request.operation, mut sftp_slot)?
+    }
+    dispatch_other(scheme, address, request)?
+}
+
+priv fn run_job_persistent(job: Request, mut sftp_slot: Option<SftpClient>) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if job.drive_auth == "sftp-disconnect" {
+        let old = std.mem.replace(mut sftp_slot, .None)
+        close_opt_sftp_client(move old)
+        return Reply {}
+    }
+    try {
+        if job.operation is .Manage { kind, value } {
+            if kind == .Rename || kind == .Move || kind == .Duplicate {
+                let parent = remote_parent(value)
+                let name = std.path.file_name(value) ?? ""
+                let listing = worker_dispatch(Request { remote: parent, secret: job.secret.clone(), env_password: job.env_password.clone(), ca_file: job.ca_file.clone(), no_daemon: job.no_daemon, operation: .Browse, options: job.options.clone(), s3: job.s3.clone() }, mut sftp_slot)?
+                for entry in listing.items {
+                    if entry.name == name { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
+                }
+            }
+        }
+        if !job.options.askpass.is_empty() && !job.remote.starts_with("sftp://") {
+            let request = job.clone()
+            request.secret = classic_prompt(job)?
+            return Reply { data: worker_dispatch(request, mut sftp_slot)?, secret: request.secret.clone() }
+        }
+        Reply { data: worker_dispatch(job, mut sftp_slot)? }
     } catch {
         Invalid { message } => Reply { error: message },
         TransferError { message } => Reply { error: message },
@@ -151,9 +258,16 @@ priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
 
 priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     provide { std.sys.Unix.Live } {
+        let sftp_slot: Option<SftpClient> = .None
+        defer close_opt_sftp_client(move sftp_slot)
         loop {
             let job = input.recv() catch { std.sync.ChannelClosed {} => return }
-            let _ = output.try_send(run_job(job))
+            if job.drive_auth == "sftp-disconnect" {
+                let old = std.mem.replace(mut sftp_slot, .None)
+                close_opt_sftp_client(move old)
+                continue
+            }
+            let _ = output.try_send(run_job_persistent(job, mut sftp_slot))
             if wake_wr is .Some(wr) { let _ = signal_wake(wr) }
         }
     }
@@ -713,7 +827,12 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     let initial = local_pane(home) ?? Pane { path: home.clone() }
     let directory = session_directory() ?? ""
     defer close_session_directory(directory)
-    let options = SftpOptions { askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
+    let options = SftpOptions {
+        askpass: askpass_path() ?? "",
+        prompt_env: prompt_environment(),
+        io_timeout_ns: sftp_configured_timeout_ns(),
+        legacy: std.sys.Env.var("TF_SFTP_LEGACY") == .Some("1"),
+    }
     let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, rcd_idle_secs, rclone_extra_env, ca_file, no_daemon, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
@@ -812,6 +931,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                                 if s.scheme.is_empty() {
                                     close_session(s.active_socket)
                                     s.active_socket = ""
+                                    let _ = input.try_send(Request { drive_auth: "sftp-disconnect", remote: "", operation: .List, options: SftpOptions {} })
                                 } else {
                                     close_classic_sessions_in_dir(s.session_dir)
                                 }
