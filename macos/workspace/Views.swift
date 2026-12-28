@@ -328,6 +328,7 @@ struct TabContent: View {
 struct Workspace: View {
     @ObservedObject var desk: Desk
     @ObservedObject var queue: QueueModel
+    @State private var showTransferDetails = true
     let timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
     var pair: Pair { desk.tabs[desk.active] }
     var body: some View {
@@ -384,8 +385,13 @@ struct Workspace: View {
                 if queue.running { Button("Pause") { queue.pause() } }
                 if queue.paused { Button("Resume") { queue.resume() } }
                 if queue.running || queue.paused { Button("Cancel") { queue.cancel() } }
+                if !queue.rows.isEmpty {
+                    Button(showTransferDetails ? "Hide Details" : "Show Details") {
+                        showTransferDetails.toggle()
+                    }.hand()
+                }
             }.padding(10)
-            if !queue.rows.isEmpty {
+            if showTransferDetails && !queue.rows.isEmpty {
                 List(queue.rows) { c in
                     TransferRow(change: c, progress: queue.progress[c.id],
                                 status: queue.labels[c.id] ?? (queue.paused ? "Paused" : "Waiting"))
