@@ -1,7 +1,7 @@
-#!/usr/bin/osascript
-on run argv
-    activate
-    set promptText to item 1 of argv
-    set answer to display dialog promptText with title "Transfusion" default answer "" with hidden answer buttons {"Cancel", "Connect"} default button "Connect" cancel button "Cancel"
-    return text returned of answer
-end run
+#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+if [ -x "$dir/../MacOS/transfusion-ui" ]; then
+    exec "$dir/../MacOS/transfusion-ui" --askpass "$1"
+fi
+exec "$dir/../transfusion-ui" --askpass "$1"
