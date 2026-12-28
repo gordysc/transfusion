@@ -1,5 +1,6 @@
 # Using the app
 
+See [Cloud drives](drives.md) for browser sign-in, reconnecting and sign-out.
 See [Object storage](object-storage.md) for provider setup and CLI examples.
 
 ## SSH setup

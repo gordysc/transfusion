@@ -1,9 +1,14 @@
 namespace transfusion
 
-priv fn cloud_scheme(name: str) -> bool { name == "azure" || name == "swift" || name == "rackspace" }
+priv fn cloud_scheme(name: str) -> bool { drive_scheme(name) || name == "azure" || name == "swift" || name == "rackspace" }
 
 priv fn provider_title(name: str) -> str {
     match name {
+        "dropbox" => "Dropbox",
+        "gdrive" => "Google Drive",
+        "onedrive" => "OneDrive",
+        "business" => "OneDrive for Business",
+        "box" => "Box",
         "b2" => "Backblaze B2",
         "dreamobjects" => "DreamObjects",
         "r2" => "Cloudflare R2",

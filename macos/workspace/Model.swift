@@ -9,7 +9,7 @@ struct Saved: Decodable {
     let profile, aws_region, endpoint_url: String?
     func place() throws -> Place {
         if s3 == true {
-            let cloud = ["azure", "swift", "rackspace"].contains(provider ?? "")
+            let cloud = ["azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"].contains(provider ?? "")
             let prefix = cloud ? (provider ?? "") + "://" : "s3://"
             var args = [String]()
             for (key, v) in [
