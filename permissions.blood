@@ -7,6 +7,7 @@ priv struct Permissions {
     original: Vec<Access> = [],
     bits: Vec<Access> = [],
     skipped: u64 = 0,
+    changed_count: u64 = 0,
     changes: Vec<u64> = [],
     cursor: u64 = 0,
     failed: Vec<u64> = [],
@@ -23,7 +24,9 @@ priv fn mode_bit(mode: str, i: u64) -> Access {
 
 // Mixed bits inherit each file's value. An empty base asks for a shared mode.
 priv fn permission_mode(bits: Vec<Access>, base: str) -> str {
-    let mode = ""
+    let d0: u64 = 0
+    let d1: u64 = 0
+    let d2: u64 = 0
     let digit: u64 = 0
     for i in 0..9 {
         let bit = bits[i]
@@ -33,9 +36,49 @@ priv fn permission_mode(bits: Vec<Access>, base: str) -> str {
         }
         digit = digit * 2
         if bit == .On { digit += 1 }
-        if i % 3 == 2 { mode = "$mode$digit"; digit = 0 }
+        if i == 2 { d0 = digit; digit = 0 }
+        else if i == 5 { d1 = digit; digit = 0 }
+        else if i == 8 { d2 = digit }
     }
-    mode
+    "$d0$d1$d2"
+}
+
+priv fn mode_bits_u32(mode: str) -> u32 {
+    let b: [u8] = mode
+    (((b[0] - 48u8).to_u32()) << 6u32) | (((b[1] - 48u8).to_u32()) << 3u32) | ((b[2] - 48u8).to_u32())
+}
+
+priv fn permission_masks(bits: Vec<Access>) -> (u32, u32) {
+    let force_on: u32 = 0u32
+    let force_off: u32 = 0u32
+    for i in 0..9 {
+        let shift = (8 - i).to_u32()
+        let mask = 1u32 << shift
+        if bits[i] == .On { force_on = force_on | mask }
+        else if bits[i] == .Off { force_off = force_off | mask }
+    }
+    (force_on, force_off)
+}
+
+priv fn mode_would_change(mode: str, force_on: u32, force_off: u32) -> bool {
+    let m = mode_bits_u32(mode)
+    ((m & force_off) != 0u32) || ((m & force_on) != force_on)
+}
+
+priv fn recount_changed(mut s: Desktop) {
+    if s.permissions.bits.len() != 9 || (!s.file_value.is_empty() && !valid_mode(s.file_value)) {
+        s.permissions.changed_count = 0
+        return
+    }
+    let (force_on, force_off) = permission_masks(s.permissions.bits)
+    let count: u64 = 0
+    for index in s.remote.selected {
+        let file = s.remote.items[index]
+        if editable_mode(file) && mode_would_change(file.mode, force_on, force_off) {
+            count += 1
+        }
+    }
+    s.permissions.changed_count = count
 }
 
 priv fn begin_permissions(mut s: Desktop) {
@@ -67,6 +110,7 @@ priv fn begin_permissions(mut s: Desktop) {
 priv fn sync_mode(mut s: Desktop) {
     s.file_value = permission_mode(s.permissions.bits, "")
     s.error = false
+    recount_changed(mut s)
     s.status = if s.permissions.skipped > 0 { "Skipping folders, links and unsupported modes." }
         else if s.permissions.original.contains(Access.Mixed) { "A dash keeps each file’s setting. Type a mode to set all files." }
         else { "Only changed files will be updated." }
@@ -85,9 +129,10 @@ priv fn toggle_permission(mut s: Desktop, i: u64) {
 priv fn type_mode(mut s: Desktop, value: str) {
     s.file_value = value.clone()
     s.error = !value.is_empty() && !valid_mode(value)
-    if s.error { s.status = "Use three digits from 0 to 7."; return }
+    if s.error { s.permissions.changed_count = 0; s.status = "Use three digits from 0 to 7."; return }
     if value.is_empty() {
         s.permissions.bits = s.permissions.original.clone()
+        s.permissions.changed_count = 0
         s.status = "Enter a three-digit mode or use the grid."
         return
     }
@@ -97,10 +142,11 @@ priv fn type_mode(mut s: Desktop, value: str) {
 
 priv fn changed_files(s: Desktop) -> Vec<u64> {
     let changes: Vec<u64> = []
-    if !s.file_value.is_empty() && !valid_mode(s.file_value) { return changes }
+    if s.permissions.bits.len() != 9 || (!s.file_value.is_empty() && !valid_mode(s.file_value)) { return changes }
+    let (force_on, force_off) = permission_masks(s.permissions.bits)
     for index in s.remote.selected {
         let file = s.remote.items[index]
-        if editable_mode(file) && permission_mode(s.permissions.bits, file.mode) != file.mode { changes.push(index) }
+        if editable_mode(file) && mode_would_change(file.mode, force_on, force_off) { changes.push(index) }
     }
     changes
 }
@@ -124,7 +170,7 @@ priv fn next_permission(mut s: Desktop) {
     let n = s.permissions.cursor
     let total = s.permissions.changes.len()
     if n == total {
-        s.remote.selected = s.permissions.failed.clone()
+        set_selection(mut s.remote, s.permissions.failed.clone())
         let failed = s.remote.selected.len()
         s.error = failed > 0
         if s.error {
@@ -163,19 +209,19 @@ priv fn finish_permission(mut s: Desktop, value: str, error: str) {
     next_permission(mut s)
 }
 
-priv fn permission_preview(s: Desktop, file: Entry, mut v: ui.View<Event>) {
-    if !editable_mode(file) { caption(mut v, "Skipped"); return }
+priv fn permission_preview_styled(s: Desktop, file: Entry, cap_st: ui.StyleId, hi_st: ui.StyleId, mut v: ui.View<Event>) {
+    if !editable_mode(file) { v.label_styled("Skipped", cap_st); return }
+    if !s.file_value.is_empty() && !valid_mode(s.file_value) { v.label_styled(file.mode, cap_st); return }
     let mode = permission_mode(s.permissions.bits, file.mode)
-    if !s.file_value.is_empty() && !valid_mode(s.file_value) { caption(mut v, file.mode) }
-    else if mode == file.mode { caption(mut v, "${file.mode}  no change") }
+    if mode == file.mode { v.label_styled("${file.mode}  no change", cap_st) }
     else {
-        caption(mut v, "${file.mode} →")
-        text_line(mut v, mode, 13.0, ui.FACE_MONO, highlight())
+        v.label_styled("${file.mode} →", cap_st)
+        v.label_styled(mode, hi_st)
     }
 }
 
 priv fn permission_editor(s: Desktop, mut v: ui.View<Event>) {
-    let count = changed_files(s).len()
+    let count = s.permissions.changed_count
     let skipped = s.permissions.skipped
     let total = s.remote.selected.len() - skipped
     let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }

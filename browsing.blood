@@ -1,11 +1,17 @@
 namespace transfusion
 
 priv fn matches(name: str, query: str) -> bool {
-    if query.is_empty() { return true }
-    if query.len() > name.len() { return false }
-    for i in 0..=name.len() - query.len() {
-        let same = for j in 0..query.len() {
-            if std.text.ascii_lower(name.byte(i + j)) != std.text.ascii_lower(query.byte(j)) {
+    let q: [u8] = query
+    let n: [u8] = name
+    let qlen = q.len()
+    if qlen == 0 { return true }
+    let nlen = n.len()
+    if qlen > nlen { return false }
+    let first = std.text.ascii_lower(q[0])
+    for i in 0..=nlen - qlen {
+        if std.text.ascii_lower(n[i]) != first { continue }
+        let same = for j in 1..qlen {
+            if std.text.ascii_lower(n[i + j]) != std.text.ascii_lower(q[j]) {
                 break false
             }
         } else { true }
@@ -18,32 +24,130 @@ priv fn visible(item: Entry, query: str, hidden: bool) -> bool {
     !item.link && (hidden || !item.name.starts_with(".")) && matches(item.name, query)
 }
 
-priv fn select_item(mut pane: Pane, index: u64) {
-    if index >= pane.items.len() { return }
-    for i in 0..pane.selected.len() {
-        if pane.selected[i] == index {
-            let _ = pane.selected.remove(i) ?? 0
-            return
+priv fn visible_is_valid(p: Pane, hidden: bool) -> bool {
+    if p.items.is_empty() { return p.visible_ix.is_empty() }
+    p.visible_valid && p.visible_hidden == hidden && p.visible_items_len == p.items.len() && p.visible_query == p.query
+}
+
+priv fn rebuild_visible(mut pane: Pane, hidden: bool) {
+    pane.visible_ix.clear()
+    let query = pane.query
+    for i in 0..pane.items.len() {
+        if visible(pane.items[i], query, hidden) { pane.visible_ix.push(i) }
+    }
+    pane.visible_valid = true
+    pane.visible_hidden = hidden
+    pane.visible_items_len = pane.items.len()
+    pane.visible_query = query.clone()
+}
+
+priv fn selected_is_synced(p: Pane) -> bool {
+    if p.selected.is_empty() { return p.selected_pos.is_empty() }
+    if !p.selected_synced || p.selected_pos.len() != p.selected.len() { return false }
+    let last = p.selected.len() - 1
+    p.selected_pos.contains(p.selected[0]) && p.selected_pos.contains(p.selected[last])
+}
+
+priv fn is_selected(p: Pane, index: u64) -> bool {
+    if p.selected.is_empty() { return false }
+    if selected_is_synced(p) { return p.selected_pos.contains(index) }
+    p.selected.contains(index)
+}
+
+priv fn sync_selected(mut pane: Pane) {
+    if selected_is_synced(pane) { return }
+    pane.selected_pos.clear()
+    pane.selected_bytes = 0
+    pane.selected_folders = 0
+    for pos in 0..pane.selected.len() {
+        let index = pane.selected[pos]
+        pane.selected_pos.insert(index, pos)
+        if index < pane.items.len() {
+            if pane.items[index].folder { pane.selected_folders += 1 }
+            else { pane.selected_bytes += std.num.parse_u64(pane.items[index].size) ?? 0 }
         }
     }
+    pane.selected_synced = true
+}
+
+priv fn clear_selection(mut pane: Pane) {
+    pane.selected.clear()
+    pane.selected_pos.clear()
+    pane.selected_bytes = 0
+    pane.selected_folders = 0
+    pane.selected_synced = true
+}
+
+priv fn set_single_selection(mut pane: Pane, index: u64) {
+    clear_selection(mut pane)
+    if index >= pane.items.len() { return }
     pane.selected.push(index)
+    pane.selected_pos.insert(index, 0)
+    if pane.items[index].folder { pane.selected_folders = 1 }
+    else { pane.selected_bytes = std.num.parse_u64(pane.items[index].size) ?? 0 }
+}
+
+priv fn set_selection(mut pane: Pane, move indices: Vec<u64>) {
+    clear_selection(mut pane)
+    for index in indices {
+        if index < pane.items.len() && !pane.selected_pos.contains(index) {
+            let pos = pane.selected.len()
+            pane.selected.push(index)
+            pane.selected_pos.insert(index, pos)
+            if pane.items[index].folder { pane.selected_folders += 1 }
+            else { pane.selected_bytes += std.num.parse_u64(pane.items[index].size) ?? 0 }
+        }
+    }
+}
+
+priv fn select_item(mut pane: Pane, index: u64) {
+    if index >= pane.items.len() { return }
+    sync_selected(mut pane)
+    let item = pane.items[index]
+    if pane.selected_pos.remove(index) is .Some(pos) {
+        let last_pos = pane.selected.len() - 1
+        if pos < last_pos {
+            let moved = pane.selected[last_pos]
+            pane.selected[pos] = moved
+            pane.selected_pos.insert(moved, pos)
+        }
+        let _ = pane.selected.pop() ?? 0
+        if item.folder {
+            if pane.selected_folders > 0 { pane.selected_folders -= 1 }
+        } else {
+            let sz = std.num.parse_u64(item.size) ?? 0
+            if pane.selected_bytes >= sz { pane.selected_bytes -= sz } else { pane.selected_bytes = 0 }
+        }
+        return
+    }
+    let pos = pane.selected.len()
+    pane.selected.push(index)
+    pane.selected_pos.insert(index, pos)
+    if item.folder { pane.selected_folders += 1 }
+    else { pane.selected_bytes += std.num.parse_u64(item.size) ?? 0 }
 }
 
 priv fn select_all(mut pane: Pane, hidden: bool) {
-    if !pane.selected.is_empty() { pane.selected.clear(); return }
-    for i in 0..pane.items.len() {
-        if visible(pane.items[i], pane.query, hidden) { pane.selected.push(i) }
+    if !pane.selected.is_empty() { clear_selection(mut pane); return }
+    if !visible_is_valid(pane, hidden) { rebuild_visible(mut pane, hidden) }
+    clear_selection(mut pane)
+    for i in pane.visible_ix {
+        let pos = pane.selected.len()
+        pane.selected.push(i)
+        pane.selected_pos.insert(i, pos)
+        if pane.items[i].folder { pane.selected_folders += 1 }
+        else { pane.selected_bytes += std.num.parse_u64(pane.items[i].size) ?? 0 }
     }
 }
 
 priv fn filter_list(mut pane: Pane, query: str) {
     pane.query = query.clone()
-    pane.selected.clear()
+    clear_selection(mut pane)
+    pane.scroll_y = 0.0
+    pane.visible_valid = false
 }
 
-priv fn readable_size(size: str) -> str {
-    if size.is_empty() { return "—" }
-    let bytes = std.num.parse_u64(size) ?? 0
+priv fn readable_bytes(bytes: u64) -> str {
     let amount = bytes
     let decimal: u64 = 0
     for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
@@ -55,6 +159,11 @@ priv fn readable_size(size: str) -> str {
         amount = amount / 1000
     }
     "$bytes B"
+}
+
+priv fn readable_size(size: str) -> str {
+    if size.is_empty() { return "—" }
+    readable_bytes(std.num.parse_u64(size) ?? 0)
 }
 
 // Offer a development connection only alongside a checkout with generated keys.
@@ -114,22 +223,27 @@ priv fn sort_pane(mut p: Pane, size: bool, descending: bool) {
         }
         if descending && !size { std.text.cmp(b.name, a.name) } else { std.text.cmp(a.name, b.name) }
     }
-    p.selected.clear()
+    let kept: Vec<u64> = []
     for i in 0..p.items.len() {
-        if names.contains(p.items[i].name) { p.selected.push(i) }
+        if names.contains(p.items[i].name) { kept.push(i) }
     }
+    set_selection(mut p, move kept)
+    if p.visible_valid { rebuild_visible(mut p, p.visible_hidden) }
 }
 
 // Commit a navigation only after the directory was listed successfully.
-priv fn replace_pane(mut pane: Pane, move next: Pane) {
+priv fn replace_pane(mut pane: Pane, move next: Pane, hidden: bool) {
     next.history = pane.history.clone()
     if pane.path == next.path {
         next.query = pane.query.clone()
+        next.scroll_y = pane.scroll_y
         let old: Set<str> = Set.new()
         for i in pane.selected { let _ = old.insert(pane.items[i].name.clone()) }
+        let kept: Vec<u64> = []
         for i in 0..next.items.len() {
-            if old.contains(next.items[i].name) { next.selected.push(i) }
+            if old.contains(next.items[i].name) { kept.push(i) }
         }
+        set_selection(mut next, move kept)
     } else if !pane.path.is_empty() {
         if !next.history.is_empty() && next.history[next.history.len() - 1] == next.path {
             let _ = next.history.pop() ?? ""
@@ -137,8 +251,12 @@ priv fn replace_pane(mut pane: Pane, move next: Pane) {
             if next.history.len() >= 64 { let _ = next.history.remove(0) ?? "" }
             next.history.push(pane.path.clone())
         }
+        next.scroll_y = 0.0
     }
     if pane.by_size || pane.descending { sort_pane(mut next, pane.by_size, pane.descending) }
+    rebuild_visible(mut next, hidden)
+    let max_top = if next.visible_ix.is_empty() { 0.0 } else { (next.visible_ix.len() - 1).to_f32() * 34.0 }
+    if next.scroll_y > max_top { next.scroll_y = max_top }
     pane = move next
 }
 

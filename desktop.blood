@@ -20,6 +20,7 @@ priv enum Event {
     Auth { password: bool }, Username { value: str },
     Host { value: str }, Identity { value: str }, Known { value: str },
     Select { remote: bool, index: u64 }, Up { remote: bool },
+    Scroll { remote: bool, y: f32 },
     Refresh { remote: bool }, Transfer { upload: bool },
     NewFolder, FolderName { value: str }, Create,
 }
@@ -28,6 +29,16 @@ priv struct Pane {
     path: str = "",
     items: Vec<Entry> = [],
     selected: Vec<u64> = [],
+    selected_pos: Map<u64, u64> = Map.new(),
+    selected_bytes: u64 = 0,
+    selected_folders: u64 = 0,
+    selected_synced: bool = false,
+    visible_ix: Vec<u64> = [],
+    visible_valid: bool = false,
+    visible_hidden: bool = false,
+    visible_items_len: u64 = 0,
+    visible_query: str = "",
+    scroll_y: f32 = 0.0,
     query: str = "",
     history: Vec<str> = [],
     by_size: bool = false,
@@ -119,7 +130,9 @@ priv fn local_pane(path: str) -> Pane needs { std.sys.Fs } fails { std.sys.IoErr
         }
     }
     order(mut items)
-    Pane { path: path.clone(), items }
+    let pane = Pane { path: path.clone(), items }
+    rebuild_visible(mut pane, false)
+    pane
 }
 
 priv fn child_path(base: str, name: str) -> str {
@@ -175,7 +188,7 @@ priv fn browse(mut s: Desktop, path: str) {
 priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if remote { browse(mut s, path) } else {
         let next = local_pane(path)?
-        replace_pane(mut s.local, move next)
+        replace_pane(mut s.local, move next, s.hidden)
     }
 }
 
@@ -227,7 +240,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     match job.operation {
         .Browse => {
             if s.remote.path.is_empty() { s.secret = reply.secret.clone() }
-            replace_pane(mut s.remote, Pane { path: job.remote.clone(), items: reply.data.items.clone() })
+            replace_pane(mut s.remote, Pane { path: job.remote.clone(), items: reply.data.items.clone() }, s.hidden)
             if s.retry_after_refresh {
                 s.retry_after_refresh = false
                 if s.resume.clone() is .Some(saved) {
@@ -249,7 +262,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
                 .Rename => "File renamed", .Move => "File moved", .Delete => "File deleted",
                 .Duplicate => "File duplicated", .Permissions => "Permissions updated",
             }
-            s.remote.selected.clear()
+            clear_selection(mut s.remote)
             let current = s.remote.path.clone()
             browse(mut s, current)
         },
@@ -267,6 +280,10 @@ priv fn idle(s: Desktop) -> bool {
 }
 
 priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if event is .Scroll { remote, y } {
+        if remote { s.remote.scroll_y = y } else { s.local.scroll_y = y }
+        return
+    }
     s.file_menu = .None
     if s.error { s.status = "Ready" }
     s.error = false
@@ -317,8 +334,12 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
         .Settings => s.settings = !s.settings,
         .Hidden => {
             s.hidden = !s.hidden
-            s.local.selected.clear()
-            s.remote.selected.clear()
+            clear_selection(mut s.local)
+            clear_selection(mut s.remote)
+            s.local.scroll_y = 0.0
+            s.remote.scroll_y = 0.0
+            rebuild_visible(mut s.local, s.hidden)
+            rebuild_visible(mut s.remote, s.hidden)
         },
         .Tab => s.local_tab = !s.local_tab,
         .Activity => s.drawer = !s.drawer,
@@ -499,12 +520,24 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
             if remote { select_all(mut s.remote, hidden) } else { select_all(mut s.local, hidden) }
         },
         .Filter { remote, value } => {
-            if remote { filter_list(mut s.remote, value) } else { filter_list(mut s.local, value) }
+            if remote {
+                filter_list(mut s.remote, value)
+                rebuild_visible(mut s.remote, s.hidden)
+            } else {
+                filter_list(mut s.local, value)
+                rebuild_visible(mut s.local, s.hidden)
+            }
         },
         .Sort { remote, size } => {
             let p = if remote { s.remote } else { s.local }
             let desc = if size == p.by_size { !p.descending } else { size }
-            if remote { sort_pane(mut s.remote, size, desc) } else { sort_pane(mut s.local, size, desc) }
+            if remote {
+                sort_pane(mut s.remote, size, desc)
+                rebuild_visible(mut s.remote, s.hidden)
+            } else {
+                sort_pane(mut s.local, size, desc)
+                rebuild_visible(mut s.local, s.hidden)
+            }
         },
         .EditPath { remote } => {
             s.path_input = location(if remote { s.remote.path } else { s.local.path }, remote)
@@ -525,7 +558,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
             if remote { s.status = "Loading…" }
             navigate(mut s, remote, path)?
         },
-        .LocalFolder | .Choose { .. } => (),
+        .LocalFolder | .Choose { .. } | .Scroll { .. } => (),
         .Transfer { upload } => begin_batch(mut s, upload)?,
         .Stop => s.batch.stopping = true,
         .Skip => {
@@ -630,6 +663,10 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         }
                         else { cmds.after(std.time.millis(90), .Poll); return }
                     } else {
+                        if event is .Scroll { remote, y } {
+                            if remote { s.remote.scroll_y = y } else { s.local.scroll_y = y }
+                            return
+                        }
                         if s.drag.is_some() && !(event is .Dragging { .. }) && !(event is .EndDrag) && !(event is .Drop { .. }) && !(event is .Press { .. }) { return }
                         if event is .Activity && !editing_permissions(s) { s.drawer = !s.drawer; return }
                         if s.pending.is_some() {

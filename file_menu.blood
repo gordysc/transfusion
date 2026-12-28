@@ -16,7 +16,7 @@ priv fn open_file_menu(mut s: Desktop, menu: FileMenu, index: Option<u64>) {
     if !idle(s) { return }
     if index is .Some(i) {
         if i >= s.remote.items.len() { return }
-        if !s.remote.selected.contains(i) { s.remote.selected = [i] }
+        if !is_selected(s.remote, i) { set_single_selection(mut s.remote, i) }
     }
     if !file_actions(s.remote).is_empty() { s.file_menu = .Some(menu) }
 }
