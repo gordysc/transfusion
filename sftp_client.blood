@@ -1673,6 +1673,7 @@ priv fn sftp_execute_on(mut c: SftpClient, path: str, operation: Operation) -> R
         },
         .List => Response { text: sftp_list_text(mut c, path)? },
         .Browse => Response { items: sftp_browse(mut c, path)? },
+        .BrowseTree => fail Invalid { message: "Tree listing is not supported for SFTP." },
         .Version => {
             let v = sftp_version_of(mut c, path)?
             Response { text: std.json.encode(v) }

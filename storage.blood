@@ -22,6 +22,7 @@ priv enum Operation {
     Download { local: str, recursive: bool },
     List,
     Browse,
+    BrowseTree,
     MakeDirectory,
     RemoveEmpty,
     Version,

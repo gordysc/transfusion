@@ -107,8 +107,8 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if count == 1 && !recursive && (verb == "signin" || verb == "signout") {
         return Request { drive_auth: verb.clone(), remote: args[i+1].clone(), operation: .List, options, s3 }
     }
-    if count == 1 && (verb == "entries" || verb == "remove-file" || verb == "remove-empty" || verb == "version-of") {
-        let operation: Operation = if verb == "entries" { .Browse } else if verb == "version-of" { .Version }
+    if count == 1 && (verb == "entries" || verb == "entries-tree" || verb == "remove-file" || verb == "remove-empty" || verb == "version-of") {
+        let operation: Operation = if verb == "entries" { .Browse } else if verb == "entries-tree" { .BrowseTree } else if verb == "version-of" { .Version }
             else if verb == "remove-empty" { .RemoveEmpty } else { .Manage { kind: .Delete, value: "" } }
         return Request { remote: args[i+1].clone(), operation, options, s3 }
     }
@@ -247,7 +247,7 @@ pub fn main() -> u8 {
                     request.env_password = std.sys.Env.var("TRANSFUSION_PASSWORD")
                 }
             }
-            if !(request.operation is .Browse) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
+            if !(request.operation is .Browse || request.operation is .BrowseTree) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
             }
             if request.drive_auth == "sftp-batch" {
@@ -282,7 +282,7 @@ pub fn main() -> u8 {
                 .Download { .. } => std.sys.Stdio.eprintln("Download complete."),
                 .MakeDirectory => std.sys.Stdio.eprintln("Directory created."),
                 .List => std.sys.Stdio.write_out(output.text)?,
-                .Browse => std.sys.Stdio.write_out(std.json.encode(output.items))?,
+                .Browse | .BrowseTree => std.sys.Stdio.write_out(std.json.encode(output.items))?,
                 .Version => std.sys.Stdio.write_out(output.text)?,
                 .Batch { .. } => {
                     if !output.failures.is_empty() {

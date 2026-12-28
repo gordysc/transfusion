@@ -156,6 +156,35 @@ priv fn object_listing(objects: Objects, base: str) -> Response fails { Invalid 
     Response { items, text: std.text.join(lines, "") }
 }
 
+priv fn object_tree_listing(objects: Objects, base: str) -> Response fails { Invalid } {
+    let items: Vec<Entry> = []
+    let dirs = Set.new<str>()
+    for file in objects.files {
+        if file.len() != 2 && file.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
+        let name = relative_key(file[0], base)?
+        if name.is_empty() { continue }
+        let is_dir = name.ends_with("/")
+        let clean = if is_dir { name[0..name.len() - 1].clone() } else { name.clone() }
+        let parts = clean.split("/")
+        let dir_count = if is_dir { parts.len() } else { parts.len() - 1 }
+        let cur = ""
+        let i: u64 = 0
+        while i < dir_count {
+            cur = if cur.is_empty() { parts[i].clone() } else { "$cur/${parts[i]}" }
+            if dirs.insert(cur.clone()) {
+                items.push(Entry { name: cur.clone(), folder: true })
+            }
+            i += 1
+        }
+        if !is_dir {
+            let version = if file.len() == 3 { file[2].clone() } else { "" }
+            items.push(Entry { name: clean, size: file[1].clone(), folder: false, version })
+        }
+    }
+    order(mut items)
+    Response { items }
+}
+
 priv fn local_operand(local: str) -> str fails { Invalid } {
     if local.is_empty() { fail Invalid { message: "Enter a local path." } }
     if local.starts_with("/") { local.clone() } else { "./$local" }
@@ -261,6 +290,7 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs,
         let uri = "s3://${path.bucket}/${path.key}"
         match operation {
             .List | .Browse => return object_listing(list_objects(opts, path, false)?, prefix(path.key))?,
+            .BrowseTree => return object_tree_listing(list_objects(opts, path, true)?, prefix(path.key))?,
             .Manage { kind, value } => {
                 if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions {
                     fail Invalid { message: "Choose an S3 file." }

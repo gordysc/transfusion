@@ -137,6 +137,7 @@ priv fn operation_to_daemon_op(path: str, operation: Operation) -> DaemonOp {
         .Download { local, recursive } => DaemonOp { op: "get", remote: path.clone(), local: local.clone(), recursive },
         .List => DaemonOp { op: "ls", remote: path.clone() },
         .Browse => DaemonOp { op: "entries", remote: path.clone() },
+        .BrowseTree => DaemonOp { op: "entries-tree", remote: path.clone() },
         .MakeDirectory => DaemonOp { op: "mkdir", remote: path.clone() },
         .RemoveEmpty => DaemonOp { op: "remove-empty", remote: path.clone() },
         .Version => DaemonOp { op: "version-of", remote: path.clone() },

@@ -477,7 +477,7 @@ priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { s
             let current = s.remote.path.clone()
             browse(mut s, current)
         },
-        .List | .RemoveEmpty | .Range { .. } | .Version => (),
+        .List | .BrowseTree | .RemoveEmpty | .Range { .. } | .Version => (),
     }
 }
 

@@ -6,6 +6,9 @@ let binary = Bundle.main.executableURL!.deletingLastPathComponent().appendingPat
 let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Transfusion")
 let chunk = 8 * 1024 * 1024
 let resumeChunk = 64 * 1024 * 1024
+private let deepListSchemes: Set<String> = [
+    "s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box",
+]
 /// Serialize password prompts and initial ControlMaster setup without blocking active transfers.
 private let loginLock = NSLock()
 // Access only under loginLock. Only cache classic credentials for the current session.
@@ -416,6 +419,13 @@ struct Place: Codable, Hashable {
     var s3: Bool { root.hasPrefix("s3://") }
     var sftp: Bool { root.hasPrefix("sftp://") }
     var classic: Bool { classicSchemes.contains(where: { root.hasPrefix($0 + "://") }) }
+    var supportsDeepList: Bool {
+        guard !local, let sep = root.range(of: "://") else { return false }
+        return deepListSchemes.contains(String(root[..<sep.lowerBound]))
+    }
+    private var hasSftpGlob: Bool {
+        path == "/" || path == "/~" || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
+    }
     var address: String { root + path }
     var url: URL { URL(fileURLWithPath: path) }
     var leaf: String { (path as NSString).lastPathComponent }
@@ -492,9 +502,16 @@ struct Place: Codable, Hashable {
         let password = flags.contains("--password")
         let sftp = root.hasPrefix("sftp://")
         let isClassic = classic
-        let serialize = sftp && !fm.fileExists(atPath: socket)
-        if serialize { loginLock.lock() }
-        defer { if serialize { loginLock.unlock() } }
+        var holdingLoginLock = false
+        if sftp && !fm.fileExists(atPath: socket) {
+            loginLock.lock()
+            if fm.fileExists(atPath: socket) {
+                loginLock.unlock()
+            } else {
+                holdingLoginLock = true
+            }
+        }
+        defer { if holdingLoginLock { loginLock.unlock() } }
         var secret: Data?
         if password && !sftp {
             secret = try loginLock.withLock {
@@ -527,7 +544,7 @@ struct Place: Codable, Hashable {
             process.environment = env
         } else if sftp || isClassic {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
-            if serialize { try privateFolder(dir) }
+            if holdingLoginLock { try privateFolder(dir) }
             else {
                 try loginLock.withLock {
                     try privateFolder(dir)
@@ -580,8 +597,96 @@ struct Place: Codable, Hashable {
         )
     }
 
-    func list(sorted: Bool = true) throws -> [Item] {
-        if !local { return try JSONDecoder().decode([Item].self, from: run(["entries", address])) }
+    static func buildTree(from entries: [Item]) -> [String: [Item]]? {
+        var byDir = [String: [Item]]()
+        byDir[""] = []
+        var folderIndices = [String: [String: Int]]()
+
+        func ensureFolderChain(_ components: ArraySlice<String>) -> Bool {
+            var parentRel = ""
+            for comp in components {
+                guard !comp.isEmpty, comp != ".", comp != "..",
+                      !comp.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+                else { return false }
+                let childRel = parentRel.isEmpty ? comp : parentRel + "/" + comp
+                if folderIndices[parentRel]?[comp] == nil {
+                    let idx = byDir[parentRel, default: []].count
+                    byDir[parentRel, default: []].append(Item(name: comp, folder: true, size: ""))
+                    folderIndices[parentRel, default: [:]][comp] = idx
+                }
+                if byDir[childRel] == nil {
+                    byDir[childRel] = []
+                }
+                parentRel = childRel
+            }
+            return true
+        }
+
+        for entry in entries {
+            let rawPath = entry.name
+            guard !rawPath.isEmpty, !rawPath.hasPrefix("/"), !rawPath.hasSuffix("/") else { return nil }
+            let parts = rawPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard !parts.isEmpty else { return nil }
+            let leaf = parts[parts.count - 1]
+            guard !leaf.isEmpty, leaf != ".", leaf != "..",
+                  !leaf.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+            else { return nil }
+            if parts.count > 1 {
+                guard ensureFolderChain(parts[0 ..< parts.count - 1]) else { return nil }
+            }
+            let parentRel = parts.count > 1 ? parts[0 ..< parts.count - 1].joined(separator: "/") : ""
+            if entry.folder {
+                if let existingIdx = folderIndices[parentRel]?[leaf] {
+                    if entry.link { byDir[parentRel]?[existingIdx].link = true }
+                    if let m = entry.mode, byDir[parentRel]?[existingIdx].mode == nil {
+                        byDir[parentRel]?[existingIdx].mode = m
+                    }
+                } else {
+                    let idx = byDir[parentRel, default: []].count
+                    byDir[parentRel, default: []].append(Item(
+                        name: leaf,
+                        folder: true,
+                        size: entry.size,
+                        mode: entry.mode,
+                        link: entry.link,
+                        version: entry.version
+                    ))
+                    folderIndices[parentRel, default: [:]][leaf] = idx
+                }
+                if byDir[rawPath] == nil {
+                    byDir[rawPath] = []
+                }
+            } else {
+                byDir[parentRel, default: []].append(Item(
+                    name: leaf,
+                    folder: false,
+                    size: entry.size,
+                    mode: entry.mode,
+                    link: entry.link,
+                    version: entry.version
+                ))
+            }
+        }
+
+        for key in byDir.keys {
+            byDir[key]?.sort { a, b in
+                if a.folder != b.folder { return a.folder }
+                return a.name.utf8.lexicographicallyPrecedes(b.name.utf8)
+            }
+        }
+        return byDir
+    }
+
+    func listTree(register: ((Process) -> Void)? = nil) -> [String: [Item]]? {
+        guard supportsDeepList else { return nil }
+        guard let data = try? run(["entries-tree", address], register: register),
+              let entries = try? JSONDecoder().decode([Item].self, from: data)
+        else { return nil }
+        return Self.buildTree(from: entries)
+    }
+
+    func list(sorted: Bool = true, register: ((Process) -> Void)? = nil) throws -> [Item] {
+        if !local { return try JSONDecoder().decode([Item].self, from: run(["entries", address], register: register)) }
         guard let dir = Darwin.opendir(path) else {
             let err = errno
             throw Problem("Cannot open folder \(path): \(String(cString: strerror(err)))")

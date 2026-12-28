@@ -109,6 +109,7 @@ priv struct RcdItem {
     Size: i64 = 0,
     ModTime: str = "",
     IsDir: bool = false,
+    IsLink: bool = false,
     ID: str = "",
 }
 

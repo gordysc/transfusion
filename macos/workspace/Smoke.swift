@@ -531,6 +531,151 @@ func smokeTest() throws {
         precondition(scanDesk.changed.isEmpty && scanDesk.scanHashCount == 3)
     }
 
+    // Regression: deep tree listing reconstruction, parallel prefetcher, early cancellation, and bad conditions.
+    do {
+        // 1. supportsDeepList matches only object stores & cloud drives
+        for scheme in ["s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"] {
+            let p = try Place.parse("\(scheme)://bucket/dir")
+            precondition(p.supportsDeepList, "Expected supportsDeepList for \(scheme)")
+        }
+        for scheme in ["sftp", "ftp", "ftps", "ftpsi", "http", "https"] {
+            let p = try Place.parse("\(scheme)://host/dir")
+            precondition(!p.supportsDeepList, "Expected !supportsDeepList for \(scheme)")
+            precondition(p.listTree() == nil)
+        }
+        precondition(!local.supportsDeepList && local.listTree() == nil)
+
+        // 2. Place.buildTree synthesizes implicit parents, deduplicates folders, preserves empty folders/versions/links/conflicts
+        let flat: [Item] = [
+            Item(name: "z.txt", folder: false, size: "1", version: "\"ez\""),
+            Item(name: "a/b/c.txt", folder: false, size: "12", version: "\"ec\""),
+            Item(name: "a", folder: true, size: ""),
+            Item(name: "a/empty", folder: true, size: ""),
+            Item(name: "clash", folder: false, size: "5", version: "\"e1\""),
+            Item(name: "clash/inner.txt", folder: false, size: "3", version: "\"e2\""),
+            Item(name: "a/link", folder: false, size: "0", link: true),
+        ]
+        guard let built = Place.buildTree(from: flat) else { fatalError("buildTree failed on valid tree") }
+        precondition(built[""]?.map(\.name) == ["a", "clash", "clash", "z.txt"])
+        precondition(built[""]?[0].folder == true && built[""]?[1].folder == true && built[""]?[2].folder == false)
+        precondition(built["a"]?.map(\.name) == ["b", "empty", "link"])
+        precondition(built["a"]?[2].link == true)
+        precondition(built["a/empty"] == [])
+        precondition(built["a/b"]?.count == 1 && built["a/b"]?[0].name == "c.txt" && built["a/b"]?[0].version == "\"ec\"")
+        precondition(built["clash"]?.count == 1 && built["clash"]?[0].name == "inner.txt")
+        // Unsafe paths rejected cleanly
+        precondition(Place.buildTree(from: [Item(name: "../escape", folder: false, size: "1")]) == nil)
+        precondition(Place.buildTree(from: [Item(name: "/leading", folder: false, size: "1")]) == nil)
+        precondition(Place.buildTree(from: [Item(name: "trailing/", folder: true, size: "")]) == nil)
+        precondition(Place.buildTree(from: [Item(name: "a//b", folder: false, size: "1")]) == nil)
+
+        // 3. TreePrefetcher: early cancellation on symlink in Delete (failOnLink: true)
+        let synthRoot = try Place.parse("sftp://synthetic.invalid/root")
+        var synthTree = [Place: [Item]]()
+        var topItems = [Item]()
+        for i in 0 ..< 40 {
+            let name = String(format: "d_%02d", i)
+            topItems.append(Item(name: name, folder: true, size: ""))
+            let sub = try synthRoot.child(name)
+            if i == 0 {
+                synthTree[sub] = [Item(name: "bad-link", folder: false, size: "0", link: true)]
+            } else {
+                synthTree[sub] = [Item(name: "ok.txt", folder: false, size: "5", version: "sftp:5:644:Jan-1-00:00")]
+            }
+        }
+        synthTree[synthRoot] = topItems
+        let linkPrefetcher = TreePrefetcher(maxWorkers: 4, failOnLink: true, listFn: { place, _ in
+            if place.leaf != "d_00" && place != synthRoot {
+                usleep(40_000)
+            }
+            return synthTree[place] ?? []
+        })
+        do {
+            _ = try linkPrefetcher.run(roots: [synthRoot])
+            fatalError("Expected symlink error during Delete prefetch")
+        } catch {
+            precondition(error.localizedDescription == "Cannot recursively remove a folder containing links.")
+            precondition(linkPrefetcher.listedCount < 35, "Expected early cancellation, got \(linkPrefetcher.listedCount)")
+        }
+
+        // 4. TreePrefetcher: dropped connection mid-prefetch propagates cleanly with zero hang & early abort
+        let dropLock = NSLock()
+        var dropCalls = 0
+        let dropPrefetcher = TreePrefetcher(maxWorkers: 4, failOnLink: false, listFn: { place, _ in
+            let n: Int = dropLock.withLock { dropCalls += 1; return dropCalls }
+            if n >= 4 { throw Problem("Connection closed by remote host") }
+            if place != synthRoot { usleep(30_000) }
+            return synthTree[place] ?? []
+        })
+        do {
+            _ = try dropPrefetcher.run(roots: [synthRoot])
+            fatalError("Expected dropped connection error")
+        } catch {
+            precondition(error.localizedDescription.contains("Connection closed"))
+            precondition(dropCalls < 30, "Expected early cancellation on drop, got \(dropCalls)")
+        }
+
+        // 5. TreePrefetcher: shouldDescend skips unrelated subtrees
+        let filteredPrefetcher = TreePrefetcher(
+            maxWorkers: 4,
+            failOnLink: false,
+            shouldDescend: { $0.leaf == "d_01" || $0.leaf == "d_02" },
+            listFn: { place, _ in synthTree[place] ?? [] }
+        )
+        let filteredCache = try filteredPrefetcher.run(roots: [synthRoot])
+        precondition(filteredCache.count == 3) // synthRoot + d_01 + d_02
+
+        // 6. Local bad conditions via Plan.build: nested symlink (Delete throws, Copy -> conflict), Swift empty folder, deterministic ordering
+        let treeTest = try local.child("tree-plan-tests")
+        try treeTest.makeFolder()
+        let nestedSrc = try treeTest.child("src")
+        let nestedDst = try treeTest.child("dst")
+        try nestedSrc.makeFolder(); try nestedDst.makeFolder()
+        let dirA = try nestedSrc.child("alpha")
+        let dirB = try dirA.child("beta")
+        let dirEmpty = try nestedSrc.child("empty-dir")
+        try dirA.makeFolder(); try dirB.makeFolder(); try dirEmpty.makeFolder()
+        try Data("one".utf8).write(to: dirA.child("f1.txt").url)
+        try Data("two".utf8).write(to: dirB.child("f2.txt").url)
+
+        // Copy ordering: mkdir alpha before mkdir alpha/beta before copy f2.txt
+        let copyTreePlan = try Plan.build(nestedSrc, nestedDst, items: nestedSrc.list(sorted: true), mode: "Copy")
+        let mkdirA = copyTreePlan.changes.firstIndex { $0.step == .mkdir && $0.target.path == (try? nestedDst.child("alpha").path) }
+        let mkdirB = copyTreePlan.changes.firstIndex { $0.step == .mkdir && $0.target.path == (try? nestedDst.child("alpha").child("beta").path) }
+        let copyF2 = copyTreePlan.changes.firstIndex { $0.step == .copy && $0.target.path == (try? nestedDst.child("alpha").child("beta").child("f2.txt").path) }
+        precondition(mkdirA != nil && mkdirB != nil && copyF2 != nil && mkdirA! < mkdirB! && mkdirB! < copyF2!)
+
+        // Delete ordering: delete f2.txt before rmdir beta before rmdir alpha
+        let delTreePlan = try Plan.build(nestedSrc, nestedDst, items: nestedSrc.list(sorted: true), mode: "Delete")
+        let delF2 = delTreePlan.changes.firstIndex { $0.step == .delete && $0.target.path == (try? dirB.child("f2.txt").path) }
+        let rmdirB = delTreePlan.changes.firstIndex { $0.step == .rmdir && $0.target.path == dirB.path }
+        let rmdirA = delTreePlan.changes.firstIndex { $0.step == .rmdir && $0.target.path == dirA.path }
+        precondition(delF2 != nil && rmdirB != nil && rmdirA != nil && delF2! < rmdirB! && rmdirB! < rmdirA!)
+
+        // Empty subfolder on Swift/virtualFolders throws exact error
+        let swiftDest = try Place.parse("swift://container/dest", flags: ["--profile", "test"])
+        precondition(swiftDest.virtualFolders)
+        var swiftPlan = Plan(title: "Copy")
+        do {
+            try swiftPlan.compare(nestedSrc, swiftDest, items: nestedSrc.list(sorted: true), existing: [])
+            fatalError("Expected Swift empty folder error")
+        } catch {
+            precondition(error.localizedDescription == "Swift cannot represent empty folders. Choose files or a populated folder.")
+        }
+
+        // Nested symlink inside folder: Delete throws, Copy records conflict
+        let nestedSym = try dirB.child("sym.txt")
+        try fm.createSymbolicLink(atPath: nestedSym.path, withDestinationPath: dirA.child("f1.txt").path)
+        do {
+            _ = try Plan.build(nestedSrc, nestedDst, items: nestedSrc.list(sorted: true), mode: "Delete")
+            fatalError("Expected Delete to reject nested symlink")
+        } catch {
+            precondition(error.localizedDescription == "Cannot recursively remove a folder containing links.")
+        }
+        let copyWithSym = try Plan.build(nestedSrc, nestedDst, items: nestedSrc.list(sorted: true), mode: "Copy")
+        precondition(copyWithSym.conflicts && copyWithSym.changes.contains { $0.step == .conflict && $0.target.leaf == "sym.txt" })
+    }
+
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()
     if checkout

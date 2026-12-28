@@ -204,3 +204,31 @@ test "rcd HTTP client supports Basic Auth, keep-alive reuse, and chunked respons
         }
     }
 }
+
+test "cloud_tree_listing builds nested folders, versions, links and rejects unsafe paths" {
+    let rows: Vec<CloudItem> = [
+        CloudItem { Path: "empty", Name: "empty", Size: 0, IsDir: true },
+        CloudItem { Path: "a/b/file.txt", Name: "file.txt", Size: 42, IsDir: false, ModTime: "2026-12-28T04:15:30Z" },
+        CloudItem { Path: "a", Name: "a", Size: 0, IsDir: true },
+        CloudItem { Path: "a/sym", Name: "sym", Size: 0, IsDir: false, IsLink: true },
+    ]
+    let res = cloud_tree_listing(rows)?
+    // Folders: "a", "a/b", "empty" (3); non-folders: "a/b/file.txt", "a/sym" (2)
+    assert res.items.len() == 5
+    assert res.items[0].folder && res.items[0].name == "a"
+    assert res.items[1].folder && res.items[1].name == "a/b"
+    assert res.items[2].folder && res.items[2].name == "empty"
+    assert !res.items[3].folder && res.items[3].name == "a/b/file.txt" && res.items[3].size == "42" && res.items[3].version == "cloud:42:2026-12-28T04:15:30Z"
+    assert !res.items[4].folder && res.items[4].name == "a/sym" && res.items[4].link
+
+    for bad in [
+        CloudItem { Path: "../escape", Name: "escape", Size: 1, IsDir: false },
+        CloudItem { Path: "/abs/file", Name: "file", Size: 1, IsDir: false },
+        CloudItem { Path: "sub/mismatch", Name: "other", Size: 1, IsDir: false },
+        CloudItem { Path: "sub//dup", Name: "dup", Size: 1, IsDir: false },
+        CloudItem { Path: "sub\\win", Name: "sub\\win", Size: 1, IsDir: false },
+    ] {
+        let out: Option<Response> = try cloud_tree_listing([bad.clone()])
+        assert out.is_none()
+    }
+}
