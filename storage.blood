@@ -37,7 +37,14 @@ priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.
             }
             provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? }
         },
-        _ => fail Invalid { message: "Unsupported storage provider. Choose sftp or s3" },
+        _ => {
+            if !classic_scheme(scheme) { fail Invalid { message: "Unsupported storage provider. See transfusion --help." } }
+            if !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() ||
+                request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
+                fail Invalid { message: "SSH and AWS options cannot be used with FTP or WebDAV." }
+            }
+            provide { OpenClassic(scheme, request.secret, request.options.password) } { Storage.execute(address, request.operation)? }
+        },
     }
 }
 

@@ -107,3 +107,16 @@ These credentials are for local development only. To change ports, run
 The integration test uses a temporary prefix and a temporary AWS profile
 against RustFS. It checks the GUI model, binary files, Unicode names,
 recursive copies, empty directories and symlink exclusion.
+
+## FTP and WebDAV integration tests
+
+Run `make docker/classic-test` with Docker Desktop running. The test builds
+the Blood client and an isolated Compose service with vsftpd and Apache.
+It binds loopback ports 2121, 2990, 32100–32109, 8088 and 8443, generates
+a temporary certificate and removes the service on exit. It covers plain
+FTP, explicit and implicit FTPS, HTTP and HTTPS, including invalid logins,
+untrusted certificates, Unicode filenames and recursive binary transfers.
+
+Keep `macos/classic.py` beside the checkout binary in its original directory.
+The bundle copies the helper into Resources. It requires Python 3.9 or later
+and uses only the standard library.

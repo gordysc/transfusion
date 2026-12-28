@@ -1,0 +1,112 @@
+namespace transfusion
+
+priv fn classic_scheme(scheme: str) -> bool {
+    scheme == "ftp" || scheme == "ftps" || scheme == "ftpsi" || scheme == "http" || scheme == "https"
+}
+
+priv fn protocol_name(scheme: str) -> str {
+    match scheme {
+        "ftp" => "FTP",
+        "ftps" => "FTPS explicit",
+        "ftpsi" => "FTPS implicit",
+        "http" => "WebDAV HTTP",
+        "https" => "WebDAV HTTPS",
+        _ => "SFTP",
+    }
+}
+
+priv fn remote_start(url: str) -> u64 {
+    let start = (url.find("://") ?? 0) + 3
+    url.find_from("/", start) ?? url.len()
+}
+
+priv struct ClassicAddress { user: str, host: str, port: str, path: str }
+
+priv fn classic_address(address: str) -> ClassicAddress fails { Invalid } {
+    let slash = address.find("/") ?? address.len()
+    let authority = address[0..slash].clone()
+    let names = authority.split("@")
+    let host = names[names.len() - 1].clone()
+    let user = if names.len() > 1 { authority[0..authority.len() - host.len() - 1].clone() } else { "" }
+    if names.len() > 1 && (user.is_empty() || user.contains(":") || user.trim() != user) {
+        fail Invalid { message: "Use a username without a password before @." }
+    }
+    if !user.is_empty() { let _ = literal(user)? }
+    let server = endpoint(host)?
+    let path = if slash == address.len() { "/" } else { address[slash..address.len()].clone() }
+    if path.contains("//") { fail Invalid { message: "Empty path component." } }
+    if path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let _ = literal(path)?
+    for part in path.split("/") {
+        if part == "." || part == ".." { fail Invalid { message: "Use an absolute path without . or .." } }
+    }
+    ClassicAddress { user, host: server.target.clone(), port: server.port.clone(), path }
+}
+
+priv fn classic_prompt(job: Request) -> str needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+    let split = job.remote.find("://") ?? 0
+    let scheme = job.remote[0..split].clone()
+    let server = classic_address(job.remote[split + 3..job.remote.len()])?
+    let cmd = std.sys.command(job.options.askpass)
+    let warning = if scheme == "ftp" || scheme == "http" { "Unencrypted connection. " } else { "" }
+    cmd.args = ["${warning}Password for ${server.user}@${server.host} (${protocol_name(scheme)})"]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: "Sign-in cancelled." } }
+    let value = result.stdout
+    if value.ends_with("\n") { value[0..value.len() - 1].clone() } else { value.clone() }
+}
+
+priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { std.sys.Process } {
+    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
+        let server = classic_address(address)?
+        if prompt && server.user.is_empty() { fail Invalid { message: "Include a username before @ when using --password." } }
+        let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
+        let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/classic.py" } else { "$dir/macos/classic.py" }
+        let value = ""
+        let action = match operation {
+            .List | .Browse => "ls",
+            .Version | .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+            .RemoveEmpty => "rmdir",
+            .MakeDirectory => "mkdir",
+            .Upload { local, recursive } => { value = local.clone(); if recursive { "put-r" } else { "put" } },
+            .Download { local, recursive } => { value = local.clone(); if recursive { "get-r" } else { "get" } },
+            .Manage { kind, value: target } => {
+                if kind == .Permissions { fail Invalid { message: "Permissions require SFTP." } }
+                if kind != .Delete {
+                    let url = "$scheme://$address"
+                    let root = url[0..remote_start(url)].clone()
+                    if !target.starts_with("$root/") { fail Invalid { message: "Choose a destination on this server." } }
+                    value = classic_address(target[scheme.len() + 3..target.len()])?.path
+                }
+                action_name(kind)
+            },
+        }
+        if server.path == "/" && action != "ls" && action != "get-r" { fail Invalid { message: "Choose a path below the server root." } }
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["-I", helper, scheme.clone(), server.host.clone(), server.port.clone(), server.user.clone(),
+            server.path.clone(), action.clone(), value, if prompt { "prompt" } else { "pipe" }]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+        })?
+        try { child.write_all(secret)? } catch {
+            std.sys.IoError { .. } => { child.abort(); fail TransferError { message: "Cannot contact the transfer helper." } },
+        }
+        let result = child.close()?
+        if result.status != (std.sys.Exit.Code { code: 0 }) {
+            fail TransferError { message: result.stderr.trim() }
+        }
+        if action != "ls" { return Response {} }
+        let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
+            std.json.Bad { .. } => fail TransferError { message: "Invalid directory listing." },
+        }
+        order(mut items)
+        let text = ""
+        if operation is .List {
+            for item in items {
+                let suffix = if item.folder { "/" } else { "" }
+                text.push("${item.name}$suffix\n")
+            }
+        }
+        Response { text, items }
+    }
+}

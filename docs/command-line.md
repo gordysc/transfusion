@@ -41,3 +41,23 @@ contents of the local directory go directly under the requested prefix.
 ./transfusion -r get s3://my-bucket/photos ./restored
 ./transfusion --endpoint-url https://storage.example.org ls s3://my-bucket
 ```
+
+## FTP, FTPS and WebDAV
+
+```sh
+./transfusion --password ls ftp://alice@host/
+./transfusion --password put report.pdf ftps://alice@host/inbox/report.pdf
+./transfusion --password get ftpsi://alice@host:990/inbox/report.pdf ./copy.pdf
+./transfusion --password mkdir http://alice@localhost:8088/dav/inbox
+./transfusion --password -r get "https://alice@host/dav/Team photos" ./photos
+```
+
+Use `ftps://` for explicit TLS and `ftpsi://` for implicit TLS. Both protect
+the control and data channels. Plain FTP and HTTP expose passwords and data.
+Use literal paths, including spaces. Omit the username and `--password` for
+anonymous access. For automation, `--password` reads `TRANSFUSION_PASSWORD`
+when set. Keep secrets out of command arguments and shell history.
+
+The bundled helper uses `/usr/bin/python3` from Xcode Command Line Tools and
+its default certificate authorities. To trust a private CA for a command,
+set `TRANSFUSION_CA_FILE` to a PEM bundle. Hostname verification stays enabled.
