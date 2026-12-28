@@ -88,3 +88,119 @@ test "rclone config fast-path detects remotes and falls back on missing or encry
         assert dflags.len() == 2 && dflags[0] == "--azureblob-directory-markers"
     }
 }
+
+test "rcd helpers encode credentials, parse ports, classify errors and enforce 0600 session files" {
+    assert rcd_base64_encode("u1:p1") == "dTE6cDE="
+    assert rcd_base64_encode("tfuser:secretpass123") == "dGZ1c2VyOnNlY3JldHBhc3MxMjM="
+    assert rcd_base64_encode("") == ""
+    assert rcd_parse_listen_port("2026/12/28 NOTICE: Serving remote control on http://127.0.0.1:56409/\n") == 56409u64
+    assert rcd_parse_listen_port("Serving remote control on http://127.0.0.1:99999/") == 0u64
+    assert rcd_parse_listen_port("unrelated log output") == 0u64
+
+    assert !rcd_stats_has_active_transfers("{\"bytes\":0,\"transferring\":[]}")
+    assert !rcd_stats_has_active_transfers("{\"bytes\":0}")
+    assert rcd_stats_has_active_transfers("{\"bytes\":10,\"transferring\":[{\"name\":\"a.bin\"}]}")
+
+    assert rcd_classify_response(RcdHttpResponse { status: 200u16, body: "{}", close: false }) is .Ok { .. }
+    assert rcd_classify_response(RcdHttpResponse { status: 401u16, body: "", close: true }) is .Unavailable
+    assert rcd_classify_response(RcdHttpResponse { status: 404u16, body: "", close: true }) is .Unavailable
+    assert rcd_classify_response(RcdHttpResponse { status: 500u16, body: "{\"error\":\"unknown option foo\"}", close: false }) is .Unavailable
+    assert rcd_classify_response(RcdHttpResponse { status: 500u16, body: "{\"error\":\"403 Forbidden\"}", close: false }) is .RemoteError { .. }
+
+    assert drive_map_error("AADSTS65001 consent required").contains("consent")
+    assert drive_map_error("oauth2: invalid_grant").contains("revoked")
+    assert drive_map_error("403 Forbidden").contains("Access denied")
+    assert drive_map_error("connection reset").contains("Transfer failed")
+
+    assert cloud_rcd_fs("azure", S3Options { profile: "az" }) == .Some("az,directory_markers=true,no_check_container=true:")
+    assert cloud_rcd_fs("swift", S3Options { profile: "demo", aws_region: "DFW", project: "team" }) == .Some("demo,region=DFW,tenant=team:")
+    assert cloud_rcd_fs("swift", S3Options { profile: "demo", aws_region: "bad,region" }).is_none()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-rcd-sec")?
+        defer tmp.close_quiet()
+        let dir = "${tmp.path()}/acct"
+        assert rcd_ensure_private_dir(dir)
+        let session = RcdSession {
+            pid: 1234u64,
+            supervisor_pid: 1235u64,
+            port: 55123u64,
+            user: "usr",
+            pass: "pwd",
+            config_path: "$dir/account.conf",
+            config_mtime_ns: 42i64,
+            config_size: 10u64,
+            rclone_bin: "/usr/local/bin/rclone",
+        }
+        assert rcd_write_private_file(rcd_session_file(dir), std.json.encode(session))
+        let st = std.sys.Fs.stat(rcd_session_file(dir))?
+        assert (st.mode & 0o077u16) == 0u16
+        assert rcd_read_session(dir) is .Some(loaded) && loaded.port == 55123u64 && loaded.user == "usr"
+
+        // Reject world-readable session files (0644).
+        let loose_dir = "${tmp.path()}/loose"
+        assert rcd_ensure_private_dir(loose_dir)
+        let loose_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(rcd_session_file(loose_dir)), .ReadWriteCreateTrunc, 0o644u32)?
+        let wrote_loose = try std.sys.Fs.write_all(loose_fd, std.json.encode(session))
+        std.sys.Fs.close(move loose_fd)?
+        assert wrote_loose.is_ok()
+        assert rcd_read_session(loose_dir).is_none()
+
+        // Verify drive_verify_conf validates backend type and OneDrive drive_type/drive_id.
+        let conf = "$dir/account.conf"
+        std.sys.write_text(conf, "[account]\ntype = dropbox\n")?
+        drive_verify_conf(conf, "dropbox")?
+        assert (try drive_verify_conf(conf, "gdrive")).is_err()
+        std.sys.write_text(conf, "[account]\ntype = onedrive\ndrive_type = personal\ndrive_id = id1\n")?
+        drive_verify_conf(conf, "onedrive")?
+        assert (try drive_verify_conf(conf, "business")).is_err()
+    }
+}
+
+test "rcd HTTP client supports Basic Auth, keep-alive reuse, and chunked responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8, reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let expected_auth = rcd_base64_encode("alice:s3cret")
+        scope {
+            let server = fork {
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    let buf = std.bytes.Bytes.with_capacity(4096)
+                    // Handle 2 requests over the SAME keep-alive TCP connection!
+                    let _ = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                    let req1 = buf.to_str() ?? ""
+                    let ok1 = req1.contains("Authorization: Basic $expected_auth") && req1.contains("POST /rc/noop")
+                    let resp1 = if ok1 { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}" }
+                        else { "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+                    let sent1 = try std.sys.Net.send(conn, resp1)
+                    if sent1.is_ok() {
+                        buf.clear()
+                        let _ = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch { std.sys.IoError { .. } => 0u64 }
+                        let resp2 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"list\":[]}\r\n0\r\n\r\n"
+                        let sent2 = try std.sys.Net.send(conn, resp2)
+                        let _ = sent2.is_ok()
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+            defer server.join_ok()
+            let fd = std.sys.Net.connect(
+                std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port },
+                .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+            )?
+            defer std.sys.Net.close_quiet(move fd)
+            let .Some(r1) = rcd_http_exchange(fd, port, expected_auth, "rc/noop", "{}", true) else {
+                assert false
+                return
+            }
+            assert r1.status == 200u16 && r1.body == "{}" && !r1.close
+            let .Some(r2) = rcd_http_exchange(fd, port, expected_auth, "operations/list", "{}", true) else {
+                assert false
+                return
+            }
+            assert r2.status == 200u16 && r2.body == "{\"list\":[]}" && r2.close
+        }
+    }
+}

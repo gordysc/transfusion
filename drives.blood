@@ -1,10 +1,682 @@
 namespace transfusion
 
+priv const DRIVE_TAG: str = " [drive-id="
+
 priv fn drive_scheme(name: str) -> bool {
     name == "dropbox" || name == "gdrive" || name == "onedrive" || name == "business" || name == "box"
 }
 
-priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn drive_backend(scheme: str) -> str {
+    if scheme == "gdrive" { "drive" }
+    else if scheme == "business" { "onedrive" }
+    else { scheme.clone() }
+}
+
+priv fn drive_valid_account(account: str) -> bool {
+    if account.is_empty() || account.len() > 63 { return false }
+    let raw: [u8] = account
+    let first = raw[0]
+    if !(first >= 97u8 && first <= 122u8 || first >= 48u8 && first <= 57u8) { return false }
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw[i]
+        if !(b >= 97u8 && b <= 122u8 || b >= 48u8 && b <= 57u8 || b == 95u8 || b == 45u8) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn drive_valid_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let raw: [u8] = name
+    for b in raw {
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+priv fn drive_safe_conn_val(val: str) -> bool {
+    if val.is_empty() { return false }
+    let raw: [u8] = val
+    for b in raw {
+        if b < 32u8 || b == 127u8 || b == 44u8 || b == 58u8 || b == 39u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drive_safe_local_dir(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    !path.contains(":") && !path.contains(",")
+}
+
+priv fn drive_directory(home: str, scheme: str, account: str) -> str {
+    let data = if std.os.linux() { ".local/share/transfusion" } else { "Library/Application Support/Transfusion" }
+    "$home/$data/Drives/$scheme/$account"
+}
+
+priv fn drive_verify_conf(conf_path: str, scheme: str) needs { std.sys.Fs } fails { TransferError } {
+    let content = std.sys.Fs.read_text(conf_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail TransferError { message: "Sign in to this account before connecting." },
+    }
+    let in_account = false
+    let backend_type = ""
+    let drive_type = ""
+    let drive_id = ""
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            if in_account { break }
+            in_account = line == "[account]"
+            continue
+        }
+        if !in_account { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = line[0..eq].trim()
+        let val = line[eq + 1..line.len()].trim()
+        if key == "type" { backend_type = val }
+        else if key == "drive_type" { drive_type = val }
+        else if key == "drive_id" { drive_id = val }
+    }
+    if backend_type != drive_backend(scheme) {
+        fail TransferError { message: "Sign in to this account before connecting." }
+    }
+    if scheme == "onedrive" || scheme == "business" {
+        let expected = if scheme == "onedrive" { "personal" } else { "business" }
+        if drive_type != expected || drive_id.is_empty() {
+            fail TransferError { message: "Wrong Microsoft drive. Choose OneDrive for personal or OneDrive for Business for work or school." }
+        }
+    }
+}
+
+priv fn drive_map_error(raw: str) -> str {
+    let low = rcd_ascii_lower_str(raw)
+    if low.contains("aadsts") || low.contains("consent") {
+        return "Microsoft consent required. Ask your administrator to approve rclone, then sign in again."
+    }
+    if low.contains("401") || low.contains("invalid_grant") || low.contains("revoked") || low.contains("expired") || low.contains("refresh token") {
+        return "Access expired or revoked. Sign in again with the same account label."
+    }
+    if low.contains("403") || low.contains("forbidden") || low.contains("permission") || low.contains("access_denied") {
+        return "Access denied. Check sharing permissions and app consent for this account."
+    }
+    "Transfer failed. Refresh the folder and check the path, access and network."
+}
+
+priv fn drive_abs_local(local: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if local.starts_with("/") {
+        return std.path.normalize(local)
+    }
+    let cwd = std.sys.Fs.resolve(".")?
+    std.path.normalize("$cwd/$local")
+}
+
+priv fn drive_strip_leading_slash(path: str) -> str {
+    if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+}
+
+priv fn drive_join_parts(parts: Vec<str>, count: u64) -> str {
+    if count == 0 { return "" }
+    let out = std.text.with_capacity(64)
+    let i: u64 = 0
+    while i < count && i < parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+        i += 1
+    }
+    out
+}
+
+priv fn drive_item_version(row: RcdItem) -> str {
+    if row.IsDir { "" } else { "drive:${row.Size}:${row.ModTime}:${row.ID}" }
+}
+
+priv enum DriveRcdOutcome {
+    Done { response: Response },
+    Error { message: str },
+    Fallback,
+}
+
+priv struct DriveChildren {
+    names: Vec<str>,
+    rows: Map<str, RcdItem>,
+}
+
+priv enum DriveChildrenOutcome {
+    Ok { data: DriveChildren },
+    Error { message: str },
+    Fallback,
+}
+
+priv fn drive_rcd_children(mut client: RcdClient, scheme: str, fs: str, folder: str) -> DriveChildrenOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let payload = std.json.encode(RcdListReq {
+        fs: fs.clone(),
+        remote: folder.clone(),
+        opt: RcdListOpt { noMimeType: true, noModTime: false, recurse: false },
+    })
+    let body = match rcd_client_call(mut client, "operations/list", payload) {
+        .Ok { body } => body,
+        .RemoteError { message, .. } => return .Error { message: drive_map_error(message) },
+        .Unavailable => return .Fallback,
+    }
+    let parsed = std.json.decode<RcdListResp>(body) catch {
+        std.json.Bad { .. } => return .Fallback,
+    }
+    let list = parsed.list ?? []
+    let counts: Map<str, u64> = Map.new()
+    for row in list {
+        let prev = counts.lookup(row.Name) ?? 0u64
+        counts.insert(row.Name.clone(), prev + 1u64)
+    }
+    let names: Vec<str> = Vec.with_capacity(list.len())
+    let rows: Map<str, RcdItem> = Map.new()
+    for row in list {
+        let name = row.Name.clone()
+        if !drive_valid_name(name) { return .Error { message: "Unsafe cloud file name." } }
+        let count = counts.lookup(name) ?? 0u64
+        if count > 1u64 || name.contains(DRIVE_TAG) {
+            if scheme != "gdrive" || row.ID.is_empty() {
+                return .Error { message: "Ambiguous cloud names. Rename duplicates in the provider app." }
+            }
+            name = "$name$DRIVE_TAG${row.ID}]"
+        }
+        if !drive_valid_name(name) { return .Error { message: "Unsafe cloud file name." } }
+        if rows.contains(name) {
+            return .Error { message: "Duplicate cloud IDs. Refresh and try again." }
+        }
+        names.push(name.clone())
+        rows.insert(name, row.clone())
+    }
+    .Ok { data: DriveChildren { names, rows } }
+}
+
+priv enum DriveFolderOutcome {
+    Ok { fs: str, folder: str },
+    Error { message: str },
+    Fallback,
+}
+
+priv fn drive_rcd_folder(mut client: RcdClient, scheme: str, parts: Vec<str>, count: u64) -> DriveFolderOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if scheme != "gdrive" && scheme != "box" {
+        return .Ok { fs: "account:", folder: drive_join_parts(parts, count) }
+    }
+    let fs = if scheme == "gdrive" { "account,skip_gdocs=true,skip_shortcuts=true:" } else { "account:" }
+    let i: u64 = 0
+    while i < count && i < parts.len() {
+        let children = match drive_rcd_children(mut client, scheme, fs, "") {
+            .Ok { data } => data,
+            .Error { message } => return .Error { message },
+            .Fallback => return .Fallback,
+        }
+        let .Some(row) = children.rows.lookup(parts[i]) else {
+            return .Error { message: "Folder moved or missing. Refresh its parent." }
+        }
+        if !row.IsDir || row.ID.is_empty() {
+            return .Error { message: "Folder moved or missing. Refresh its parent." }
+        }
+        if !drive_safe_conn_val(row.ID) { return .Fallback }
+        fs = if scheme == "gdrive" {
+            "account,skip_gdocs=true,skip_shortcuts=true,root_folder_id=${row.ID}:"
+        } else {
+            "account,root_folder_id=${row.ID}:"
+        }
+        i += 1
+    }
+    .Ok { fs, folder: "" }
+}
+
+priv fn drive_is_case_insensitive_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let lower = "$dir/.transfusion-case-probe"
+    let upper = "$dir/.TRANSFUSION-CASE-PROBE"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lower), .ReadWriteCreateNew, 0o600u32) catch {
+        std.sys.IoError { .. } => return std.os.macos(),
+    }
+    rcd_close_fd_quiet(move fd)
+    let insensitive = std.sys.Fs.exists(upper) ?? std.os.macos()
+    rcd_remove_quiet(lower)
+    insensitive
+}
+
+priv fn drive_validate_local_tree(root: str, scheme: str) -> (bool, bool) needs { std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let has_files = false
+    let has_dirs = false
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let current = stack.pop() catch { std.NotFound {} => break }
+        for entry in std.sys.Fs.list(current)? {
+            if !drive_valid_name(entry.name) {
+                fail TransferError { message: "Unsafe cloud file name." }
+            }
+            if scheme == "gdrive" && entry.name.contains(DRIVE_TAG) {
+                fail TransferError { message: "Ambiguous or stale Google Drive name. Refresh and select an ID." }
+            }
+            let full = child_path(current, entry.name)
+            let st = std.sys.Fs.stat(full)?
+            if st.kind == .Symlink {
+                fail TransferError { message: "Select a regular file or use -r for a folder." }
+            }
+            if st.kind == .Dir {
+                has_dirs = true
+                stack.push(full)
+            } else if st.kind == .File {
+                has_files = true
+            } else {
+                fail TransferError { message: "Select a regular file or use -r for a folder." }
+            }
+        }
+    }
+    (has_files, has_dirs)
+}
+
+priv fn drive_rcd_get_recursive(mut client: RcdClient, scheme: str, parts: Vec<str>, value: str) -> DriveRcdOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let abs_dest = drive_abs_local(value) catch {
+        std.sys.IoError { .. } => return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." },
+    }
+    if (try std.sys.Fs.stat(abs_dest)).is_ok() {
+        return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." }
+    }
+    if !drive_safe_local_dir(abs_dest) { return .Fallback }
+    let (fs, folder) = match drive_rcd_folder(mut client, scheme, parts, parts.len()) {
+        .Ok { fs, folder } => (fs, folder),
+        .Error { message } => return .Error { message },
+        .Fallback => return .Fallback,
+    }
+    let payload = std.json.encode(RcdListReq {
+        fs: fs.clone(),
+        remote: folder.clone(),
+        opt: RcdListOpt { noMimeType: true, noModTime: true, recurse: true },
+    })
+    let body = match rcd_client_call(mut client, "operations/list", payload) {
+        .Ok { body } => body,
+        .RemoteError { message, .. } => return .Error { message: drive_map_error(message) },
+        .Unavailable => return .Fallback,
+    }
+    let parsed = std.json.decode<RcdListResp>(body) catch {
+        std.json.Bad { .. } => return .Fallback,
+    }
+    let rows = parsed.list ?? []
+    let seen_exact: Set<str> = Set.new()
+    let seen_cf: Set<str> = Set.new()
+    let has_case_collision = false
+    let dirs: Vec<str> = []
+    let has_files = false
+    for row in rows {
+        let rel = row.Path
+        if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") || rel.contains("\\") {
+            return .Error { message: "Unsafe cloud file name." }
+        }
+        let segs = rel.split("/")
+        for seg in segs {
+            if !drive_valid_name(seg) { return .Error { message: "Unsafe cloud file name." } }
+        }
+        if !drive_valid_name(row.Name) || segs[segs.len() - 1] != row.Name {
+            return .Error { message: "Unsafe cloud file name." }
+        }
+        let is_dup = !seen_exact.insert(rel.clone())
+        if is_dup || row.Name.contains(DRIVE_TAG) {
+            if scheme != "gdrive" || row.ID.is_empty() {
+                return .Error { message: "Ambiguous cloud names. Rename duplicates in the provider app." }
+            }
+            // Google Drive duplicate sibling IDs use the ID-based parallel copyid walker in drives.py.
+            return .Fallback
+        }
+        let cf = fold_case(rel)
+        if !seen_cf.insert(cf) { has_case_collision = true }
+        if row.IsDir { dirs.push(rel.clone()) }
+        else { has_files = true }
+    }
+    let created = try std.sys.Fs.create_dir(abs_dest)
+    if created.is_err() {
+        return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." }
+    }
+    if has_case_collision && drive_is_case_insensitive_dir(abs_dest) {
+        rcd_remove_quiet(abs_dest)
+        return .Error { message: "Conflicting local file names." }
+    }
+    if has_files {
+        let src_fs = "$fs$folder"
+        let copy_req = std.json.encode(RcdSyncCopyReq {
+            srcFs: src_fs,
+            dstFs: abs_dest.clone(),
+            createEmptySrcDirs: false,
+            _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+        })
+        match rcd_client_call(mut client, "sync/copy", copy_req) {
+            .Ok { .. } => (),
+            .RemoteError { message, .. } => return .Error { message: drive_map_error(message) },
+            .Unavailable => {
+                rcd_remove_tree_quiet(abs_dest)
+                return .Fallback
+            },
+        }
+    }
+    for rel in dirs {
+        let mk = try std.sys.Fs.make_dir_all("$abs_dest/$rel")
+        if mk.is_err() {
+            return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." }
+        }
+    }
+    .Done { response: Response {} }
+}
+
+priv fn drive_try_rcd(scheme: str, account: str, parts: Vec<str>, action: str, value: str, home: str, idle_secs: u64) -> DriveRcdOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if home.is_empty() { return .Fallback }
+    let dir = drive_directory(home, scheme, account)
+    let conf = "$dir/account.conf"
+    let cfg = RcdConfig {
+        session_dir: dir,
+        config_path: conf,
+        rclone_bin: rclone_program(home),
+        strip_rclone_env: true,
+        idle_secs,
+    }
+    let client = rcd_client_open(move cfg)
+    defer rcd_client_finish(move client)
+
+    if action == "ls" {
+        let (fs, folder) = match drive_rcd_folder(mut client, scheme, parts, parts.len()) {
+            .Ok { fs, folder } => (fs, folder),
+            .Error { message } => return .Error { message },
+            .Fallback => return .Fallback,
+        }
+        let children = match drive_rcd_children(mut client, scheme, fs, folder) {
+            .Ok { data } => data,
+            .Error { message } => return .Error { message },
+            .Fallback => return .Fallback,
+        }
+        let items: Vec<Entry> = Vec.with_capacity(children.names.len())
+        for label in children.names {
+            if children.rows.lookup(label) is .Some(row) {
+                let size = if row.IsDir { "" } else { "${row.Size}" }
+                items.push(Entry { name: label.clone(), folder: row.IsDir, size, version: drive_item_version(row) })
+            }
+        }
+        order(mut items)
+        let text = std.text.with_capacity(items.len() * 24)
+        for item in items {
+            let suffix = if item.folder { "/" } else { "" }
+            text.push("${item.name}$suffix\n")
+        }
+        return .Done { response: Response { items, text } }
+    }
+
+    if action == "get-r" {
+        return drive_rcd_get_recursive(mut client, scheme, parts, value)
+    }
+
+    if parts.is_empty() {
+        return .Error { message: "Choose a path below the drive root." }
+    }
+
+    // Fast path for path-based drive version-of via O(1) operations/stat (no full folder listing!).
+    if action == "version" && scheme != "gdrive" && scheme != "box" {
+        let remote_path = drive_join_parts(parts, parts.len())
+        let req = std.json.encode(RcdStatReq {
+            fs: "account:",
+            remote: remote_path,
+            opt: RcdStatOpt { noMimeType: true },
+        })
+        match rcd_client_call(mut client, "operations/stat", req) {
+            .Ok { body } => {
+                let parsed = std.json.decode<RcdStatResp>(body) catch {
+                    std.json.Bad { .. } => return .Fallback,
+                }
+                let .Some(row) = parsed.item else {
+                    return .Error { message: "Remote file not found." }
+                }
+                if row.IsDir { return .Error { message: "Remote file not found." } }
+                let ver = FileVersion { etag: drive_item_version(row), size: std.num.max(row.Size, 0i64).to_u64() }
+                return .Done { response: Response { text: std.json.encode(ver) } }
+            },
+            .RemoteError { message, .. } => {
+                let low = rcd_ascii_lower_str(message)
+                if low.contains("not found") || low.contains("no such") {
+                    return .Error { message: "Remote file not found." }
+                }
+                return .Error { message: drive_map_error(message) }
+            },
+            .Unavailable => return .Fallback,
+        }
+    }
+
+    let (fs, folder) = match drive_rcd_folder(mut client, scheme, parts, parts.len() - 1) {
+        .Ok { fs, folder } => (fs, folder),
+        .Error { message } => return .Error { message },
+        .Fallback => return .Fallback,
+    }
+    let name = parts[parts.len() - 1].clone()
+    let remote_rel = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+    let row_opt: Option<RcdItem> = .None
+
+    if scheme == "gdrive" || action == "version" {
+        let children = match drive_rcd_children(mut client, scheme, fs, folder) {
+            .Ok { data } => data,
+            .Error { message } => return .Error { message },
+            .Fallback => return .Fallback,
+        }
+        row_opt = children.rows.lookup(name)
+        if scheme == "gdrive" {
+            let has_same_raw = for k in children.names {
+                if children.rows.lookup(k) is .Some(it) && it.Name == name { break true }
+            } else { false }
+            if row_opt.is_none() && (name.contains(DRIVE_TAG) || has_same_raw) {
+                return .Error { message: "Ambiguous or stale Google Drive name. Refresh and select an ID." }
+            }
+            if row_opt.is_some() && name.contains(DRIVE_TAG) && action != "get" && action != "version" {
+                return .Error { message: "Rename duplicate items in Google Drive before modifying them." }
+            }
+        }
+    }
+
+    if action == "version" {
+        let .Some(row) = row_opt else { return .Error { message: "Remote file not found." } }
+        if row.IsDir { return .Error { message: "Remote file not found." } }
+        let ver = FileVersion { etag: drive_item_version(row), size: std.num.max(row.Size, 0i64).to_u64() }
+        return .Done { response: Response { text: std.json.encode(ver) } }
+    }
+
+    if action == "get" {
+        let abs_local = drive_abs_local(value) catch {
+            std.sys.IoError { .. } => return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." },
+        }
+        if scheme == "gdrive" {
+            let .Some(row) = row_opt else { return .Error { message: "Google Drive file missing. Refresh its folder." } }
+            if row.IsDir || row.ID.is_empty() { return .Error { message: "Google Drive file missing. Refresh its folder." } }
+            let req = std.json.encode(RcdBackendCmdReq {
+                command: "copyid",
+                fs: "account:",
+                arg: [row.ID.clone(), abs_local],
+            })
+            return match rcd_client_call(mut client, "backend/command", req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        }
+        let req = std.json.encode(RcdCopyFileReq {
+            srcFs: fs,
+            srcRemote: remote_rel,
+            dstFs: "/",
+            dstRemote: drive_strip_leading_slash(abs_local),
+            _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+        })
+        return match rcd_client_call(mut client, "operations/copyfile", req) {
+            .Ok { .. } => .Done { response: Response {} },
+            .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+            .Unavailable => .Fallback,
+        }
+    }
+
+    if action == "put" || action == "put-r" {
+        let recursive = action == "put-r"
+        let abs_local = drive_abs_local(value) catch {
+            std.sys.IoError { .. } => return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." },
+        }
+        let st = std.sys.Fs.stat(abs_local) catch {
+            std.sys.IoError { .. } => return .Error { message: "Select a regular file or use -r for a folder." },
+        }
+        if st.kind == .Symlink || (if recursive { st.kind != .Dir } else { st.kind != .File }) {
+            return .Error { message: "Select a regular file or use -r for a folder." }
+        }
+        if recursive {
+            if !drive_safe_local_dir(abs_local) { return .Fallback }
+            if scheme == "gdrive" {
+                if row_opt.is_some() {
+                    return .Error { message: "Use a new Google Drive folder for recursive uploads." }
+                }
+                let (has_files, has_dirs) = drive_validate_local_tree(abs_local, scheme) catch {
+                    TransferError { message } => return .Error { message },
+                    std.sys.IoError { .. } => return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." },
+                }
+                let mk_req = std.json.encode(RcdPathReq { fs: fs.clone(), remote: remote_rel.clone() })
+                match rcd_client_call(mut client, "operations/mkdir", mk_req) {
+                    .Ok { .. } => (),
+                    .RemoteError { message, .. } => return .Error { message: drive_map_error(message) },
+                    .Unavailable => return .Fallback,
+                }
+                if has_files || has_dirs {
+                    let after = match drive_rcd_children(mut client, scheme, fs, folder) {
+                        .Ok { data } => data,
+                        .Error { message } => return .Error { message },
+                        .Fallback => return .Fallback,
+                    }
+                    let .Some(created) = after.rows.lookup(name) else {
+                        return .Error { message: "Folder moved or missing. Refresh its parent." }
+                    }
+                    if !created.IsDir || created.ID.is_empty() {
+                        return .Error { message: "Folder moved or missing. Refresh its parent." }
+                    }
+                    if !drive_safe_conn_val(created.ID) { return .Fallback }
+                    let dst_fs = "account,skip_gdocs=true,skip_shortcuts=true,root_folder_id=${created.ID}:"
+                    let sync_req = std.json.encode(RcdSyncCopyReq {
+                        srcFs: abs_local,
+                        dstFs: dst_fs,
+                        createEmptySrcDirs: true,
+                        _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+                    })
+                    return match rcd_client_call(mut client, "sync/copy", sync_req) {
+                        .Ok { .. } => .Done { response: Response {} },
+                        .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+                        .Unavailable => .Fallback,
+                    }
+                }
+                return .Done { response: Response {} }
+            }
+            let sync_req = std.json.encode(RcdSyncCopyReq {
+                srcFs: abs_local,
+                dstFs: "$fs$remote_rel",
+                createEmptySrcDirs: true,
+                _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+            })
+            return match rcd_client_call(mut client, "sync/copy", sync_req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        }
+        let req = std.json.encode(RcdCopyFileReq {
+            srcFs: "/",
+            srcRemote: drive_strip_leading_slash(abs_local),
+            dstFs: fs,
+            dstRemote: remote_rel,
+            _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+        })
+        return match rcd_client_call(mut client, "operations/copyfile", req) {
+            .Ok { .. } => .Done { response: Response {} },
+            .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+            .Unavailable => .Fallback,
+        }
+    }
+
+    if action == "mkdir" || action == "rmdir" || action == "Delete" {
+        let ep = if action == "Delete" { "operations/deletefile" }
+            else if action == "mkdir" { "operations/mkdir" }
+            else { "operations/rmdir" }
+        let req = std.json.encode(RcdPathReq { fs, remote: remote_rel })
+        return match rcd_client_call(mut client, ep, req) {
+            .Ok { .. } => .Done { response: Response {} },
+            .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+            .Unavailable => .Fallback,
+        }
+    }
+
+    if action == "Rename" || action == "Move" || action == "Duplicate" {
+        if scheme == "gdrive" {
+            if value.contains(DRIVE_TAG) {
+                return .Error { message: "Use an unambiguous Google Drive destination." }
+            }
+            let joined = drive_join_parts(parts, parts.len())
+            if joined.contains(DRIVE_TAG) {
+                return .Error { message: "Rename duplicate folders in Google Drive before moving files." }
+            }
+            let .Some(row) = row_opt else {
+                return .Error { message: "Refresh the Google Drive folder." }
+            }
+            if row.ID.is_empty() {
+                return .Error { message: "Refresh the Google Drive folder." }
+            }
+            let req = std.json.encode(RcdBackendCmdReq {
+                command: if action == "Duplicate" { "copyid" } else { "moveid" },
+                fs: "account:",
+                arg: [row.ID.clone(), "account:$value"],
+            })
+            return match rcd_client_call(mut client, "backend/command", req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        }
+        let ep = if action == "Duplicate" { "operations/copyfile" } else { "operations/movefile" }
+        let req = std.json.encode(RcdCopyFileReq {
+            srcFs: "account:",
+            srcRemote: drive_join_parts(parts, parts.len()),
+            dstFs: "account:",
+            dstRemote: value.clone(),
+            _config: RcdCopyConfig { IgnoreTimes: false, Immutable: true, Transfers: 8u64, Checkers: 8u64 },
+        })
+        return match rcd_client_call(mut client, ep, req) {
+            .Ok { .. } => .Done { response: Response {} },
+            .RemoteError { message, .. } => .Error { message: drive_map_error(message) },
+            .Unavailable => .Fallback,
+        }
+    }
+
+    .Error { message: "Unsupported cloud operation." }
+}
+
+priv struct DriveFallbackCall {
+    scheme: str,
+    bucket: str,
+    key: str,
+    action: str,
+    value: str,
+}
+
+priv fn drive_python_fallback(call: DriveFallbackCall) -> Response needs { std.sys.Process } fails { TransferError, std.sys.IoError } {
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
+    let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/macos/drives.py" }
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", helper, call.scheme.clone(), call.bucket.clone(), call.key.clone(), call.action.clone(), call.value.clone()]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }
+    if call.action == "version" { return Response { text: result.stdout } }
+    if call.action != "ls" { return Response {} }
+    let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Invalid cloud drive listing." },
+    }
+    order(mut items)
+    let text = ""
+    for item in items {
+        let suffix = if item.folder { "/" } else { "" }
+        text.push("${item.name}$suffix\n")
+    }
+    Response { items, text }
+}
+
+priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
     if !job.s3.profile.is_empty() || !job.s3.aws_region.is_empty() || !job.s3.project.is_empty() ||
         job.s3.rustfs || !job.s3.endpoint_url.is_empty() || job.options.password ||
         !job.options.identity.is_empty() || !job.options.known_hosts.is_empty() {
@@ -33,22 +705,46 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
         .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
         .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
     }
-    let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
-    let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/macos/drives.py" }
-    let cmd = std.sys.command("/usr/bin/python3")
-    cmd.args = ["-I", helper, scheme.clone(), path.bucket.clone(), path.key.clone(), action.clone(), value]
-    let result = std.sys.Process.run_status(cmd)?
-    if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }
-    if action == "version" { return Response { text: result.stdout } }
-    if action != "ls" { return Response {} }
-    let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
-        std.json.Bad { .. } => fail TransferError { message: "Invalid cloud drive listing." },
+    let fallback = DriveFallbackCall {
+        scheme: scheme.clone(),
+        bucket: path.bucket.clone(),
+        key: path.key.clone(),
+        action: action.clone(),
+        value: value.clone(),
     }
-    order(mut items)
-    let text = ""
-    for item in items {
-        let suffix = if item.folder { "/" } else { "" }
-        text.push("${item.name}$suffix\n")
+    let home = job.s3.home.clone()
+    if action == "signin" || action == "signout" {
+        if !home.is_empty() && drive_valid_account(path.bucket) {
+            rcd_shutdown(drive_directory(home, scheme, path.bucket))
+        }
+        let resp = drive_python_fallback(fallback)?
+        if !home.is_empty() && drive_valid_account(path.bucket) {
+            rcd_shutdown(drive_directory(home, scheme, path.bucket))
+        }
+        return resp
     }
-    Response { items, text }
+
+    if !drive_valid_account(path.bucket) {
+        fail TransferError { message: "Use a lowercase account label with letters, digits, - or _." }
+    }
+    let trimmed_key = path.key.clone()
+    while trimmed_key.ends_with("/") {
+        trimmed_key = trimmed_key[0..trimmed_key.len() - 1].clone()
+    }
+    let parts: Vec<str> = if trimmed_key.is_empty() { [] } else { trimmed_key.split("/") }
+    for part in parts {
+        if !drive_valid_name(part) { fail TransferError { message: "Unsafe cloud file name." } }
+    }
+
+    if !home.is_empty() {
+        let dir = drive_directory(home, scheme, path.bucket)
+        drive_verify_conf("$dir/account.conf", scheme)?
+        match drive_try_rcd(scheme, path.bucket, parts, action, value, home, job.s3.rcd_idle_secs) {
+            .Done { response } => return response,
+            .Error { message } => fail TransferError { message },
+            .Fallback => (),
+        }
+    }
+
+    drive_python_fallback(fallback)?
 }

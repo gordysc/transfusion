@@ -22,7 +22,7 @@ test "management prompts, validation and cancellation do not write" {
     }
 }
 
-priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     while s.pending.clone() is .Some(job) {
         finish(mut s, run_job(job))?
         if s.error { std.sys.Stdio.eprintln(s.status); return }

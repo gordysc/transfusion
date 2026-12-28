@@ -127,11 +127,253 @@ priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> need
     flags
 }
 
-priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs } {
+priv fn cloud_map_error(error: str) -> str {
+    if error.contains("403") || error.contains("401") || error.contains("Unauthorized") || error.contains("Forbidden") || error.contains("forbidden") || error.contains("AuthenticationFailed") {
+        return "Access denied. Check the rclone credentials and container permissions."
+    }
+    "Storage operation failed. Verify the rclone profile, region, container and path."
+}
+
+priv fn cloud_has_extra_rclone_env() -> bool needs { std.sys.Env } {
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        if k.starts_with("RCLONE_") && k != "RCLONE_CONFIG" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cloud_rcd_fs(scheme: str, opts: S3Options) -> Option<str> {
+    if scheme == "azure" {
+        return .Some("${opts.profile},directory_markers=true,no_check_container=true:")
+    }
+    let fs = opts.profile.clone()
+    if !opts.aws_region.is_empty() {
+        if !drive_safe_conn_val(opts.aws_region) { return .None }
+        fs.push(",region=${opts.aws_region}")
+    }
+    if !opts.project.is_empty() {
+        if !drive_safe_conn_val(opts.project) { return .None }
+        fs.push(",tenant=${opts.project}")
+    }
+    fs.push(":")
+    .Some(fs)
+}
+
+priv fn cloud_rcd_session_dir(home: str, config_path: str) -> str {
+    let data = if std.os.linux() { ".local/share/transfusion" } else { "Library/Application Support/Transfusion" }
+    "$home/$data/Cloud/${rcd_hash_hex(config_path)}"
+}
+
+priv enum CloudRcdOutcome {
+    Done { response: Response },
+    Error { message: str },
+    InvalidErr { message: str },
+    Fallback,
+}
+
+priv fn cloud_rcd_version(row: RcdItem) -> str {
+    if !row.ModTime.is_empty() { "cloud:${row.Size}:${row.ModTime}" }
+    else if !row.ID.is_empty() { "cloud:${row.Size}:${row.ID}" }
+    else { "" }
+}
+
+priv fn cloud_try_rcd(program: str, scheme: str, opts: S3Options, path: ObjectPath, address: str, operation: Operation) -> CloudRcdOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if opts.rclone_extra_env { return .Fallback }
+    let home = opts.home.clone()
+    let config_path = rclone_config_path(opts)
+    if home.is_empty() || config_path.is_empty() { return .Fallback }
+    if rcd_config_stamp(config_path).is_none() { return .Fallback }
+    let .Some(conn_fs) = cloud_rcd_fs(scheme, opts) else { return .Fallback }
+
+    let cfg = RcdConfig {
+        session_dir: cloud_rcd_session_dir(home, config_path),
+        config_path,
+        rclone_bin: program.clone(),
+        strip_rclone_env: false,
+        idle_secs: opts.rcd_idle_secs,
+    }
+    let client = rcd_client_open(move cfg)
+    defer rcd_client_finish(move client)
+
+    match operation {
+        .List | .Browse => {
+            let req = std.json.encode(RcdListReq {
+                fs: conn_fs,
+                remote: address.clone(),
+                opt: RcdListOpt { noMimeType: true, noModTime: false, recurse: false },
+            })
+            let body = match rcd_client_call(mut client, "operations/list", req) {
+                .Ok { body } => body,
+                .RemoteError { message, .. } => return .Error { message: cloud_map_error(message) },
+                .Unavailable => return .Fallback,
+            }
+            let parsed = std.json.decode<RcdListResp>(body) catch {
+                std.json.Bad { .. } => return .Fallback,
+            }
+            let rows = parsed.list ?? []
+            let items: Vec<Entry> = Vec.with_capacity(rows.len())
+            for row in rows {
+                if row.Name.is_empty() || row.Name.contains("/") {
+                    return .InvalidErr { message: "Invalid object name." }
+                }
+                let ok_key = try check_key(row.Name)
+                if ok_key is .Err(Invalid { message }) { return .InvalidErr { message } }
+                if row.IsDir { items.push(Entry { name: row.Name.clone(), folder: true }) }
+                else { items.push(Entry { name: row.Name.clone(), size: "${row.Size}", folder: false, version: cloud_rcd_version(row) }) }
+            }
+            order(mut items)
+            let text = ""
+            if operation is .List {
+                for item in items {
+                    if item.folder { text.push("${item.name}/\n") }
+                    else { text.push("${item.size}\t${item.name}\n") }
+                }
+            }
+            return .Done { response: Response { items, text } }
+        },
+        .Version => {
+            if path.key.is_empty() || path.key.ends_with("/") {
+                return .InvalidErr { message: "Select an object." }
+            }
+            let req = std.json.encode(RcdStatReq {
+                fs: conn_fs,
+                remote: address.clone(),
+                opt: RcdStatOpt { noMimeType: true },
+            })
+            let body = match rcd_client_call(mut client, "operations/stat", req) {
+                .Ok { body } => body,
+                .RemoteError { message, .. } => return .Error { message: cloud_map_error(message) },
+                .Unavailable => return .Fallback,
+            }
+            let parsed = std.json.decode<RcdStatResp>(body) catch {
+                std.json.Bad { .. } => return .Fallback,
+            }
+            let .Some(row) = parsed.item else {
+                return .Error { message: "Storage operation failed. Verify the rclone profile, region, container and path." }
+            }
+            if row.IsDir || row.Size < 0 {
+                return .Error { message: "Expected a regular remote object." }
+            }
+            let size = row.Size.to_u64()
+            return .Done { response: Response { text: std.json.encode(FileVersion { etag: cloud_rcd_version(row), size }) } }
+        },
+        .Upload { local, recursive } | .Download { local, recursive } => {
+            let upload = operation is .Upload { .. }
+            let file = local_operand(local) catch {
+                Invalid { message } => return .InvalidErr { message },
+            }
+            if !recursive && (path.key.is_empty() || path.key.ends_with("/")) {
+                return .InvalidErr { message: "Include an object name." }
+            }
+            let abs_local = drive_abs_local(file) catch {
+                std.sys.IoError { .. } => return .Fallback,
+            }
+            if recursive {
+                if !drive_safe_local_dir(abs_local) { return .Fallback }
+                if !upload {
+                    let mk = try std.sys.Fs.create_dir(file)
+                    if mk.is_err() { return .Fallback }
+                }
+                let src_fs = if upload { abs_local.clone() } else { "$conn_fs$address" }
+                let dst_fs = if upload { "$conn_fs$address" } else { abs_local.clone() }
+                let req = std.json.encode(RcdSyncCopyReq {
+                    srcFs: src_fs,
+                    dstFs: dst_fs,
+                    createEmptySrcDirs: true,
+                    _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+                })
+                return match rcd_client_call(mut client, "sync/copy", req) {
+                    .Ok { .. } => .Done { response: Response {} },
+                    .RemoteError { message, .. } => .Error { message: cloud_map_error(message) },
+                    .Unavailable => {
+                        if !upload { rcd_remove_tree_quiet(file) }
+                        .Fallback
+                    },
+                }
+            }
+            let local_remote = drive_strip_leading_slash(abs_local)
+            let req = std.json.encode(RcdCopyFileReq {
+                srcFs: if upload { "/" } else { conn_fs.clone() },
+                srcRemote: if upload { local_remote.clone() } else { address.clone() },
+                dstFs: if upload { conn_fs } else { "/" },
+                dstRemote: if upload { address.clone() } else { local_remote },
+                _config: RcdCopyConfig { IgnoreTimes: true, Immutable: false, Transfers: 8u64, Checkers: 8u64 },
+            })
+            return match rcd_client_call(mut client, "operations/copyfile", req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: cloud_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        },
+        .Manage { kind, value } => {
+            if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions {
+                return .InvalidErr { message: "Select an object." }
+            }
+            if kind == .Delete {
+                let req = std.json.encode(RcdPathReq { fs: conn_fs, remote: address.clone() })
+                return match rcd_client_call(mut client, "operations/deletefile", req) {
+                    .Ok { .. } => .Done { response: Response {} },
+                    .RemoteError { message, .. } => .Error { message: cloud_map_error(message) },
+                    .Unavailable => .Fallback,
+                }
+            }
+            let root = "$scheme://${path.bucket}/"
+            if !value.starts_with(root) {
+                return .InvalidErr { message: "Choose a destination in this container." }
+            }
+            let dest = cloud_path(value[scheme.len() + 3..value.len()]) catch {
+                Invalid { message } => return .InvalidErr { message },
+            }
+            if dest.key.is_empty() || dest.key.ends_with("/") || dest.key == path.key {
+                return .InvalidErr { message: "Choose a different object name." }
+            }
+            let ep = if kind == .Duplicate { "operations/copyfile" } else { "operations/movefile" }
+            let req = std.json.encode(RcdCopyFileReq {
+                srcFs: conn_fs.clone(),
+                srcRemote: address.clone(),
+                dstFs: conn_fs,
+                dstRemote: "${dest.bucket}/${dest.key}",
+                _config: RcdCopyConfig { IgnoreTimes: false, Immutable: true, Transfers: 8u64, Checkers: 8u64 },
+            })
+            return match rcd_client_call(mut client, ep, req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: cloud_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        },
+        .MakeDirectory | .RemoveEmpty => {
+            if path.key.is_empty() {
+                return .InvalidErr { message: "Choose a folder inside the container." }
+            }
+            if scheme != "azure" {
+                return .InvalidErr { message: "Swift folders are virtual. Upload a folder containing files." }
+            }
+            let ep = if operation is .MakeDirectory { "operations/mkdir" } else { "operations/rmdir" }
+            let req = std.json.encode(RcdPathReq { fs: conn_fs, remote: address.clone() })
+            return match rcd_client_call(mut client, ep, req) {
+                .Ok { .. } => .Done { response: Response {} },
+                .RemoteError { message, .. } => .Error { message: cloud_map_error(message) },
+                .Unavailable => .Fallback,
+            }
+        },
+        .Range { .. } => return .InvalidErr { message: "Ranged reads require S3." },
+        .Batch { .. } => return .InvalidErr { message: "Batch operations require SFTP." },
+    }
+}
+
+priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let path = cloud_path(address)?
         let program = rclone_program(opts.home)
         let args = cloud_flags(program, scheme, opts)?
+        match cloud_try_rcd(program, scheme, opts, path, address, operation) {
+            .Done { response } => return response,
+            .Error { message } => fail TransferError { message },
+            .InvalidErr { message } => fail Invalid { message },
+            .Fallback => (),
+        }
         let remote = "${opts.profile}:$address"
         match operation {
             .List | .Browse => {
