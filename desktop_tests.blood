@@ -222,6 +222,8 @@ test "saved servers exclude transient credentials and reconnect with current ses
         defer tmp.close_quiet()
         let s = Desktop { home: tmp.path().clone(), host: "server:2222", username: "me",
             options: SftpOptions { password: true, socket: "old-session", askpass: "old-helper", identity: "old-key" } }
+        assert server_label(favorite(s)) == "me@server:2222"
+        act(mut s, .ServerName { value: "  Team archive  " })?
         act(mut s, .Save)?
         let stored = std.sys.Fs.read_text("${saved_dir(s.home)}/servers.json")?
         assert !stored.contains("old-")
@@ -229,6 +231,8 @@ test "saved servers exclude transient credentials and reconnect with current ses
             options: SftpOptions { socket: "current-session", askpass: "current-helper" } }
         act(mut next, .Reconnect { index: 0 })?
         let .Some(job) = next.pending else { assert false; return }
+        assert next.server_name == "Team archive"
+        assert server_label(next.servers[0]) == "Team archive"
         assert job.remote == "sftp://me@server:2222/~"
         assert job.options.socket == "current-session" && job.options.password
         act(mut s, .Forget { index: 0 })?

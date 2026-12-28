@@ -62,6 +62,7 @@ struct ConnectionForm: View {
     let pane: PaneModel
     var close: (() -> Void)? = nil
     @State private var kind = "sftp"
+    @State private var name = ""
     @State private var host = ""
     @State private var user = ""
     @State private var password = false
@@ -79,7 +80,8 @@ struct ConnectionForm: View {
     private var custom: Bool { ["s3", "minio", "rustfs"].contains(kind) }
     private var openStack: Bool { ["swift", "rackspace"].contains(kind) }
     private var server: Saved {
-        Saved(scheme: classic ? kind : "", host: host.trimmingCharacters(in: .whitespaces),
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Saved(name: title.isEmpty ? nil : title, scheme: classic ? kind : "", host: host.trimmingCharacters(in: .whitespaces),
               username: storage ? "" : user, identity: kind == "sftp" && !password ? identity : "",
               known_hosts: kind == "sftp" ? known : "", password_mode: classic ? !user.isEmpty : !storage && password,
               s3: storage, provider: storage && kind != "s3" ? kind : "", account: kind == "r2" ? account : "",
@@ -113,7 +115,7 @@ struct ConnectionForm: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New connection").font(.title2.bold())
             ProviderPicker(kind: $kind)
-                .onChange(of: kind) { error = ""; host = "" }
+                .onChange(of: kind) { error = ""; host = ""; name = "" }
             Form {
                 TextField(drive ? "Account label" : storage ? "Bucket or container" : "Host", text: $host,
                           prompt: Text(drive ? "work" : storage ? "photos/folder" : "server:port/folder"))
@@ -136,6 +138,7 @@ struct ConnectionForm: View {
                     if kind == "r2" { TextField("Account ID", text: $account) }
                     if openStack { TextField("Project", text: $project) }
                 }
+                TextField("Server name", text: $name, prompt: Text("Optional"))
             }
             if !error.isEmpty { Text(error).foregroundStyle(red) }
             HStack {

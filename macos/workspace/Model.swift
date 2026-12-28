@@ -4,6 +4,7 @@ import AppKit
 let classicSchemes = ["ftp", "ftps", "ftpsi", "http", "https"]
 
 struct Saved: Codable, Equatable {
+    var name: String? = nil
     var scheme: String? = nil
     let host, username, identity, known_hosts: String
     let password_mode: Bool
@@ -11,6 +12,7 @@ struct Saved: Codable, Equatable {
     let provider, account, project: String?
     let profile, aws_region, endpoint_url: String?
     var label: String {
+        if let name, !name.isEmpty { return name }
         let key = (s3 == true ? provider : scheme) ?? ""
         let kind = key.isEmpty ? (s3 == true ? "s3" : "sftp") : key
         return [kind, host, username, profile ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
