@@ -264,6 +264,7 @@ final class PaneModel: Identifiable {
     func home() {
         let home = Place(path: fm.homeDirectoryForCurrentUser.path)
         if !remoteOnly { load(home); return }
+        if place.classic { place.closeSession() }
         token = UUID()
         loading = false
         history = []

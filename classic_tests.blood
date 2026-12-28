@@ -456,3 +456,199 @@ print("CLASSIC_TESTS_OK")
         assert result.stdout.contains("CLASSIC_TESTS_OK")
     }
 }
+
+test "classic socket path scoping isolates servers and enforces path length" {
+    let base = "/tmp/tf-test-session/ssh"
+    let a = classic_address("alice@host:8443/dav/folder-a")?
+    let a_other_path = classic_address("alice@host:8443/dav/folder-b")?
+    let diff_user = classic_address("bob@host:8443/dav/folder-a")?
+    let diff_port = classic_address("alice@host:9443/dav/folder-a")?
+    let diff_host = classic_address("alice@other:8443/dav/folder-a")?
+
+    let s1 = classic_socket_path(base, "https", a, "")
+    let s1_same = classic_socket_path(base, "https", a_other_path, "")
+    let s_scheme = classic_socket_path(base, "http", a, "")
+    let s_user = classic_socket_path(base, "https", diff_user, "")
+    let s_port = classic_socket_path(base, "https", diff_port, "")
+    let s_host = classic_socket_path(base, "https", diff_host, "")
+    let s_ca = classic_socket_path(base, "https", a, "/tmp/custom-ca.pem")
+
+    assert s1.starts_with("/tmp/tf-test-session/c-") && s1.ends_with(".sock")
+    assert s1 == s1_same
+    assert s1 != s_scheme && s1 != s_user && s1 != s_port && s1 != s_host && s1 != s_ca
+    assert classic_socket_path("", "https", a, "").is_empty()
+    let long_base = "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ssh"
+    assert classic_socket_path(long_base, "https", a, "").is_empty()
+}
+
+test "classic wire framing round-trips UTF-8 payloads and rejects truncated frames" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let payload = std.json.encode(ClassicWireResponse {
+            ok: true,
+            items: [Entry { name: "café & #100%.bin", folder: false, size: "42", version: "dav:42:tag" }],
+        })
+        let frame = classic_encode_frame(payload)
+        assert classic_decode_u32_be(frame.view_of()) == payload.len()
+        let zero = std.bytes.Bytes.with_capacity(4)
+        zero.push_u32_be(0u32)
+        let trunc = std.bytes.Bytes.with_capacity(6)
+        trunc.push_u32_be(10u32)
+        trunc.push_str("ab")
+        let send_ok = try {
+            std.sys.Net.send(a, frame.view_of())?
+            std.sys.Net.send(a, zero.view_of())?
+            std.sys.Net.send(a, trunc.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move a)
+        assert send_ok
+        let .Some(decoded_str) = classic_read_frame(b) else { assert false; return }
+        let decoded = std.json.decode<ClassicWireResponse>(decoded_str)?
+        assert decoded.ok && decoded.items.len() == 1 && decoded.items[0].name == "café & #100%.bin"
+        // Zero-length frame must be rejected.
+        assert classic_read_frame(b).is_none()
+        // Truncated frame (EOF mid-body) must be rejected.
+        assert classic_read_frame(b).is_none()
+    }
+}
+
+test "classic daemon enforces 0700 directory and falls back when unavailable or crashed" {
+    provide { std.sys.Host } {
+        let server = classic_address("alice@127.0.0.1:1/dav")?
+        // Public /tmp directory must be rejected by 0700 check.
+        assert !classic_dir_private("/tmp/c-0123456789abcdef.sock")
+        assert classic_try_daemon("macos/classic.py", "/tmp/ssh", "http", server, "", "", false, "ls", "").is_none()
+
+        let dir = session_directory()?
+        assert !dir.is_empty()
+        defer close_session_directory(dir)
+        let base_socket = "$dir/ssh"
+
+        // Explicit opt-out falls back cleanly.
+        assert classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", true, "ls", "").is_none()
+        // Non-existent helper falls back cleanly.
+        assert classic_try_daemon("/nonexistent/classic.py", base_socket, "http", server, "", "", false, "ls", "").is_none()
+
+        // Simulate a stale/crashed daemon socket that immediately closes on connect.
+        let sock_path = classic_socket_path(base_socket, "http", server, "")
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 384u32)?
+        std.sys.Net.close_quiet(move listener)
+        assert std.sys.Fs.exists(sock_path)?
+        classic_unlink_if_dead(sock_path)
+        assert !(std.sys.Fs.exists(sock_path)?)
+    }
+}
+
+test "classic daemon reuses keep-alive connections and transparently reconnects after server restart" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("macos/classic.py")?) { return }
+        let dir = session_directory()?
+        assert !dir.is_empty()
+        defer close_session_directory(dir)
+        let base_socket = "$dir/ssh"
+
+        let script = """
+import http.server, socket, struct, sys
+ready_sock, mode_file = sys.argv[1], sys.argv[2]
+accepts = [0]
+xml = (
+    b'<?xml version="1.0" encoding="utf-8"?>'
+    b'<D:multistatus xmlns:D="DAV:">'
+    b'<D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+    b'<D:response><D:href>/dav/hello.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:getetag>"v1"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+    b'</D:multistatus>'
+)
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_PROPFIND(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if n: self.rfile.read(n)
+        if self.headers.get("Depth") == "0":
+            body = (
+                b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<D:multistatus xmlns:D="DAV:">'
+                b'<D:response><D:href>/dav/hello.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength><D:getetag>"'
+                + str(accepts[0]).encode() + b'"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+                b'</D:multistatus>'
+            )
+            self.send_response(207)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(207)
+        self.send_header("Content-Length", str(len(xml)))
+        self.end_headers()
+        self.wfile.write(xml)
+        if open(mode_file).read().strip() == "drop":
+            open(mode_file, "w").write("keep")
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+class S(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    def get_request(self):
+        accepts[0] += 1
+        return super().get_request()
+
+srv = S(("127.0.0.1", 0), H)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect(ready_sock)
+p = str(srv.server_address[1]).encode()
+c.sendall(struct.pack(">I", len(p)) + p)
+c.close()
+srv.serve_forever()
+"""
+        let ready_sock = "$dir/ready.sock"
+        let mode_file = "$dir/mode"
+        std.sys.write_text(mode_file, "keep")?
+        let ready_listener = std.sys.Unix.listen_with_mode(ready_sock, 4, 384u32)?
+        defer std.sys.Net.close_quiet(move ready_listener)
+        defer { let _ = remove_stale_socket(ready_sock) }
+        defer { let _ = remove_stale_socket(mode_file) }
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["-I", "-c", script, ready_sock.clone(), mode_file.clone()]
+        let srv_child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer srv_child.abort()
+        let peer = std.sys.Unix.accept(ready_listener)?
+        let port = classic_read_frame(peer) ?? ""
+        std.sys.Net.close_quiet(move peer)
+        assert !port.is_empty()
+
+        let server = classic_address("127.0.0.1:$port/dav")?
+        let file_server = classic_address("127.0.0.1:$port/dav/hello.txt")?
+
+        // 1st call starts daemon and opens 1st TCP connection.
+        let r1 = classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", false, "ls", "")
+        let .Some(.Ok { value: w1 }) = r1 else { assert false; return }
+        assert w1.items.len() == 1 && w1.items[0].name == "hello.txt"
+
+        // 2nd call reuses the SAME keep-alive TCP connection (accepts == 1).
+        let r2 = classic_try_daemon("macos/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
+        let .Some(.Ok { value: w2 }) = r2 else { assert false; return }
+        assert w2.text.contains("\\\"1\\\"")
+
+        // Force server to abruptly drop the keep-alive TCP socket after the 3rd request.
+        std.sys.write_text(mode_file, "drop")?
+        let r3 = classic_try_daemon("macos/classic.py", base_socket, "http", server, "", "", false, "ls", "")
+        let .Some(.Ok { value: w3 }) = r3 else { assert false; return }
+        assert w3.items.len() == 1
+
+        // 4th call must detect dead socket / transparently reconnect and succeed (accepts == 2)!
+        let r4 = classic_try_daemon("macos/classic.py", base_socket, "http", file_server, "", "", false, "version", "")
+        let .Some(.Ok { value: w4 }) = r4 else { assert false; return }
+        assert w4.text.contains("\\\"2\\\"")
+
+        // Clean shutdown removes daemon socket and lock files.
+        close_classic_sessions(base_socket)
+        let sock_path = classic_socket_path(base_socket, "http", server, "")
+        assert !(std.sys.Fs.exists(sock_path)?)
+    }
+}

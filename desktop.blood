@@ -75,6 +75,8 @@ priv struct Desktop {
     rclone_config: str = "",
     rcd_idle_secs: u64 = 120u64,
     rclone_extra_env: bool = false,
+    ca_file: str = "",
+    no_daemon: bool = false,
     dev: DevServer = DevServer {},
     shortcut: bool = false,
     batch: Batch = Batch {},
@@ -98,7 +100,7 @@ priv struct Desktop {
 
 priv struct Reply { secret: str = "", data: Response = Response {}, error: str = "" }
 
-priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
     try {
         if job.operation is .Manage { kind, value } {
             if kind == .Rename || kind == .Move || kind == .Duplicate { check_destination(job, value)? }
@@ -148,10 +150,12 @@ priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
-    loop {
-        let job = input.recv() catch { std.sync.ChannelClosed {} => return }
-        let _ = output.try_send(run_job(job))
-        if wake_wr is .Some(wr) { let _ = signal_wake(wr) }
+    provide { std.sys.Unix.Live } {
+        loop {
+            let job = input.recv() catch { std.sync.ChannelClosed {} => return }
+            let _ = output.try_send(run_job(job))
+            if wake_wr is .Some(wr) { let _ = signal_wake(wr) }
+        }
     }
 }
 
@@ -225,13 +229,13 @@ priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> R
         return Request { remote: remote.clone(), operation, options: SftpOptions {}, s3 }
     }
     if !s.scheme.is_empty() {
-        let options = SftpOptions {}
+        let options = SftpOptions { socket: if s.session_dir.is_empty() { "" } else { "${s.session_dir}/classic" } }
         if s.remote.path.is_empty() && !s.username.trim().is_empty() {
             options.askpass = s.options.askpass.clone()
             options.prompt_env = s.options.prompt_env.clone()
             saved_prompt(s, mut options)
         }
-        return Request { remote: remote.clone(), operation, options, secret: s.secret.clone() }
+        return Request { remote: remote.clone(), operation, options, secret: s.secret.clone(), ca_file: s.ca_file.clone(), no_daemon: s.no_daemon }
     }
     Request { remote: remote.clone(), operation, options: connection_options(s, remote) }
 }
@@ -702,13 +706,15 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     let rclone_config = rclone_config_env()
     let rcd_idle_secs = rcd_idle_seconds()
     let rclone_extra_env = cloud_has_extra_rclone_env()
+    let ca_file = std.sys.Env.var("TRANSFUSION_CA_FILE") ?? ""
+    let no_daemon = (std.sys.Env.var("TF_CLASSIC_NO_DAEMON") ?? "") == "1"
     let executable = std.sys.Process.self_path() ?? ""
     let dev = dev_server(executable)
     let initial = local_pane(home) ?? Pane { path: home.clone() }
     let directory = session_directory() ?? ""
     defer close_session_directory(directory)
     let options = SftpOptions { askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
-    let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, rcd_idle_secs, rclone_extra_env, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
+    let model = Desktop { local: initial, options, session_dir: directory.clone(), home, rclone_config, rcd_idle_secs, rclone_extra_env, ca_file, no_daemon, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
     }
@@ -802,10 +808,14 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if event is .RustDev { s.rustfs = rustfs_endpoint(executable) }
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
                         if event is .Disconnect {
-                            if s.scheme.is_empty() && !s.use_s3 {
-                                close_session(s.active_socket)
-                                s.active_socket = ""
-                            } else if s.use_s3 && drive_scheme(s.aws_options.provider) && !s.home.is_empty() {
+                            if !s.use_s3 {
+                                if s.scheme.is_empty() {
+                                    close_session(s.active_socket)
+                                    s.active_socket = ""
+                                } else {
+                                    close_classic_sessions_in_dir(s.session_dir)
+                                }
+                            } else if drive_scheme(s.aws_options.provider) && !s.home.is_empty() {
                                 let label = s.bucket.trim()
                                 let prefix = "${s.aws_options.provider}://"
                                 let stripped = if label.starts_with(prefix) { label[prefix.len()..label.len()].clone() } else { label.clone() }

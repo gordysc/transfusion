@@ -1,4 +1,8 @@
-"""One storage operation per process. Only listing metadata goes to stdout."""
+"""Storage helper for FTP, FTPS and WebDAV.
+
+Supports both one-shot CLI execution and a scoped persistent Unix-socket worker
+daemon (`--daemon`) that pools keep-alive HTTP/1.1 and FTP/FTPS connections.
+"""
 import json
 import os
 import re
@@ -10,6 +14,11 @@ TIMEOUT = 30
 BLOCKSIZE = 1024 * 1024
 MAX_DRAIN = 64 * 1024
 MAX_XML_BYTES = 256 * 1024 * 1024
+MAX_FRAME_BYTES = 1 * 1024 * 1024
+DEFAULT_IDLE_TIMEOUT = 300.0
+MAX_POOL_IDLE = 4
+POOL_CONN_MAX_AGE = 120.0
+DAEMON_MAX_WORKERS = 8
 WEBDAV_WORKERS = 8
 FTP_WORKERS = 4
 DAV = "{DAV:}"
@@ -80,6 +89,7 @@ class FTP:
 
     def __init__(self, scheme, host, port, user, password):
         self._args = (scheme, host, port, user, password)
+        self._healthy = True
         self.client = self._connect(scheme, host, port, user, password)
 
     @staticmethod
@@ -106,10 +116,35 @@ class FTP:
 
     def reconnect(self):
         _quiet_close(self.client)
+        self._healthy = True
         self.client = self._connect(*self._args)
 
     def close(self):
+        self._healthy = False
         _quiet_close(self.client)
+
+    def is_reusable(self):
+        return self._healthy and getattr(self.client, "sock", None) is not None
+
+    def check_idle_alive(self):
+        import select
+        import socket
+        sock = getattr(self.client, "sock", None)
+        if sock is None:
+            return False
+        ssl_mod = sys.modules.get("ssl")
+        if ssl_mod is not None and isinstance(sock, ssl_mod.SSLSocket):
+            return True
+        try:
+            ready, _, _ = select.select([sock], [], [], 0)
+            if not ready:
+                return True
+            peek = sock.recv(4, socket.MSG_PEEK)
+            if not peek or peek.startswith(b"421"):
+                return False
+            return True
+        except OSError:
+            return False
 
     def listing(self, path):
         import ftplib
@@ -326,18 +361,56 @@ class WebDAV:
             token = base64.b64encode((user + ":" + password).encode()).decode()
             self.headers["Authorization"] = "Basic " + token
         self._used = False
+        self._healthy = True
+        self._nodelay_set = False
 
     def clone(self):
         return WebDAV(*self._args)
 
     def close(self):
+        self._healthy = False
+        self._nodelay_set = False
         _quiet_close(self.client)
+
+    def is_reusable(self):
+        return self._healthy and getattr(self.client, "sock", None) is not None
+
+    def check_idle_alive(self):
+        import select
+        sock = getattr(self.client, "sock", None)
+        if sock is None:
+            return False
+        ssl_mod = sys.modules.get("ssl")
+        if ssl_mod is not None and isinstance(sock, ssl_mod.SSLSocket):
+            return True
+        try:
+            ready, _, _ = select.select([sock], [], [], 0)
+            return not ready
+        except OSError:
+            return False
+
+    def _ensure_nodelay(self):
+        import socket
+        sock = getattr(self.client, "sock", None)
+        if sock is not None and not self._nodelay_set:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self._nodelay_set = True
+
+    def _set_timeout(self, seconds):
+        self.client.timeout = seconds
+        if self.client.sock is not None:
+            self.client.sock.settimeout(seconds)
 
     def _drain(self, response):
         try:
             data = response.read(MAX_DRAIN + 1)
-            if len(data) > MAX_DRAIN or not response.isclosed():
-                self.client.close()
+            if len(data) > MAX_DRAIN or not response.isclosed() or response.will_close:
+                self.close()
+        except Exception:
+            self.close()
         finally:
             response.close()
 
@@ -345,7 +418,9 @@ class WebDAV:
         import http.client
         from urllib.parse import quote
         target = quote(path)
-        req_headers = {**self.headers, **headers}
+        req_headers = dict(self.headers)
+        req_headers["Connection"] = "keep-alive"
+        req_headers.update(headers)
         retryable = (
             self._used
             and method in ("GET", "PROPFIND", "PUT")
@@ -353,10 +428,15 @@ class WebDAV:
         )
         for attempt in range(2):
             try:
+                if self.client.sock is None:
+                    self._nodelay_set = False
+                    self.client.connect()
+                self._ensure_nodelay()
                 self.client.request(method, target, body, req_headers)
                 response = self.client.getresponse()
                 break
             except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+                self._nodelay_set = False
                 self.client.close()
                 if attempt == 0 and retryable:
                     if body is not None and hasattr(body, "seek"):
@@ -367,8 +447,9 @@ class WebDAV:
         expected = {"PROPFIND": (207,), "GET": (200,)}.get(method, (200, 201, 204))
         if response.status not in expected:
             status, reason = response.status, response.reason
-            response.close()
-            self.client.close()
+            self._drain(response)
+            if status in (401, 403) or status >= 500:
+                self.close()
             raise ValueError(f"WebDAV {method} failed ({status} {reason}). "
                              "Check the collection path, credentials and permissions.")
         return response
@@ -445,14 +526,15 @@ class WebDAV:
 
     def manage(self, action, path, target):
         from urllib.parse import quote
-        self.client.timeout = 600
-        if self.client.sock is not None:
-            self.client.sock.settimeout(600)
-        if action == "Delete":
-            self._drain(self.request("DELETE", path))
-        else:
-            method = "COPY" if action == "Duplicate" else "MOVE"
-            self._drain(self.request(method, path, Destination=self.origin + quote(target), Overwrite="F"))
+        self._set_timeout(600)
+        try:
+            if action == "Delete":
+                self._drain(self.request("DELETE", path))
+            else:
+                method = "COPY" if action == "Duplicate" else "MOVE"
+                self._drain(self.request(method, path, Destination=self.origin + quote(target), Overwrite="F"))
+        finally:
+            self._set_timeout(TIMEOUT)
 
 
 def _is_ftp_conn_limit(error, cloning=False):
@@ -699,7 +781,506 @@ def _handled_errors():
     return tuple(errors)
 
 
+def execute_operation(server, action, path, value):
+    if action in ("Delete", "Rename", "Move", "Duplicate"):
+        server.manage(action, path, value)
+        return ("none", None)
+    base_action = action.removesuffix("-r")
+    recursive = action.endswith("-r")
+    local = Path(value)
+    if base_action == "ls":
+        return ("items", list(server.listing(path)))
+    if base_action == "version":
+        return ("text", json.dumps(server.version(path), ensure_ascii=False))
+    transfer(server, base_action, path, local, recursive)
+    return ("none", None)
+
+
+def _is_transport_error(exc):
+    import errno
+    ssl_mod = sys.modules.get("ssl")
+    if ssl_mod is not None:
+        if isinstance(exc, ssl_mod.SSLCertVerificationError):
+            return False
+        if isinstance(exc, ssl_mod.SSLError):
+            return True
+    http_client = sys.modules.get("http.client")
+    if http_client is not None and isinstance(exc, (
+        http_client.RemoteDisconnected,
+        http_client.BadStatusLine,
+        http_client.CannotSendRequest,
+        http_client.ResponseNotReady,
+        http_client.LineTooLong,
+        http_client.IncompleteRead,
+    )):
+        return True
+    if isinstance(exc, (EOFError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    ftplib = sys.modules.get("ftplib")
+    if ftplib is not None and isinstance(exc, ftplib.error_temp) and str(exc).startswith("421"):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (
+        errno.EPIPE,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.ENOTCONN,
+        errno.EBADF,
+        errno.ETIMEDOUT,
+    ):
+        return True
+    return False
+
+
+def _is_reusable_app_error(exc):
+    if isinstance(exc, ValueError):
+        return True
+    ftplib = sys.modules.get("ftplib")
+    if ftplib is not None and isinstance(exc, ftplib.error_perm) and not str(exc).startswith("530"):
+        return True
+    return False
+
+
+class ConnectionPool:
+    def __init__(self, scheme, host, port_str, user, max_idle=MAX_POOL_IDLE):
+        import threading
+        self.scheme = scheme
+        self.host = host
+        self.port = int(port_str) if port_str else None
+        self.user = user
+        self.max_idle = max_idle
+        self.adapter_cls = WebDAV if scheme in ("http", "https") else FTP
+        self._lock = threading.Lock()
+        self._idle = []  # [(pw_digest, adapter, last_used)]
+        self._closed = False
+
+    def _open(self, password):
+        return self.adapter_cls(self.scheme, self.host, self.port, self.user, password)
+
+    def _acquire(self, pw_digest, password):
+        import time
+        stale = []
+        chosen = None
+        now = time.monotonic()
+        with self._lock:
+            while self._idle:
+                digest, adapter, last_used = self._idle.pop()
+                if digest != pw_digest:
+                    stale.append(adapter)
+                    continue
+                if now - last_used > POOL_CONN_MAX_AGE or not adapter.is_reusable():
+                    stale.append(adapter)
+                    continue
+                chosen = adapter
+                break
+        for dead in stale:
+            dead.close()
+        if chosen is not None:
+            if chosen.check_idle_alive():
+                return chosen, True
+            chosen.close()
+        return self._open(password), False
+
+    def _release(self, pw_digest, adapter):
+        import time
+        if not adapter.is_reusable():
+            adapter.close()
+            return
+        discard = None
+        with self._lock:
+            if self._closed:
+                discard = adapter
+            else:
+                if len(self._idle) >= self.max_idle:
+                    _, discard, _ = self._idle.pop(0)
+                self._idle.append((pw_digest, adapter, time.monotonic()))
+        if discard is not None:
+            discard.close()
+
+    def execute(self, password, action, path, value):
+        import hashlib
+        pw_digest = hashlib.sha256(password.encode("utf-8")).digest()
+        adapter, reused = self._acquire(pw_digest, password)
+        retryable = reused and action not in ("put-r", "get-r")
+        try:
+            result = execute_operation(adapter, action, path, value)
+            self._release(pw_digest, adapter)
+            return result
+        except Exception as exc:
+            if retryable and _is_transport_error(exc):
+                adapter.close()
+                fresh = self._open(password)
+                try:
+                    result = execute_operation(fresh, action, path, value)
+                    self._release(pw_digest, fresh)
+                    return result
+                except Exception as retry_exc:
+                    if _is_reusable_app_error(retry_exc) and not _is_transport_error(retry_exc):
+                        self._release(pw_digest, fresh)
+                    else:
+                        fresh.close()
+                    raise
+            if _is_reusable_app_error(exc) and not _is_transport_error(exc):
+                self._release(pw_digest, adapter)
+            else:
+                adapter.close()
+            raise
+
+    def close_all(self):
+        with self._lock:
+            self._closed = True
+            items = self._idle
+            self._idle = []
+        for _, adapter, _ in items:
+            adapter.close()
+
+
+_LIBC = None
+
+
+def verify_peer_uid(conn):
+    global _LIBC
+    my_uid = os.geteuid()
+    if sys.platform == "darwin":
+        import ctypes
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL(None)
+        euid = ctypes.c_uint32(0xFFFFFFFF)
+        egid = ctypes.c_uint32(0xFFFFFFFF)
+        rc = _LIBC.getpeereid(conn.fileno(), ctypes.byref(euid), ctypes.byref(egid))
+        return rc == 0 and euid.value == my_uid
+    if sys.platform.startswith("linux"):
+        import socket
+        import struct
+        so_peercred = getattr(socket, "SO_PEERCRED", 17)
+        creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        return uid == my_uid
+    return False
+
+
+def _recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _send_frame(conn, obj):
+    import struct
+    data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    conn.sendall(struct.pack(">I", len(data)) + data)
+
+
+def _check_private_dir(sock_path):
+    import stat
+    parent = os.path.dirname(sock_path)
+    if not parent:
+        raise ValueError("Invalid socket path")
+    st = os.lstat(parent)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Socket directory is not a directory")
+    if st.st_uid != os.geteuid():
+        raise ValueError("Socket directory is not owned by current user")
+    if (st.st_mode & 0o077) != 0:
+        raise ValueError("Socket directory must have 0700 permissions")
+
+
+def _bind_daemon_socket(sock_path):
+    import fcntl
+    import socket
+    import stat
+    _check_private_dir(sock_path)
+    lock_path = sock_path + ".lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if os.path.lexists(sock_path):
+            sst = os.lstat(sock_path)
+            if not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
+                raise ValueError("Refusing to overwrite non-socket file")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(1.0)
+            try:
+                probe.connect(sock_path)
+                return None, None
+            except OSError:
+                os.unlink(sock_path)
+            finally:
+                probe.close()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(sock_path)
+            os.chmod(sock_path, 0o600)
+            srv.listen(64)
+        except Exception:
+            srv.close()
+            try:
+                if os.path.lexists(sock_path):
+                    os.unlink(sock_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.umask(old_umask)
+        bound_stat = os.lstat(sock_path)
+        return srv, (bound_stat.st_dev, bound_stat.st_ino)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def _unlink_owned_socket(sock_path, sock_id):
+    if sock_id is None:
+        return
+    try:
+        st = os.lstat(sock_path)
+        if (st.st_dev, st.st_ino) == sock_id:
+            os.unlink(sock_path)
+    except OSError:
+        pass
+
+
+def serve_daemon(sock_path, scheme, host, port_str, user, idle_timeout, ready_fd=None):
+    import concurrent.futures
+    import select
+    import signal
+    import struct
+    import threading
+    import time
+
+    ca_file = os.environ.get("TRANSFUSION_CA_FILE") or ""
+    srv = None
+    sock_id = None
+    try:
+        srv, sock_id = _bind_daemon_socket(sock_path)
+    except Exception as exc:
+        if ready_fd is not None:
+            try:
+                os.write(ready_fd, ("E:" + str(exc)).encode("utf-8")[:512])
+            except OSError:
+                pass
+            os.close(ready_fd)
+        return 1
+
+    if srv is None:
+        if ready_fd is not None:
+            try:
+                os.write(ready_fd, b"1")
+            except OSError:
+                pass
+            os.close(ready_fd)
+        return 0
+
+    if ready_fd is not None:
+        try:
+            os.write(ready_fd, b"1")
+        except OSError:
+            pass
+        os.close(ready_fd)
+
+    pool = ConnectionPool(scheme, host, port_str, user)
+    state_lock = threading.Lock()
+    active = [0]
+    last_activity = [time.monotonic()]
+    stop_event = threading.Event()
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def wake_loop():
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
+
+    def on_signal(_signum, _frame):
+        stop_event.set()
+        wake_loop()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    def handle_client(conn):
+        with state_lock:
+            active[0] += 1
+            last_activity[0] = time.monotonic()
+        try:
+            conn.settimeout(30.0)
+            if not verify_peer_uid(conn):
+                return
+            header = _recv_exact(conn, 4)
+            if not header:
+                return
+            length = struct.unpack(">I", header)[0]
+            if length == 0 or length > MAX_FRAME_BYTES:
+                _send_frame(conn, dict(ok=False, error="Invalid worker request frame"))
+                return
+            payload = _recv_exact(conn, length)
+            if not payload:
+                return
+            req = json.loads(payload.decode("utf-8"))
+            op = req.get("op", "")
+            if op == "shutdown":
+                stop_event.set()
+                wake_loop()
+                try:
+                    _send_frame(conn, dict(ok=True))
+                except OSError:
+                    pass
+                return
+            if op != "exec":
+                _send_frame(conn, dict(ok=False, error="Unknown worker operation"))
+                return
+            if (req.get("scheme") != scheme or req.get("host") != host or
+                    req.get("port", "") != port_str or req.get("user", "") != user or
+                    req.get("ca_file", "") != ca_file):
+                _send_frame(conn, dict(ok=False, error="Session scope mismatch"))
+                return
+            password = req.get("password", "")
+            action = req.get("action", "")
+            path = req.get("path", "")
+            value = req.get("value", "")
+            kind, out = pool.execute(password, action, path, value)
+            if kind == "items":
+                _send_frame(conn, dict(ok=True, items=out))
+            elif kind == "text":
+                _send_frame(conn, dict(ok=True, text=out))
+            else:
+                _send_frame(conn, dict(ok=True))
+        except Exception as error:
+            if isinstance(error, _handled_errors()):
+                try:
+                    _send_frame(conn, dict(ok=False, error=str(error) or "Server closed the connection"))
+                except OSError:
+                    pass
+            else:
+                try:
+                    _send_frame(conn, dict(ok=False, error=str(error) or "Internal worker error"))
+                except OSError:
+                    pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with state_lock:
+                active[0] -= 1
+                last_activity[0] = time.monotonic()
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=DAEMON_MAX_WORKERS)
+    srv.setblocking(False)
+    try:
+        while not stop_event.is_set():
+            try:
+                readable, _, _ = select.select([srv, wake_r], [], [], 1.0)
+            except (InterruptedError, OSError):
+                continue
+            if wake_r in readable:
+                try:
+                    os.read(wake_r, 64)
+                except OSError:
+                    pass
+                if stop_event.is_set():
+                    break
+            if srv in readable:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        stop_event.set()
+                        break
+                    conn.setblocking(True)
+                    executor.submit(handle_client, conn)
+            else:
+                with state_lock:
+                    if active[0] == 0 and (time.monotonic() - last_activity[0]) >= idle_timeout:
+                        break
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        executor.shutdown(wait=True)
+        pool.close_all()
+        _unlink_owned_socket(sock_path, sock_id)
+    return 0
+
+
+def launch_daemon(sock_path, scheme, host, port_str, user, foreground=False):
+    import select
+    idle_raw = os.environ.get("TF_CLASSIC_IDLE_TIMEOUT", "")
+    try:
+        idle_timeout = float(idle_raw) if idle_raw else DEFAULT_IDLE_TIMEOUT
+    except ValueError:
+        idle_timeout = DEFAULT_IDLE_TIMEOUT
+    idle_timeout = max(0.5, min(3600.0, idle_timeout))
+
+    if foreground:
+        sys.exit(serve_daemon(sock_path, scheme, host, port_str, user, idle_timeout))
+
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid > 0:
+        os.close(w_fd)
+        try:
+            ready, _, _ = select.select([r_fd], [], [], 10.0)
+            msg = os.read(r_fd, 512) if ready else b""
+        finally:
+            os.close(r_fd)
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        if msg == b"1":
+            sys.exit(0)
+        detail = msg.decode("utf-8", "replace")
+        if detail.startswith("E:"):
+            sys.exit(detail[2:])
+        sys.exit("Failed to start classic session worker")
+
+    os.close(r_fd)
+    os.setsid()
+    pid2 = os.fork()
+    if pid2 > 0:
+        os._exit(0)
+
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+    finally:
+        if devnull > 2:
+            os.close(devnull)
+
+    code = serve_daemon(sock_path, scheme, host, port_str, user, idle_timeout, ready_fd=w_fd)
+    os._exit(code)
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--daemon", "--daemon-fg"):
+        if len(sys.argv) != 7:
+            sys.exit("Usage: classic.py --daemon SOCK SCHEME HOST PORT USER")
+        _, mode, sock_path, scheme, host, port, user = sys.argv
+        launch_daemon(sock_path, scheme, host, port, user, foreground=(mode == "--daemon-fg"))
+        return
+
     scheme, host, port, user, path, action, value, auth = sys.argv[1:]
     password = sys.stdin.read()
     if auth == "prompt":

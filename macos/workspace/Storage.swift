@@ -10,6 +10,65 @@ let resumeChunk = 64 * 1024 * 1024
 private let loginLock = NSLock()
 // Access only under loginLock. Only cache classic credentials for the current session.
 private var passwords = [UUID: Data]()
+private var classicSessionDirs = Set<URL>()
+
+private func sendClassicShutdown(_ socketPath: String) {
+    var addr = sockaddr_un()
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    let bytes = Array(socketPath.utf8)
+    guard bytes.count < maxLen else { return }
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return }
+    defer { Darwin.close(fd) }
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    var tv = timeval(tv_sec: 1, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    addr.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        for (i, b) in bytes.enumerated() { raw[i] = b }
+        raw[bytes.count] = 0
+    }
+    let connected = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard connected == 0 else { return }
+    let body = Array("{\"op\":\"shutdown\"}".utf8)
+    var n = UInt32(body.count).bigEndian
+    var frame = withUnsafeBytes(of: &n) { Array($0) }
+    frame.append(contentsOf: body)
+    _ = frame.withUnsafeBytes { raw in Darwin.send(fd, raw.baseAddress!, raw.count, 0) }
+    var reply = [UInt8](repeating: 0, count: 64)
+    _ = Darwin.recv(fd, &reply, reply.count, 0)
+}
+
+func closeClassicSessionDir(_ dir: URL) {
+    if let names = try? fm.contentsOfDirectory(atPath: dir.path) {
+        for name in names where name.hasPrefix("c-") {
+            let path = dir.appendingPathComponent(name).path
+            if name.hasSuffix(".sock") {
+                sendClassicShutdown(path)
+                Darwin.unlink(path)
+            } else if name.hasSuffix(".sock.lock") {
+                Darwin.unlink(path)
+            }
+        }
+    }
+    _ = Darwin.rmdir(dir.path)
+}
+
+func closeAllClassicSessions() {
+    let dirs = loginLock.withLock { () -> [URL] in
+        passwords.removeAll()
+        let all = Array(classicSessionDirs)
+        classicSessionDirs.removeAll()
+        return all
+    }
+    for dir in dirs { closeClassicSessionDir(dir) }
+}
 
 private func prompt(_ server: String, account: String?) throws -> Data {
     let task = Process(), pipe = Pipe()
@@ -356,6 +415,7 @@ struct Place: Codable, Hashable {
     var virtualFolders: Bool { root.hasPrefix("swift://") || root.hasPrefix("rackspace://") }
     var s3: Bool { root.hasPrefix("s3://") }
     var sftp: Bool { root.hasPrefix("sftp://") }
+    var classic: Bool { classicSchemes.contains(where: { root.hasPrefix($0 + "://") }) }
     private var hasSftpGlob: Bool {
         path == "/" || path == "/~" || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
     }
@@ -420,9 +480,21 @@ struct Place: Codable, Hashable {
             value.hasPrefix("dav:") || value.hasPrefix("cloud:") || value.hasPrefix("drive:")
     }
 
+    func closeSession() {
+        let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
+        let shouldClose = loginLock.withLock { () -> Bool in
+            passwords[session] = nil
+            return classicSessionDirs.remove(dir) != nil
+        }
+        if shouldClose || classic {
+            closeClassicSessionDir(dir)
+        }
+    }
+
     @discardableResult func run(_ args: [String], register: ((Process) -> Void)? = nil) throws -> Data {
         let password = flags.contains("--password")
         let sftp = root.hasPrefix("sftp://")
+        let isClassic = classic
         let serialize = sftp && !fm.fileExists(atPath: socket)
         if serialize { loginLock.lock() }
         defer { if serialize { loginLock.unlock() } }
@@ -447,13 +519,26 @@ struct Place: Codable, Hashable {
             process.standardInput = input
             var env = ProcessInfo.processInfo.environment
             env["TF_CLASSIC_STDIN"] = "1"
+            if isClassic {
+                let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
+                try loginLock.withLock {
+                    try privateFolder(dir)
+                    classicSessionDirs.insert(dir)
+                }
+                env["TF_WORKSPACE_SOCKET"] = socket
+            }
             process.environment = env
-        } else if sftp {
+        } else if sftp || isClassic {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
             if serialize { try privateFolder(dir) }
-            else { try loginLock.withLock { try privateFolder(dir) } }
+            else {
+                try loginLock.withLock {
+                    try privateFolder(dir)
+                    if isClassic { classicSessionDirs.insert(dir) }
+                }
+            }
             var env = ProcessInfo.processInfo.environment
-            if password { env["TF_SAVED_SERVER"] = passwordAccount }
+            if sftp && password { env["TF_SAVED_SERVER"] = passwordAccount }
             env["TF_WORKSPACE_SOCKET"] = socket
             process.environment = env
         }

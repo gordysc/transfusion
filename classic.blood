@@ -57,7 +57,256 @@ priv fn classic_prompt(job: Request) -> str needs { std.sys.Process } fails { In
     if value.ends_with("\n") { value[0..value.len() - 1].clone() } else { value.clone() }
 }
 
-priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { std.sys.Process } {
+@derive(std.Json)
+priv struct ClassicWireRequest {
+    op: str,
+    scheme: str = "",
+    host: str = "",
+    port: str = "",
+    user: str = "",
+    password: str = "",
+    ca_file: str = "",
+    path: str = "",
+    action: str = "",
+    value: str = "",
+}
+
+@derive(std.Json)
+priv struct ClassicWireResponse {
+    ok: bool = false,
+    text: str = "",
+    items: Vec<Entry> = [],
+    error: str = "",
+}
+
+priv fn classic_scope_hash(scheme: str, server: ClassicAddress, ca_file: str) -> str {
+    hex_u64(fnv1a_64("$scheme\n${server.host}\n${server.port}\n${server.user}\n$ca_file"))
+}
+
+priv fn classic_socket_path(base_socket: str, scheme: str, server: ClassicAddress, ca_file: str) -> str {
+    if base_socket.is_empty() { return "" }
+    let dir = std.path.parent(base_socket) ?? ""
+    if dir.is_empty() { return "" }
+    let hash = classic_scope_hash(scheme, server, ca_file)
+    let path = "$dir/c-$hash.sock"
+    // Stay under macOS sockaddr_un.sun_path limit (104 bytes including NUL).
+    if path.len() > 100 { return "" }
+    path
+}
+
+priv fn classic_encode_frame(payload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4 + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_str(payload)
+    out
+}
+
+priv fn classic_decode_u32_be(data: [u8]) -> u64 {
+    if data.len() < 4 { return 0 }
+    (data[0].to_u64() << 24) | (data[1].to_u64() << 16) | (data[2].to_u64() << 8) | data[3].to_u64()
+}
+
+priv fn classic_recv_exact(fd: std.os.Fd, count: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while buf.len() < count {
+        let want = count - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, want) catch { std.sys.IoError { .. } => return false }
+        if got == 0 { return false }
+    }
+    true
+}
+
+priv fn classic_read_frame(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    if !classic_recv_exact(fd, 4, mut hdr) { return .None }
+    let size = classic_decode_u32_be(hdr.view_of())
+    if size == 0 || size > 67_108_864 { return .None }
+    let body = std.bytes.Bytes.with_capacity(size)
+    if !classic_recv_exact(fd, size, mut body) { return .None }
+    match try body.to_str() {
+        .Ok { value } => .Some(move value),
+        .Err { .. } => .None,
+    }
+}
+
+priv fn classic_exchange(fd: std.os.Fd, frame: [u8]) -> Option<str> needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, frame)? } catch { std.sys.IoError { .. } => return .None }
+    classic_read_frame(fd)
+}
+
+priv fn classic_dir_private(sock_path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(sock_path) ?? ""
+    if parent.is_empty() { return false }
+    let st = std.sys.Fs.lstat(parent) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir && st.mode != 0u16 && (st.mode & 63u16) == 0u16
+}
+
+priv fn classic_start_daemon(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", helper.clone(), "--daemon", sock_path.clone(), scheme.clone(),
+        server.host.clone(), server.port.clone(), server.user.clone()]
+    cmd.timeout_ns = 10_000_000_000
+    let result = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    result.status == (std.sys.Exit.Code { code: 0 })
+}
+
+priv fn classic_unlink_if_dead(sock_path: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    match try std.sys.Unix.connect(sock_path) {
+        .Ok { value } => std.sys.Net.close_quiet(move value),
+        .Err { .. } => { let _ = remove_stale_socket(sock_path) },
+    }
+}
+
+priv fn classic_connect_or_start(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> Option<std.os.Fd> needs { std.sys.Process, std.sys.Unix } {
+    match try std.sys.Unix.connect(sock_path) {
+        .Ok { value } => return .Some(move value),
+        .Err { .. } => (),
+    }
+    if !classic_start_daemon(helper, sock_path, scheme, server) { return .None }
+    match try std.sys.Unix.connect(sock_path) {
+        .Ok { value } => .Some(move value),
+        .Err { .. } => .None,
+    }
+}
+
+priv fn classic_try_daemon(
+    helper: str,
+    base_socket: str,
+    scheme: str,
+    server: ClassicAddress,
+    secret: str,
+    ca_file: str,
+    no_daemon: bool,
+    action: str,
+    value: str,
+) -> Option<Result<ClassicWireResponse, TransferError>> needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if no_daemon { return .None }
+    let sock_path = classic_socket_path(base_socket, scheme, server, ca_file)
+    if sock_path.is_empty() || !classic_dir_private(sock_path) { return .None }
+    let .Some(fd) = classic_connect_or_start(helper, sock_path, scheme, server) else { return .None }
+    let req = ClassicWireRequest {
+        op: "exec",
+        scheme: scheme.clone(),
+        host: server.host.clone(),
+        port: server.port.clone(),
+        user: server.user.clone(),
+        password: secret.clone(),
+        ca_file: ca_file.clone(),
+        path: server.path.clone(),
+        action: action.clone(),
+        value: value.clone(),
+    }
+    let frame = classic_encode_frame(std.json.encode(req))
+    let raw = classic_exchange(fd, frame.view_of())
+    std.sys.Net.close_quiet(move fd)
+    let .Some(json_reply) = raw else {
+        classic_unlink_if_dead(sock_path)
+        return .None
+    }
+    let resp = std.json.decode<ClassicWireResponse>(json_reply) catch {
+        std.json.Bad { .. } => {
+            classic_unlink_if_dead(sock_path)
+            return .None
+        },
+    }
+    if !resp.ok {
+        return .Some(.Err { error: TransferError { message: move resp.error } })
+    }
+    .Some(.Ok { value: move resp })
+}
+
+priv fn shutdown_classic_socket(sock_path: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let shutdown_frame = classic_encode_frame("{\"op\":\"shutdown\"}")
+    match try std.sys.Unix.connect(sock_path) {
+        .Ok { value } => {
+            let _ = classic_exchange(value, shutdown_frame.view_of())
+            std.sys.Net.close_quiet(move value)
+        },
+        .Err { .. } => (),
+    }
+    let _ = remove_stale_socket(sock_path)
+}
+
+priv fn close_classic_sessions_in_dir(dir: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if dir.is_empty() { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for item in entries {
+        if item.name.starts_with("c-") && item.name.ends_with(".sock") {
+            shutdown_classic_socket("$dir/${item.name}")
+        } else if item.name.starts_with("c-") && item.name.ends_with(".sock.lock") {
+            let _ = remove_stale_socket("$dir/${item.name}")
+        }
+    }
+}
+
+priv fn close_classic_sessions(socket: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if socket.is_empty() { return }
+    let dir = std.path.parent(socket) ?? ""
+    close_classic_sessions_in_dir(dir)
+}
+
+priv fn classic_finish_response(operation: Operation, action: str, move wire: ClassicWireResponse) -> Response {
+    if action == "version" { return Response { text: move wire.text } }
+    if action != "ls" { return Response {} }
+    let items = move wire.items
+    order(mut items)
+    let text = ""
+    if operation is .List {
+        for item in items {
+            let suffix = if item.folder { "/" } else { "" }
+            text.push("${item.name}$suffix\n")
+        }
+    }
+    Response { text, items }
+}
+
+priv fn classic_oneshot(
+    helper: str,
+    scheme: str,
+    server: ClassicAddress,
+    secret: str,
+    prompt: bool,
+    operation: Operation,
+    action: str,
+    value: str,
+) -> Response needs { std.sys.Process } fails { TransferError, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", helper.clone(), scheme.clone(), server.host.clone(), server.port.clone(), server.user.clone(),
+        server.path.clone(), action.clone(), value.clone(), if prompt { "prompt" } else { "pipe" }]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    })?
+    try { child.write_all(secret)? } catch {
+        std.sys.IoError { .. } => { child.abort(); fail TransferError { message: "Cannot contact the transfer helper." } },
+    }
+    let result = child.close()?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        fail TransferError { message: result.stderr.trim() }
+    }
+    if action == "version" { return Response { text: result.stdout } }
+    if action != "ls" { return Response {} }
+    let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Invalid directory listing." },
+    }
+    order(mut items)
+    let text = ""
+    if operation is .List {
+        for item in items {
+            let suffix = if item.folder { "/" } else { "" }
+            text.push("${item.name}$suffix\n")
+        }
+    }
+    Response { text, items }
+}
+
+priv layer OpenClassic(
+    scheme: str,
+    secret: str,
+    prompt: bool,
+    socket: str,
+    ca_file: str,
+    no_daemon: bool,
+    env_password: Option<str>,
+): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let server = classic_address(address)?
         if prompt && server.user.is_empty() { fail Invalid { message: "Include a username before @ when using --password." } }
@@ -85,32 +334,21 @@ priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { 
             },
         }
         if server.path == "/" && action != "ls" && action != "get-r" { fail Invalid { message: "Choose a path below the server root." } }
-        let cmd = std.sys.command("/usr/bin/python3")
-        cmd.args = ["-I", helper, scheme.clone(), server.host.clone(), server.port.clone(), server.user.clone(),
-            server.path.clone(), action.clone(), value, if prompt { "prompt" } else { "pipe" }]
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
-        })?
-        try { child.write_all(secret)? } catch {
-            std.sys.IoError { .. } => { child.abort(); fail TransferError { message: "Cannot contact the transfer helper." } },
-        }
-        let result = child.close()?
-        if result.status != (std.sys.Exit.Code { code: 0 }) {
-            fail TransferError { message: result.stderr.trim() }
-        }
-        if action == "version" { return Response { text: result.stdout } }
-        if action != "ls" { return Response {} }
-        let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
-            std.json.Bad { .. } => fail TransferError { message: "Invalid directory listing." },
-        }
-        order(mut items)
-        let text = ""
-        if operation is .List {
-            for item in items {
-                let suffix = if item.folder { "/" } else { "" }
-                text.push("${item.name}$suffix\n")
+        let can_use_daemon = !socket.is_empty() && !no_daemon
+        let effective_secret = secret.clone()
+        if prompt {
+            if env_password is .Some(env_pw) {
+                effective_secret = env_pw.clone()
+            } else {
+                can_use_daemon = false
             }
         }
-        Response { text, items }
+        if can_use_daemon {
+            if classic_try_daemon(helper, socket, scheme, server, effective_secret, ca_file, no_daemon, action, value) is .Some(outcome) {
+                let wire = outcome?
+                return classic_finish_response(operation, action, move wire)
+            }
+        }
+        classic_oneshot(helper, scheme, server, secret, prompt, operation, action, value)?
     }
 }
