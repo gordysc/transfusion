@@ -1,7 +1,10 @@
 # Transfusion on macOS
 
-On macOS 14 or later, each new tab opens with **New connection**. Choose a
-provider and click **Connect**, enter a remote URL, or select a saved server.
+On macOS 14 or later, each new tab opens with **New connection**. Choose
+**SFTP**, **S3** (Amazon S3), or **WebDAV** (HTTPS). Open **More** for
+FTP, FTPS, WebDAV over HTTP, cloud drives, and other object storage providers.
+Enter the connection details and click **Connect**. You can also enter a
+remote URL or select a saved server.
 Choose **Save server** to reuse settings across tabs. Passwords are requested
 separately.
 

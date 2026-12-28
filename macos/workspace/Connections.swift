@@ -1,15 +1,61 @@
 import SwiftUI
 
-private let providers = [
-    ("sftp", "SFTP"), ("ftps", "FTPS · explicit"), ("ftpsi", "FTPS · implicit"),
-    ("ftp", "FTP"), ("https", "WebDAV · HTTPS"), ("http", "WebDAV · HTTP"),
-    ("s3", "Amazon S3"), ("b2", "Backblaze B2"), ("dreamobjects", "DreamObjects"),
-    ("r2", "Cloudflare R2"), ("spaces", "DigitalOcean Spaces"), ("wasabi", "Wasabi"),
-    ("minio", "MinIO"), ("rustfs", "RustFS"), ("azure", "Azure Blob"),
-    ("swift", "OpenStack Swift"), ("rackspace", "Rackspace Cloud Files"),
-    ("dropbox", "Dropbox"), ("gdrive", "Google Drive"), ("onedrive", "OneDrive"),
-    ("business", "OneDrive for Business"), ("box", "Box")
+private let quickProviders = [
+    ("sftp", "SFTP", "server.rack"), ("s3", "S3", "cylinder"), ("https", "WebDAV", "network")
 ]
+
+private let moreProviders = [
+    ("File servers", [
+        ("ftp", "FTP"), ("ftps", "FTPS · explicit"), ("ftpsi", "FTPS · implicit"),
+        ("http", "WebDAV · HTTP")
+    ]),
+    ("Cloud drives", [
+        ("box", "Box"), ("dropbox", "Dropbox"), ("gdrive", "Google Drive"),
+        ("onedrive", "OneDrive"), ("business", "OneDrive for Business")
+    ]),
+    ("Object storage", [
+        ("azure", "Azure Blob"), ("b2", "Backblaze B2"), ("r2", "Cloudflare R2"),
+        ("spaces", "DigitalOcean Spaces"), ("dreamobjects", "DreamObjects"), ("minio", "MinIO"),
+        ("swift", "OpenStack Swift"), ("rackspace", "Rackspace Cloud Files"),
+        ("rustfs", "RustFS"), ("wasabi", "Wasabi")
+    ])
+]
+
+private struct ProviderPicker: View {
+    @Binding var kind: String
+
+    var body: some View {
+        let selected = moreProviders.flatMap { $0.1 }.first { $0.0 == kind }
+        HStack(spacing: 8) {
+            ForEach(quickProviders, id: \.0) { key, label, icon in
+                Button { kind = key } label: {
+                    Label(label, systemImage: icon).fixedSize().frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(kind == key ? red : .gray.opacity(0.25))
+                .accessibilityAddTraits(kind == key ? .isSelected : [])
+                .help(key == "s3" ? "Amazon S3" : key == "https" ? "WebDAV over HTTPS" : label)
+            }
+            Menu(selected?.1 ?? "More") {
+                ForEach(moreProviders, id: \.0) { group, providers in
+                    Section(group) {
+                        ForEach(providers, id: \.0) { key, label in
+                            Button { kind = key } label: {
+                                if kind == key { Label(label, systemImage: "checkmark") }
+                                else { Text(label) }
+                            }
+                        }
+                    }
+                }
+            }
+            .fixedSize()
+            .tint(selected == nil ? .primary : red)
+        }
+        .controlSize(.large)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Provider")
+    }
+}
 
 struct ConnectionForm: View {
     @ObservedObject var desk: Desk
@@ -66,10 +112,9 @@ struct ConnectionForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New connection").font(.title2.bold())
+            ProviderPicker(kind: $kind)
+                .onChange(of: kind) { error = ""; host = "" }
             Form {
-                Picker("Provider", selection: $kind) {
-                    ForEach(providers, id: \.0) { key, label in Text(label).tag(key) }
-                }.onChange(of: kind) { error = ""; host = "" }
                 TextField(drive ? "Account label" : storage ? "Bucket or container" : "Host", text: $host,
                           prompt: Text(drive ? "work" : storage ? "photos/folder" : "server:port/folder"))
                 if !storage {
