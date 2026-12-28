@@ -143,6 +143,7 @@ pub fn main() -> u8 {
             if request.options.password && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 request.options.socket = socket
                 request.options.askpass = askpass_path()?
+                request.options.prompt_env = prompt_environment()
             }
             if request.remote.starts_with("ftp://") || request.remote.starts_with("http://") {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")

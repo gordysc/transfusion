@@ -2,12 +2,18 @@
 
 ## Building
 
-Tested on macOS with Blood 0.0.25 and OpenSSH 10.6. The first build fetches
-Blood’s pinned UI packages.
+Use Blood 0.0.25 and the [platform prerequisites](../README.md#quick-start).
+The first build fetches Blood’s pinned UI packages.
 
-- `make app/open` builds `Transfusion.app`, signs it locally and launches it.
+- On Omarchy, use `make app/build` and `make test/unit`. Direct `blood build`
+  and `blood test` commands can compile a renderer stub when wgpu-native is
+  missing. The Make targets verify the wgpu-native v29.0.1.1 archive by SHA-256
+  and use Bubblewrap to expose its headers and library to Blood for that
+  command only. Keep `.dev/wgpu-29.0.1.1`, `linux/askpass` and the Python
+  helpers in `macos/` beside the executable. The Swift workspace is macOS-only.
+- On macOS, `make app/open` builds `Transfusion.app`, signs it locally and launches it.
   You can move a copy to Applications.
-- `./transfusion` also opens the GUI after a build. Keep `macos/askpass`
+- On macOS, `./transfusion` also opens the GUI after a build. Keep `macos/askpass`
   and `assets/icon.png` alongside the source when running it. The app bundle
   includes its own copies.
 - The Make targets run `blood pkg fetch` to verify the packages in
@@ -22,7 +28,7 @@ Run `make` for all targets or `make test/help` for one section.
 | --- | --- |
 | `make app/run` | Build and launch the desktop window |
 | `make app/bundle` | Build a locally signed macOS application |
-| `make app/open` | Build and launch the app bundle |
+| `make app/open` | Build and launch the optimized desktop app |
 | `make app/release` | Build an optimized binary |
 | `make check/all` | Check types, lint, run unit tests, build and test SFTP |
 | `make test/unit` | Run the Blood tests |
@@ -44,7 +50,7 @@ In `storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
 and passes it the address without the scheme and the operation. The layer
 handles provider-specific paths, credentials, streaming and errors.
 
-The SFTP adapter uses the macOS OpenSSH tools. The S3 adapter uses AWS CLI v2
+The SFTP adapter uses the system OpenSSH tools. The S3 adapter uses AWS CLI v2
 for credentials, request signing and file transfers. Each adapter only needs
 its own tools.
 

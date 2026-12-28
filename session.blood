@@ -10,7 +10,8 @@ priv fn session_directory() -> str needs { std.sys.Process } fails { std.sys.IoE
 
 priv fn askpass_path() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
-    let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/askpass" } else { "$dir/macos/askpass" }
+    let helper = if std.os.linux() { "$dir/linux/askpass" }
+        else if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/askpass" } else { "$dir/macos/askpass" }
     if std.sys.Fs.exists(helper)? { helper } else { "" }
 }
 
@@ -29,6 +30,17 @@ priv fn remove_session_directory(directory: str) needs { std.sys.Process } {
     let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
 }
 
+// ssh runs with a minimal environment. Zenity needs access to the desktop session.
+priv fn prompt_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    if std.os.linux() {
+        for name in ["HOME", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY", "LANG"] {
+            if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+        }
+    }
+    env
+}
+
 // sftp forces ControlMaster=no. Establish the authenticated transport with ssh
 // first, then reuse its private control socket for each batch operation.
 priv fn ensure_session(options: SftpOptions, server: Endpoint, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, TransferError } {
@@ -37,7 +49,11 @@ priv fn ensure_session(options: SftpOptions, server: Endpoint, args: Vec<str>) n
     if std.sys.Process.run_status(check)?.status == (std.sys.Exit.Code { code: 0 }) { return }
 
     let login = std.sys.command("/usr/bin/ssh")
-    login.env = .Some(["PATH=/usr/bin:/bin", "SSH_ASKPASS=${options.askpass}", "SSH_ASKPASS_REQUIRE=force"])
+    let env = options.prompt_env.clone()
+    env.push("PATH=/usr/bin:/bin")
+    env.push("SSH_ASKPASS=${options.askpass}")
+    env.push("SSH_ASKPASS_REQUIRE=force")
+    login.env = .Some(move env)
     login.args = args.clone()
     for flag in ["-MNf", "-oBatchMode=no", "-oControlPersist=300", "-oClearAllForwardings=yes",
                  "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"] {

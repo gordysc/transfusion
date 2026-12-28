@@ -92,6 +92,7 @@ priv struct SftpOptions {
     password: bool = false,
     // GUI-only configuration. The secret travels directly from askpass to ssh.
     askpass: str = "",
+    prompt_env: Vec<str> = [],
     socket: str = "",
     identity: str = "",
     known_hosts: str = "",

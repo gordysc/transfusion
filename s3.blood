@@ -83,7 +83,7 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
     args.push("--output=json")
     cmd.args = move args
     let result = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail TransferError { message: "Cannot launch aws. Install AWS CLI v2 (brew install awscli)." },
+        std.sys.IoError { .. } => fail TransferError { message: "Cannot launch aws. Install AWS CLI v2." },
     }
     if result.status != (std.sys.Exit.Code { code: 0 }) {
         let error = result.stderr.trim()

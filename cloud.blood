@@ -31,7 +31,7 @@ priv fn cloud_run(program: str, move args: Vec<str>) -> str needs { std.sys.Proc
     args.push("--low-level-retries=2")
     cmd.args = move args
     let result = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail TransferError { message: "Install rclone with brew install rclone." },
+        std.sys.IoError { .. } => fail TransferError { message: "Install rclone and make sure it is on PATH." },
     }
     if result.status != (std.sys.Exit.Code { code: 0 }) {
         // Remote diagnostics may contain SAS query parameters or temporary URLs.

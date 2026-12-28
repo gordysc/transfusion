@@ -18,6 +18,11 @@ priv fn strong(mut v: ui.View<Event>, text: str, size: f32) {
 }
 
 priv fn icon(mut v: ui.View<Event>, name: str, size: f32, color: ui.Color) {
+    if std.os.linux() {
+        // Wide Nerd Font glyphs extend beyond one monospace cell.
+        text_line(mut v, "${omarchy_icon(name)} ", size, ui.FACE_MONO, color)
+        return
+    }
     v.system_symbol("icon-$name", name, size + 3.0, size, 1, .Color { color })
 }
 
@@ -69,9 +74,9 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
     let plain = s.scheme == "ftp" || s.scheme == "http"
     let bar = paint(mut v, ground())
     let width = v.width()
-    v.row("header", ui.Box { style: bar, gap: 8.0, align: .Center, pad: ui.Insets { left: if width < 620.0 { 16.0 } else { 86.0 }, top: if width < 620.0 { 30.0 } else { 16.0 }, bottom: 16.0, right: 22.0 } }) { mut v =>
+    v.row("header", ui.Box { style: bar, gap: 8.0, align: .Center, pad: ui.Insets { left: if std.os.linux() || width < 620.0 { 16.0 } else { 86.0 }, top: if std.os.macos() && width < 620.0 { 30.0 } else { 16.0 }, bottom: 16.0, right: 22.0 } }) { mut v =>
         wordmark(mut v)
-        if width >= 780.0 || !online { button(mut v, "workspace", "Workspace", .Workspace, false) }
+        if std.os.macos() && (width >= 780.0 || !online) { button(mut v, "workspace", "Workspace", .Workspace, false) }
         space(mut v)
         if online {
             icon(mut v, if plain { "lock.open" } else { "lock.fill" }, 13.0, accent())
@@ -111,7 +116,7 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
             text_line(mut v, hint, 13.0, ui.FACE_MONO, if d.over { highlight() } else { ink() })
         } else if s.editing_path {
             let field = field_style(mut v)
-            strong(mut v, if s.path_remote { "Remote" } else { "This Mac" }, 13.0)
+            strong(mut v, if s.path_remote { "Remote" } else { local_title() }, 13.0)
             v.field("name", "Enter a path starting with / or ~", s.path_input, field) { move value => Event.PathInput { value } }
             if s.error {
                 let reason = fit(mut v, s.status, width - 375.0, 13.0)
@@ -186,7 +191,7 @@ priv fn draw(s: Desktop, mut v: ui.View<Event>) {
             let tabs = paint(mut v, panel())
             v.row("tabs", ui.Box { style: tabs, gap: 10.0, pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
                 if !idle(s) { v.describe(ui.DISABLED, "") }
-                if s.local_tab { strong(mut v, "This Mac", 14.0) } else { action(mut v, "local", "This Mac", .Tab) }
+                if s.local_tab { strong(mut v, local_title(), 14.0) } else { action(mut v, "local", local_title(), .Tab) }
                 if s.local_tab { action(mut v, "remote", if online { "Remote server" } else { "Connect" }, .Tab) }
                 else { strong(mut v, if online { "Remote server" } else { "Connect" }, 14.0) }
             }

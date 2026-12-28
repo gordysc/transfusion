@@ -206,7 +206,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
         return
     }
     if job.drive_auth == "signout" {
-        s.status = "Signed out on this Mac"
+        s.status = "Signed out locally"
         return
     }
     match job.operation {
@@ -522,7 +522,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     let directory = session_directory() ?? ""
     defer remove_session_directory(directory)
     let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
-    let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "" }
+    let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
     let model = Desktop { local: initial, options, home, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
@@ -568,7 +568,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         else { cmds.after(std.time.millis(90), .Poll); return }
                     } else {
                         if s.drag.is_some() && !(event is .Dragging { .. }) && !(event is .EndDrag) && !(event is .Drop { .. }) && !(event is .Press { .. }) { return }
-                        if event is .Workspace {
+                        if event is .Workspace && std.os.macos() {
                             let dir = std.path.parent(executable) ?? "."
                             let cmd = std.sys.command("/usr/bin/open")
                             cmd.args = ["$dir/Workspace.app", "--args", "--folders", s.local.path.clone()]
@@ -603,12 +603,15 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if s.editing_path && !(event is .PathInput) && !(event is .Go) && !(event is .Cancel) { return }
                         if s.editing_file.is_some() && !(event is .FileValue { .. }) && !(event is .ApplyFile) && !(event is .Cancel) { return }
                         if event is .Reveal {
-                            let cmd = std.sys.command("/usr/bin/open")
-                            cmd.args = ["-R"]
-                            for i in s.local.selected { cmd.args.push(child_path(s.local.path, s.local.items[i].name)) }
-                            if s.local.selected.is_empty() { cmd.args = [s.local.path.clone()] }
+                            let cmd = std.sys.command(if std.os.linux() { "/usr/bin/xdg-open" } else { "/usr/bin/open" })
+                            if std.os.linux() || s.local.selected.is_empty() {
+                                cmd.args = [s.local.path.clone()]
+                            } else {
+                                cmd.args = ["-R"]
+                                for i in s.local.selected { cmd.args.push(child_path(s.local.path, s.local.items[i].name)) }
+                            }
                             let result = std.sys.Process.run_status(cmd)?
-                            if result.status != (std.sys.Exit.Code { code: 0 }) { s.error = true; s.status = "Could not reveal selection in Finder." }
+                            if result.status != (std.sys.Exit.Code { code: 0 }) { s.error = true; s.status = "Could not open the local folder." }
                             return
                         }
                         if event is .LocalFolder {

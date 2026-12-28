@@ -1,5 +1,8 @@
 namespace transfusion
 
+priv fn local_title() -> str { if std.os.linux() { "This PC" } else { "This Mac" } }
+priv fn reveal_title() -> str { if std.os.linux() { "Files" } else { "Finder" } }
+
 priv fn breadcrumbs(p: Pane, remote: bool, home: str, mut v: ui.View<Event>) {
     let bar = v.style(ui.Style { bg: .Some(panel()), radius: 3.0, clip_children: true })
     let root = if remote { p.path[0..remote_start(p.path)].clone() } else { "" }
@@ -78,7 +81,7 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
                 icon(mut v, if p.query.is_empty() { "folder" } else { "magnifyingglass" }, 32.0, muted())
                 strong(mut v, if p.query.is_empty() { "No visible files" } else { "No matching files" }, 15.0)
-                if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
+                if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
             if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
             }
         }
@@ -100,7 +103,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let bg = paint(mut v, if over { tint() } else { ground() })
     let width = v.width()
     let short = width < 940.0 || v.height() < 680.0
-    let title = if remote && s.use_s3 { if s.shortcut || s.aws_options.provider.is_empty() { "S3 bucket" } else { provider_title(s.aws_options.provider) } } else if remote { "Remote server" } else { "This Mac" }
+    let title = if remote && s.use_s3 { if s.shortcut || s.aws_options.provider.is_empty() { "S3 bucket" } else { provider_title(s.aws_options.provider) } } else if remote { "Remote server" } else { local_title() }
     let count = p.selected.len()
     let online = !s.remote.path.is_empty()
     let ready = online && count > 0 && idle(s)
@@ -131,7 +134,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             if !remote {
                 hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
             }
-            if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
+            if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
             if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
             action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
         }
