@@ -38,7 +38,21 @@ func smokeTest() throws {
         precondition(location.address == scheme + "://dev@server/files" && location.flags == ["--password"])
     }
     let sshRecord = #"{"host":"server:2222","username":"dev","password_mode":true,"identity":"","known_hosts":"trusted"}"#
-    let login = try JSONDecoder().decode(Saved.self, from: Data(sshRecord.utf8)).place()
+    let sshServer = try JSONDecoder().decode(Saved.self, from: Data(sshRecord.utf8))
+    let login = try sshServer.place()
+    var draft = ConnectionDraft(restored)
+    draft.name = "  Archive  "
+    draft.host = "files/new"
+    let edited = try draft.updating(restored, in: [sshServer, restored])
+    let updatedPlace = try edited[1].place()
+    precondition(edited.count == 2 && edited[0] == sshServer && edited[1].label == "Archive")
+    precondition(updatedPlace.address == "swift://files/new" && updatedPlace.flags == saved.flags)
+    precondition((try? draft.updating(sshServer, in: edited)) == nil)
+    precondition((try? draft.updating(restored, in: edited)) == nil)
+    draft.name = " "
+    precondition(draft.server.label == "swift · files/new · team")
+    let sshDraft = try ConnectionDraft(sshServer).server.place()
+    precondition(sshDraft.passwordAccount == login.passwordAccount && sshDraft.flags == login.flags)
     let account = login.passwordAccount
     precondition(account != nil)
     var other = login

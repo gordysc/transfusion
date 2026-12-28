@@ -286,3 +286,60 @@ test "drag selected files, retry only the unfinished upload and check for partia
         assert s.receipts[2].outcome == "Skipped" && !can_resume(s)
     }
 }
+
+test "edit replaces only the selected server without connecting and cancel discards changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-edit")?
+        defer tmp.close_quiet()
+        let s = Desktop { home: tmp.path().clone(), host: "first", options: SftpOptions { identity: "team-key" } }
+        act(mut s, .Save)?
+        act(mut s, .Host { value: "second" })?
+        act(mut s, .Save)?
+        let before = s.servers.clone()
+        act(mut s, .EditServer { index: 0 })?
+        assert s.host == "first" && s.pending.is_none()
+        act(mut s, .Host { value: "second" })?
+        act(mut s, .UpdateServer)?
+        assert s.error && s.editing_server.is_some()
+        act(mut s, .Host { value: "bad:port" })?
+        act(mut s, .UpdateServer)?
+        assert s.error && s.editing_server.is_some()
+        act(mut s, .Cancel)?
+        assert s.editing_server.is_none() && s.servers == before && load_servers(tmp.path())? == before
+        act(mut s, .EditServer { index: 0 })?
+        act(mut s, .ServerName { value: "  Archive  " })?
+        act(mut s, .Host { value: "archive:2222" })?
+        act(mut s, .UpdateServer)?
+        let saved = load_servers(tmp.path())?
+        assert !s.error && s.pending.is_none() && s.editing_server.is_none()
+        assert saved == s.servers && saved.len() == 2 && saved[1] == before[1]
+        assert saved[0].name == "Archive" && saved[0].host == "archive:2222" && saved[0].identity == "team-key"
+        act(mut s, .EditServer { index: 0 })?
+        act(mut s, .ServerName { value: "" })?
+        act(mut s, .UpdateServer)?
+        assert server_label(s.servers[0]) == "archive:2222"
+    }
+}
+
+test "edit validates storage endpoints and preserves classic and storage settings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-storage-edit")?
+        defer tmp.close_quiet()
+        let s = Desktop { home: tmp.path().clone(), use_s3: true, bucket: "work/files", aws_options: S3Options { profile: "team" } }
+        act(mut s, .Save)?
+        act(mut s, .EditServer { index: 0 })?
+        act(mut s, .EndpointUrl { value: "https://user:pass@host" })?
+        act(mut s, .UpdateServer)?
+        assert s.error && load_servers(s.home)?[0].endpoint_url.is_empty()
+        act(mut s, .EndpointUrl { value: "https://storage" })?
+        act(mut s, .UpdateServer)?
+        assert !s.error && s.pending.is_none() && s.servers[0].profile == "team"
+        act(mut s, .EditServer { index: 0 })?
+        act(mut s, .Classic { scheme: "https" })?
+        act(mut s, .Host { value: "files.example.com/docs" })?
+        act(mut s, .UpdateServer)?
+        let saved = load_servers(s.home)?
+        assert !s.error && s.pending.is_none() && saved.len() == 1
+        assert saved[0].scheme == "https" && saved[0].host == "files.example.com/docs" && saved[0].profile.is_empty()
+    }
+}

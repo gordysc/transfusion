@@ -123,7 +123,15 @@ See the [roadmap](../ROADMAP.md) for upcoming work.
 Enter an optional **Server name** in the connection form, or leave it blank
 to use a label based on the connection details. Click **Save server** before
 connecting on macOS or after connecting on Omarchy. Click the saved entry on the
-connection screen to reconnect or **Remove** to forget it. Transfusion saves
+connection screen to reconnect or **Remove** to forget it.
+
+Click the pencil on macOS or **Edit** on Omarchy to change a saved server’s
+name or connection details. **Save changes** updates the entry without
+connecting. Clear the name to restore the automatic label. Changing a
+password-based entry, including renaming it, clears its remembered password.
+You can save the password again the next time you connect.
+
+Transfusion saves
 connection details, including SSH file paths or AWS profile names, in
 `~/.local/share/transfusion/servers.json` on Omarchy or
 `~/Library/Application Support/Transfusion/servers.json` on macOS. Passwords and

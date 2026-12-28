@@ -188,9 +188,9 @@ priv fn draw_frame(s: Desktop, mut v: ui.View<Event>) {
     }
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .Reveal)
     if s.editing_path { v.key(.Enter, ui.Mods {}, .Go) }
-    if s.confirm.is_some() || s.creating || s.editing_path { v.key(.Escape, ui.Mods {}, .Cancel) }
+    if s.confirm.is_some() || s.creating || s.editing_path || s.editing_server.is_some() { v.key(.Escape, ui.Mods {}, .Cancel) }
     if s.creating { v.key(.Enter, ui.Mods {}, .Create) }
-    if !online { v.key(.Enter, ui.Mods { cmd: true }, .Connect) }
+    if !online { v.key(.Enter, ui.Mods { cmd: true }, if s.editing_server.is_some() { .UpdateServer } else { .Connect }) }
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .LocalFolder)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, if online && !(narrow && s.local_tab) { .NewFolder } else { .NewLocal })
     v.key(.Char { ch: '.' }, ui.Mods { cmd: true, shift: true }, .Hidden)

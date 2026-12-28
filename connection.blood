@@ -33,6 +33,7 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
     let shortcut = v.style(ui.Style { bg: .Some(ground()), hover_bg: .Some(tint()), radius: 3.0,
         border: .Some(rule()), border_w: 1.0 })
     let badge = v.style(ui.Style { bg: .Some(tint()), radius: 3.0 })
+    let editing = s.editing_server.is_some()
     let waiting = s.pending.is_some()
     let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
     let compact = v.height() < 680.0 || v.width() < 780.0
@@ -41,7 +42,7 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
         if !idle(s) { v.describe(ui.DISABLED, "") }
         v.scroll("details", ui.Box { h: .Fill }) { mut v =>
             v.col("form", ui.Box { gap: if compact { 10.0 } else { 16.0 } }) { mut v =>
-                strong(mut v, "Connect to a server", 24.0)
+                strong(mut v, if editing { "Edit saved server" } else { "Connect to a server" }, 24.0)
                 v.row("provider", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
                     auth_choice(mut v, "SFTP", "server.rack", !s.use_s3 && s.scheme.is_empty(), .Provider { s3: false })
                     auth_choice(mut v, "Storage", "externaldrive.fill", s.use_s3, .Provider { s3: true })
@@ -63,7 +64,7 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         strong(mut v, "Unencrypted · passwords and files are exposed", 13.0)
                     }
                 }
-                if !s.settings && !s.servers.is_empty() {
+                if !editing && !s.settings && !s.servers.is_empty() {
                     strong(mut v, "Saved servers", 13.0)
                     for i in 0..s.servers.len() {
                         let index = s.servers.len() - i - 1
@@ -72,16 +73,17 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                             v.row("open", ui.Box { style: shortcut, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
                                 if !waiting { v.on_click(.Reconnect { index }) }
                                 icon(mut v, if item.s3 { "externaldrive.fill" } else if item.scheme == "ftp" || item.scheme == "http" { "lock.open" } else if item.password_mode { "lock.fill" } else { "key.fill" }, 14.0, accent())
-                                let label = fit(mut v, server_label(item), width - padding * 2.0 - 150.0, 13.0)
+                                let label = fit(mut v, server_label(item), width - padding * 2.0 - 195.0, 13.0)
                                 text_line(mut v, label, 13.0, ui.FACE_MONO, ink())
                                 space(mut v)
                                 icon(mut v, "arrow.right", 14.0, accent())
                             }
+                            action(mut v, "edit", "Edit", .EditServer { index })
                             action(mut v, "remove", "Remove", .Forget { index })
                         }
                     }
                 }
-                if s.scheme.is_empty() && !s.settings && (if s.use_s3 { s.aws_options.provider.is_empty() && !s.rustfs.is_empty() } else { !s.dev.host.is_empty() }) {
+                if !editing && s.scheme.is_empty() && !s.settings && (if s.use_s3 { s.aws_options.provider.is_empty() && !s.rustfs.is_empty() } else { !s.dev.host.is_empty() }) {
                     v.row("dev", ui.Box { gap: 12.0, style: shortcut, align: .Center, pad: ui.Insets.xy(14.0, 13.0) }) { mut v =>
                         if !waiting { v.on_click(if s.use_s3 { .RustDev } else { .Dev }) }
                         v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 8.0), style: badge }) { mut v =>
@@ -121,12 +123,14 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                     if drive_scheme(chosen) {
                         strong(mut v, "Account label or starting folder", 13.0)
                         v.field("drive-label", "work or work/Reports", s.bucket, field) { move value => Event.Bucket { value } }
-                        caption(mut v, "Choose a local label, then sign in using your browser.")
-                        v.row("drive-actions", ui.Box { gap: 10.0 }) { mut v =>
-                            action(mut v, "signin", "Sign in", .DriveAuth { action: "signin" })
-                            action(mut v, "signout", "Sign out locally", .DriveAuth { action: "signout" })
+                        if !editing {
+                            caption(mut v, "Choose a local label, then sign in using your browser.")
+                            v.row("drive-actions", ui.Box { gap: 10.0 }) { mut v =>
+                                action(mut v, "signin", "Sign in", .DriveAuth { action: "signin" })
+                                action(mut v, "signout", "Sign out locally", .DriveAuth { action: "signout" })
+                            }
+                            caption(mut v, "Connect reopens a signed-in account.")
                         }
-                        caption(mut v, "Connect reopens a signed-in account.")
                     } else {
                         v.col("bucket", ui.Box { gap: 6.0 }) { mut v =>
                             strong(mut v, if cloud { "Container or prefix" } else { "Bucket or S3 path" }, 13.0)
@@ -219,10 +223,16 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                 }
             }
         }
+        if s.editing_server is .Some(index) {
+            if s.servers[index].password_mode && s.servers[index] != favorite(s) {
+                caption(mut v, "Saving changes clears the remembered password.")
+            }
+            action(mut v, "cancel-edit", "Cancel", .Cancel)
+        }
         v.row("connect", ui.Box { style: go, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
-            if !waiting { v.on_click(.Connect) }
-            text_line(mut v, if waiting { "Connecting…" } else { "Connect" }, 15.0, ui.FACE_SEMIBOLD, ground())
-            if !waiting { icon(mut v, "arrow.right", 14.0, ground()) }
+            if !waiting { v.on_click(if editing { .UpdateServer } else { .Connect }) }
+            text_line(mut v, if editing { "Save changes" } else if waiting { "Connecting…" } else { "Connect" }, 15.0, ui.FACE_SEMIBOLD, ground())
+            if !editing && !waiting { icon(mut v, "arrow.right", 14.0, ground()) }
         }
     }
 }
