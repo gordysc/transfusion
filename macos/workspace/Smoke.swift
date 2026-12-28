@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 
 func smokeTest() throws {
@@ -175,12 +174,14 @@ func smokeTest() throws {
         .write(to: dir.appendingPathComponent("queue.json"))
     let resumed = try QueueModel(dir)
     var samples = [TransferProgress]()
-    let subscription = resumed.$progress.compactMap { $0[largeCopy.id] }.sink { samples.append($0) }
+    resumed.onProgressSample = { id, sample in
+        if id == largeCopy.id { samples.append(sample) }
+    }
     resumed.resume()
     let timeout = Date().addingTimeInterval(10)
     while resumed.running, Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-    subscription.cancel()
-    guard !resumed.running, resumed.progress.isEmpty, resumed.labels[largeCopy.id] == "Done",
+    resumed.onProgressSample = nil
+    guard !resumed.running, !resumed.hasActiveProgress, resumed.label(for: largeCopy.id) == "Done",
           try Data(contentsOf: output.url) == payload,
           var sample = samples.first(where: { $0.bytes != nil }), sample.bytes == chunk,
           samples.contains(where: { $0.bytes == payload.count })
@@ -362,6 +363,149 @@ func smokeTest() throws {
     var s3Sync = Plan(title: "Sync", sync: true)
     try s3Sync.compare(a, fakeS3, items: localItems, existing: [s3SameItem])
     precondition(s3Sync.changes.isEmpty)
+
+    // Regression: cached sorting, filtering, precomputed Item fields, and listIdentity on PaneModel
+    do {
+        let pane = PaneModel()
+        let rawItems = [
+            Item(name: "file10.txt", folder: false, size: "200", mode: "644"),
+            Item(name: ".secret", folder: false, size: "50", mode: "600"),
+            Item(name: "file2.txt", folder: false, size: "200", mode: "644"),
+            Item(name: "alpha", folder: true, size: "0"),
+            Item(name: "zeta", folder: true, size: "0"),
+            Item(name: "small.txt", folder: false, size: "10", mode: "755"),
+            Item(name: "big.txt", folder: false, size: "5000", mode: "600"),
+        ]
+        let prepared = Item.prepare(rawItems, alreadySorted: false, formatSizes: true)
+        precondition(prepared.allSatisfy { $0.nameOrder >= 0 })
+        precondition(prepared.first(where: { $0.name == "big.txt" })?.sizeInt == 5000)
+        precondition(prepared.first(where: { $0.name == "big.txt" })?.formattedSize ==
+            ByteCountFormatter.string(fromByteCount: 5000, countStyle: .file))
+        pane.entries = prepared
+        // Default: hidden excluded, folders first, natural name asc
+        precondition(pane.visible.map(\.name) == ["alpha", "zeta", "big.txt", "file2.txt", "file10.txt", "small.txt"])
+        let idNameAsc = pane.listIdentity
+        // Name descending: folders still first, reversed within folders and files
+        pane.toggleSort(bySize: false)
+        precondition(pane.visible.map(\.name) == ["zeta", "alpha", "small.txt", "file10.txt", "file2.txt", "big.txt"])
+        precondition(pane.listIdentity != idNameAsc)
+        // Size ascending: folders first, then files by size asc with natural name tie-break
+        pane.toggleSort(bySize: true)
+        precondition(pane.visible.map(\.name) == ["alpha", "zeta", "small.txt", "file2.txt", "file10.txt", "big.txt"])
+        let idSizeAsc = pane.listIdentity
+        // Size descending: folders first (desc name), then files by size desc with desc name tie-break
+        pane.toggleSort(bySize: true)
+        precondition(pane.visible.map(\.name) == ["zeta", "alpha", "big.txt", "file10.txt", "file2.txt", "small.txt"])
+        precondition(pane.listIdentity != idSizeAsc)
+        // Show hidden & filter
+        pane.showHidden = true
+        precondition(pane.visible.contains { $0.name == ".secret" })
+        pane.query = "file"
+        precondition(pane.visible.map(\.name) == ["file10.txt", "file2.txt"])
+        // Indexed lookup helpers
+        precondition(pane.item(for: "Fbig.txt")?.name == "big.txt")
+        precondition(pane.hasEditable(in: ["Dalpha", "Fbig.txt"]))
+        precondition(!pane.hasEditable(in: ["Dalpha"]))
+    }
+
+    // Regression: PermissionSummary bitmask equivalence against reference octal formatting
+    do {
+        let modes = ["000", "400", "600", "640", "644", "750", "755", "777", "123", "504"]
+        let items = modes.enumerated().map { idx, m in
+            Item(name: "f\(idx)", folder: false, size: "10", mode: m)
+        }
+        let targets = items.map(PermissionTarget.init)
+        func refProposed(_ item: Item, mode: String, changes: [Int: Bool]) -> String {
+            var bits = Int(mode.isEmpty ? item.mode ?? "" : mode, radix: 8) ?? 0
+            for (mask, enabled) in changes { bits = enabled ? bits | mask : bits & ~mask }
+            return String(format: "%03o", bits)
+        }
+        let cases: [(String, [Int: Bool])] = [
+            ("", [:]),
+            ("", [0o400: true, 0o002: false]),
+            ("", [0o100: true, 0o040: false, 0o001: true]),
+            ("750", [:]),
+            ("644", [0o111: true, 0o004: false]),
+            ("999", [0o400: true]),
+        ]
+        for (mode, changes) in cases {
+            let summary = PermissionSummary.compute(targets: targets, mode: mode, changes: changes)
+            let refUpdates = items.filter { refProposed($0, mode: mode, changes: changes) != $0.mode }.count
+            precondition(summary.updateCount == refUpdates)
+            for row in 0..<3 {
+                for col in 0..<3 {
+                    let mask = 1 << (8 - row * 3 - col)
+                    let refCount = items.filter { (Int(refProposed($0, mode: mode, changes: changes), radix: 8) ?? 0) & mask != 0 }.count
+                    precondition(summary.bitCount(row: row, column: col) == refCount)
+                }
+            }
+            for target in targets {
+                let bits = ((summary.overrideBits ?? target.baseBits) | summary.setMask) & ~summary.clearMask
+                precondition(formatOctal3(bits) == refProposed(target.item, mode: mode, changes: changes))
+            }
+        }
+    }
+
+    // Regression: Desk.scan() fast-path avoids redundant SHA-256 when unchanged and detects edits
+    do {
+        let scanQueue = try QueueModel(root.appendingPathComponent("scan-queue"))
+        let scanDesk = Desk(queue: scanQueue)
+        // Idle scan with empty edits is a no-op
+        scanDesk.scan()
+        precondition(scanDesk.scanHashCount == 0 && scanDesk.changed.isEmpty)
+
+        var edit = Edit(source: try local.child("edited.txt"), baseline: "b", saved: "")
+        try privateFolder(edit.url.deletingLastPathComponent())
+        defer { try? fm.removeItem(at: edit.url.deletingLastPathComponent()) }
+        try Data("original-content".utf8).write(to: edit.url)
+        edit.saved = try digest(edit.url)
+        scanDesk.edits = [edit]
+
+        func runScanAndWait() {
+            scanDesk.scan()
+            let end = Date().addingTimeInterval(2)
+            while Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                if scanDesk.scanHashCount > 0 { break }
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+
+        // First scan hashes once and caches FileStamp
+        runScanAndWait()
+        precondition(scanDesk.changed.isEmpty && scanDesk.scanHashCount == 1)
+        // Subsequent idle scans skip SHA-256 completely
+        for _ in 0..<3 {
+            scanDesk.scan()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        precondition(scanDesk.changed.isEmpty && scanDesk.scanHashCount == 1)
+
+        // Modifying the file changes size/mtime -> triggers hash and detects change
+        try Data("modified-content-longer".utf8).write(to: edit.url)
+        let prevHashes = scanDesk.scanHashCount
+        scanDesk.scan()
+        let changeDeadline = Date().addingTimeInterval(2)
+        while scanDesk.scanHashCount == prevHashes, Date() < changeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(scanDesk.changed == [edit.id] && scanDesk.scanHashCount == 2)
+
+        // Another scan without further changes reuses cached "changed" result without re-hashing
+        scanDesk.scan()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        precondition(scanDesk.changed == [edit.id] && scanDesk.scanHashCount == 2)
+
+        // Reverting via atomic replacement changes inode/size -> triggers hash and clears changed
+        try Data("original-content".utf8).write(to: edit.url, options: .atomic)
+        let prevHashes2 = scanDesk.scanHashCount
+        scanDesk.scan()
+        let revertDeadline = Date().addingTimeInterval(2)
+        while scanDesk.scanHashCount == prevHashes2, Date() < revertDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(scanDesk.changed.isEmpty && scanDesk.scanHashCount == 3)
+    }
 
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()

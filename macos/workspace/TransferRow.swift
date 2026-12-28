@@ -41,12 +41,12 @@ struct TransferProgress {
 }
 
 struct TransferRow: View {
-    let change: Change
-    let progress: TransferProgress?
-    let status: String
+    let row: TransferRowState
+    let queue: QueueModel
 
     var body: some View {
-        if let progress {
+        let change = row.change
+        if let progress = row.progress {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(change.target.leaf).fontWeight(.medium).layoutPriority(1)
@@ -81,7 +81,7 @@ struct TransferRow: View {
                 Text(change.step.rawValue)
                 Text(change.target.address).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(status).foregroundStyle(.secondary)
+                Text(row.label ?? (queue.paused ? "Paused" : "Waiting")).foregroundStyle(.secondary)
             }
         }
     }
