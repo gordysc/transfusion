@@ -10,7 +10,7 @@ endef
 
 # $(call print_targets,<prefix>): print matching ## descriptions with target names in cyan
 define print_targets
-	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|test/workspace):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
+	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|app/install|test/workspace):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
 endef
 
 # ==================================================================================== #
@@ -101,6 +101,15 @@ ifndef WGPU
 .PHONY: app/bundle
 app/bundle: app/release
 	sh macos/bundle.sh
+
+INSTALL_DIR ?= /Applications
+
+## app/install: build and install Transfusion.app on macOS (INSTALL_DIR defaults to /Applications)
+.PHONY: app/install
+app/install: app/bundle
+	mkdir -p "$(INSTALL_DIR)"
+	test ! -L "$(INSTALL_DIR)/Transfusion.app"
+	rsync -a --checksum --delete ./Transfusion.app/ "$(INSTALL_DIR)/Transfusion.app/"
 endif
 
 ## app/open: build and open Transfusion

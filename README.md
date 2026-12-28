@@ -26,6 +26,9 @@ On **macOS**, install the Xcode command line tools, then run
 make app/open
 ```
 
+To install or update `/Applications/Transfusion.app`, run `make app/install`.
+For a per-user install, run `make app/install INSTALL_DIR="$HOME/Applications"`.
+
 To try it with a sample server, start Docker with Compose and run
 `make sftp/open` for SFTP. For S3, install AWS CLI v2 and run
 `make rustfs/open`. Both open a connected window.
