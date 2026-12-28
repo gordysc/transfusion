@@ -2,7 +2,7 @@ import Foundation
 
 enum Step: String,
     Codable
-{ case mkdir = "New folder", copy = "Copy", replace = "Replace", delete = "Delete",
+{ case mkdir = "New folder", copy = "Copy", replace = "Replace", move = "Move", delete = "Delete",
        rmdir = "Remove folder",
        conflict = "Conflict", keep = "Unmatched"
 }
@@ -20,8 +20,9 @@ struct Change: Identifiable, Codable {
     var verifiedCopy: String?
     var destructive: Bool { step == .delete || step == .rmdir }
     var direct: Bool {
-        guard let source
-        else { return false }; return !source.local && source.sameStore(target) && (source.s3 || before == nil)
+        guard let source else { return false }
+        if step == .move { return true }
+        return !source.local && source.sameStore(target) && (source.s3 || before == nil)
     }
 
     var relay: Bool { guard let source else { return false }; return !source.local && !target.local && !direct }
@@ -46,18 +47,21 @@ struct Plan: Identifiable {
         }
     }
 
-    mutating func remove(_ p: Place, folder: Bool, extra: Bool = false) throws {
+    mutating func remove(_ p: Place, folder: Bool, version: String? = nil, extra: Bool = false) throws {
         if folder {
             for entry in try p.list() {
                 guard !entry.link else { throw Problem("Cannot recursively remove a folder containing links.") }
-                try remove(p.child(entry.name), folder: entry.folder, extra: extra)
+                try remove(p.child(entry.name), folder: entry.folder, version: entry.version, extra: extra)
             }
         }
         if folder && p.virtualFolders { return }
-        try changes.append(Change(
+        let before: String? = if folder { nil }
+            else if let version, !version.isEmpty { version }
+            else { try p.fingerprint() }
+        changes.append(Change(
             step: extra ? .keep : folder ? .rmdir : .delete,
             target: p,
-            before: folder ? nil : p.fingerprint()
+            before: before
         ))
     }
 
@@ -92,32 +96,52 @@ struct Plan: Identifiable {
                 try compare(a, b, items: children, existing: matches.isEmpty ? [] : b.list())
                 if moving && !a.virtualFolders { changes.append(Change(step: .rmdir, target: a)) }
             } else {
-                let old = matches.isEmpty ? nil : try b.fingerprint()
-                let stamp = try a.fingerprint()
+                let old: String? = if matches.isEmpty { nil }
+                    else if let v = matches[0].version, !v.isEmpty { v }
+                    else { try b.fingerprint() }
+                let stamp: String = if let v = item.version, !v.isEmpty { v }
+                    else { try a.fingerprint() }
+                let fileSize = Int(item.size) ?? 0
                 if sync, let old, matches[0].size == item.size {
-                    if a.s3 == b.s3, stamp == old { continue }
-                    if a.s3 != b.s3 {
-                        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                        defer { try? fm.removeItem(at: tmp) }
-                        try (a.s3 ? a : b).read(to: tmp)
-                        if try digest(tmp) == (a.s3 ? old : stamp) { continue }
+                    if a.sameStore(b), stamp == old { continue }
+                    if a.local && b.local, try filesEqual(a.url, b.url) { continue }
+                    if !a.sameStore(b), fileSize <= chunk {
+                        let localHash = a.local ? try digest(a.url) : b.local ? try digest(b.url) : nil
+                        let remote = a.local ? b : a
+                        if let localHash, !remote.local {
+                            let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                            defer { try? fm.removeItem(at: tmp) }
+                            try remote.read(to: tmp)
+                            if try digest(tmp) == localHash { continue }
+                        }
                     }
                 }
-                changes.append(Change(
-                    step: matches.isEmpty ? .copy : .replace,
-                    target: b,
-                    source: a,
-                    before: old,
-                    original: stamp,
-                    size: Int(item.size) ?? 0
-                ))
-                if moving { changes.append(Change(step: .delete, target: a, before: stamp, movedTo: b)) }
+                if moving && matches.isEmpty && a.sameStore(b) && !a.s3 {
+                    changes.append(Change(
+                        step: .move,
+                        target: b,
+                        source: a,
+                        before: nil,
+                        original: stamp,
+                        size: fileSize
+                    ))
+                } else {
+                    changes.append(Change(
+                        step: matches.isEmpty ? .copy : .replace,
+                        target: b,
+                        source: a,
+                        before: old,
+                        original: stamp,
+                        size: fileSize
+                    ))
+                    if moving { changes.append(Change(step: .delete, target: a, before: stamp, movedTo: b)) }
+                }
             }
         }
         if sync {
             for item in existing where !seen.contains(item.name) {
                 guard !item.link else { throw Problem("Destination contains a link. Sync stopped.") }
-                try remove(dest.child(item.name), folder: item.folder, extra: true)
+                try remove(dest.child(item.name), folder: item.folder, version: item.version, extra: true)
             }
         }
     }
@@ -132,7 +156,7 @@ struct Plan: Identifiable {
             throw Problem("Choose the actual directory instead of a symlink.")
         }
         if mode == "Delete" {
-            for item in items { try plan.remove(a.child(item.name), folder: item.folder) }
+            for item in items { try plan.remove(a.child(item.name), folder: item.folder, version: item.version) }
         } else {
             if plan.sync,
                a.includes(b) || b.includes(a) { throw Problem("Sync needs two independent folders.") }

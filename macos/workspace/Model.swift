@@ -160,6 +160,7 @@ struct Edit: Codable, Identifiable {
     var source: Place
     var baseline: String
     var saved: String
+    var savedStat: String?
     var url: URL { support.appendingPathComponent("Edits/\(id)/\(source.leaf)") }
     var manifest: URL { url.deletingLastPathComponent().appendingPathComponent(".tf-\(id).json") }
     func persist() throws { try JSONEncoder().encode(self).write(to: manifest, options: .atomic) }
@@ -168,7 +169,8 @@ struct Edit: Codable, Identifiable {
         try privateFolder(edit.url.deletingLastPathComponent())
         try p.read(to: edit.url)
         edit.saved = try digest(edit.url)
-        guard try p.fingerprint() == edit.baseline else { throw Problem("File changed while opening.") }
+        edit.savedStat = try? localVersion(edit.url.path).etag
+        guard try p.matches(edit.baseline) else { throw Problem("File changed while opening.") }
         try edit.persist()
         return edit
     }
@@ -177,17 +179,24 @@ struct Edit: Codable, Identifiable {
         let copy = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: copy) }
         try fm.copyItem(at: url, to: copy)
-        guard try source.fingerprint() == baseline
+        guard try source.matches(baseline)
         else { throw Problem("Remote file changed. Your local edit is preserved. Reveal it to compare.") }
         try source.write(from: copy)
+        let copyVersion = try localVersion(copy.path)
         saved = try digest(copy)
-        let check = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: check) }
-        let stamp = try source.fingerprint()
-        try source.read(to: check)
-        guard try digest(check) == saved
-        else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
-        baseline = stamp
+        savedStat = try? localVersion(url.path).etag
+        let remoteVersion = try source.version()
+        if copyVersion.size <= chunk {
+            let check = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            defer { try? fm.removeItem(at: check) }
+            try source.read(to: check)
+            guard try digest(check) == saved
+            else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
+        } else {
+            guard remoteVersion.size == copyVersion.size
+            else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
+        }
+        baseline = remoteVersion.etag
         try persist()
     }
 }
@@ -302,7 +311,12 @@ final class Desk: ObservableObject {
         guard busy.isEmpty, !edits.isEmpty else { return }
         let current = edits
         DispatchQueue.global(qos: .utility).async {
-            let ids = Set(current.filter { (try? digest($0.url)) != $0.saved }.map(\.id))
+            let ids = Set(current.filter { edit in
+                if let savedStat = edit.savedStat, (try? localVersion(edit.url.path).etag) == savedStat {
+                    return false
+                }
+                return (try? digest(edit.url)) != edit.saved
+            }.map(\.id))
             DispatchQueue.main.async { self.changed = ids }
         }
     }

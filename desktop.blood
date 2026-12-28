@@ -666,7 +666,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         }
                         if event is .RustDev { s.rustfs = rustfs_endpoint(executable) }
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
-                        if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 && s.options.password { close_session(socket) }
+                        if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 { close_session(socket) }
                         act(mut s, event)?
                         if (event is .Manage { .. } && !editing_permissions(s)) || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
                             cmds.focus(ui.key("window").child("frame").child("status").child("name"))

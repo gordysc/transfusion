@@ -103,7 +103,7 @@ priv struct Objects { folders: Vec<str>, files: Vec<Vec<str>> }
 priv fn list_objects(opts: S3Options, path: ObjectPath, deep: bool) -> Objects needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
     // AWS CLI paginates before applying a JSON query. Preserve spaces and Unicode in keys.
     let args: Vec<str> = ["s3api", "list-objects-v2", "--bucket=${path.bucket}", "--prefix=${prefix(path.key)}",
-        "--query", "{folders:CommonPrefixes[].Prefix || `[]`,files:Contents[].[Key,to_string(Size)] || `[]`}"]
+        "--query", "{folders:CommonPrefixes[].Prefix || `[]`,files:Contents[].[Key,to_string(Size),ETag || `\"\"`] || `[]`}"]
     if !deep { args.push("--delimiter=/") }
     let data = aws(opts, move args)?
     std.json.decode<Objects>(data) catch {
@@ -127,9 +127,10 @@ priv fn object_listing(objects: Objects, base: str) -> Response fails { Invalid 
         if !leaf.contains("/") { items.push(Entry { name: leaf, folder: true }) }
     }
     for file in objects.files {
-        if file.len() != 2 { fail Invalid { message: "Invalid S3 object entry." } }
+        if file.len() != 2 && file.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
         let name = relative_key(file[0], base)?
-        if !name.is_empty() && !name.contains("/") { items.push(Entry { name, size: file[1].clone(), folder: false }) }
+        let version = if file.len() == 3 { file[2].clone() } else { "" }
+        if !name.is_empty() && !name.contains("/") { items.push(Entry { name, size: file[1].clone(), folder: false, version }) }
     }
     order(mut items)
     let lines: Vec<str> = []
@@ -144,24 +145,44 @@ priv fn local_operand(local: str) -> str fails { Invalid } {
     if local.starts_with("/") { local.clone() } else { "./$local" }
 }
 
+priv fn fold_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for byte in b { out.push_byte(std.text.ascii_lower(byte)) }
+    out.to_str() ?? s.clone()
+}
+
 priv fn download_prefix(opts: S3Options, path: ObjectPath, local: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
     let objects = list_objects(opts, path, true)?
     let base = prefix(path.key)
     if objects.files.is_empty() { fail TransferError { message: "No objects found under this prefix." } }
     // Build a new tree. Never merge untrusted keys into existing symlinks.
     let names: Vec<str> = []
+    let has_files = false
     for file in objects.files {
-        if file.len() != 2 { fail Invalid { message: "Invalid S3 object entry." } }
-        names.push(relative_key(file[0], base)?)
+        if file.len() != 2 && file.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
+        let rel = relative_key(file[0], base)?
+        if !rel.is_empty() && !rel.ends_with("/") { has_files = true }
+        names.push(rel)
     }
     std.sys.Fs.create_dir(local)?
+    // Materialize directories first and reject file/directory or case collisions before parallel download.
     for name in names {
         if name.is_empty() { continue }
         let dest = child_path(local, name)
         if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
         std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
         if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
-        let _ = aws(opts, ["s3", "cp", "s3://${path.bucket}/$base$name", dest, "--only-show-errors"])?
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for name in names {
+        if name.is_empty() || name.ends_with("/") { continue }
+        let key = if std.os.macos() { fold_case(name) } else { name.clone() }
+        if seen.contains(key) { fail TransferError { message: "Conflicting local path: $name" } }
+        let _ = seen.insert(key)
+    }
+    if has_files {
+        let _ = aws(opts, ["s3", "cp", "s3://${path.bucket}/$base", local.clone(), "--recursive", "--exclude", "*/", "--only-show-errors"])?
     }
 }
 

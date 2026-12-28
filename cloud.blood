@@ -4,7 +4,7 @@ namespace transfusion
 priv struct CloudRemote { name: str, r#type: str }
 
 @derive(std.Json)
-priv struct CloudItem { Name: str, Size: i64, IsDir: bool }
+priv struct CloudItem { Name: str, Size: i64, IsDir: bool, ModTime: str = "" }
 
 priv fn cloud_path(address: str) -> ObjectPath fails { Invalid } {
     let slash = address.find("/") ?? address.len()
@@ -84,7 +84,6 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
         match operation {
             .List | .Browse => {
                 args.push("lsjson")
-                args.push("--no-modtime")
                 args.push("--no-mimetype")
                 args.push(remote)
                 let data = cloud_run(program, move args)?
@@ -96,9 +95,23 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                     if row.Name.is_empty() || row.Name.contains("/") { fail Invalid { message: "Invalid object name." } }
                     check_key(row.Name)?
                     if row.IsDir { objects.folders.push("${row.Name}/") }
-                    else { objects.files.push([row.Name.clone(), "${row.Size}"]) }
+                    else { objects.files.push([row.Name.clone(), "${row.Size}", "cloud:${row.Size}:${row.ModTime}"]) }
                 }
                 return object_listing(objects, "")?
+            },
+            .Version => {
+                if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Select an object." } }
+                args.push("lsjson")
+                args.push("--stat")
+                args.push("--no-mimetype")
+                args.push(remote)
+                let data = cloud_run(program, move args)?
+                let row = std.json.decode<CloudItem>(data) catch {
+                    std.json.Bad { .. } => fail TransferError { message: "Invalid object metadata from rclone." },
+                }
+                if row.IsDir || row.Size < 0 { fail TransferError { message: "Expected a regular remote object." } }
+                let size = row.Size.to_u64()
+                return Response { text: std.json.encode(FileVersion { etag: "cloud:${row.Size}:${row.ModTime}", size }) }
             },
             .Upload { local, recursive } | .Download { local, recursive } => {
                 let upload = operation is .Upload { .. }
@@ -131,7 +144,7 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                 args.push(if operation is .MakeDirectory { "mkdir" } else { "rmdir" })
                 args.push(remote)
             },
-            .Range { .. } | .Version => fail Invalid { message: "Ranged reads require S3." },
+            .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
         }
         let _ = cloud_run(program, move args)?
         Response {}

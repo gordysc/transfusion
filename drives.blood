@@ -29,7 +29,8 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
             }
             action_name(kind)
         },
-        .Version | .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+        .Version => "version",
+        .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
     }
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
     let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/macos/drives.py" }
@@ -37,6 +38,7 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
     cmd.args = ["-I", helper, scheme.clone(), path.bucket.clone(), path.key.clone(), action.clone(), value]
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }
+    if action == "version" { return Response { text: result.stdout } }
     if action != "ls" { return Response {} }
     let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
         std.json.Bad { .. } => fail TransferError { message: "Invalid cloud drive listing." },

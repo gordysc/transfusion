@@ -112,6 +112,12 @@ echo "mock \$ecret ' test"
         assert password_logins == ["tester", "tester", "unknown"]
         listing, _ = await run("ls", url + "/incoming")
         assert b"two words.bin" in listing
+        ver_out, _ = await run("version-of", url + "/~/incoming/two words.bin")
+        assert b'"etag":"sftp:' in ver_out and f'"size":{len(data)}'.encode() in ver_out, ver_out
+        await run("move-file", url + "/~/incoming/two words.bin", url + "/~/incoming/moved file.bin")
+        assert (remote / "incoming" / "moved file.bin").read_bytes() == data
+        assert not (remote / "incoming" / "two words.bin").exists()
+        await run("move-file", url + "/~/incoming/moved file.bin", url + "/~/incoming/two words.bin")
         await run("get", url + "/missing", "absent", expected=1)
         assert not (root / "absent").exists()
         await run("put", "two words.bin", url + "/bad\nmkdir /injected", expected=2)
