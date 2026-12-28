@@ -188,6 +188,24 @@ func smokeTest() throws {
     sample.bytes = chunk + 256
     precondition(sample.timing(total: payload.count, elapsed: .seconds(2)).hasSuffix("2s left"))
     precondition(TransferProgress("Uploading").fraction(total: payload.count) == nil)
+    // An upload shows how far its tool has read the source, also when that tool is a child process.
+    let reader = Process()
+    reader.executableURL = URL(fileURLWithPath: "/bin/sh")
+    // The outer shell waits for the inner one, which reads 4096 bytes and keeps the file open.
+    reader.arguments = ["-c", #"/bin/sh -c 'exec 3<"$1"; dd bs=4096 count=1 <&3 >/dev/null 2>&1; read -r _' sh "$1"; :"#, "sh", large.path]
+    let hold = Pipe()
+    reader.standardInput = hold
+    try reader.run()
+    var seen: Int?
+    let readLimit = Date().addingTimeInterval(10)
+    while seen != 4096, Date() < readLimit {
+        seen = UploadProbe(file: large.url, process: reader)?.bytesRead()
+        usleep(10_000)
+    }
+    // Closing the pipe ends the inner shell's `read`, so both shells exit.
+    try hold.fileHandleForWriting.close()
+    reader.waitUntilExit()
+    guard seen == 4096 else { throw Problem("Missing upload progress") }
 
     // Fast Place.check(): symlink rejection, case-collision detection, and stale-destination checks.
     let checkDir = try local.child("check-tests")
