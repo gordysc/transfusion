@@ -2,7 +2,7 @@ namespace transfusion
 
 priv fn usage() -> str {
     """
-    Transfusion — transfer files over SFTP
+    Transfusion — transfer files over SFTP or S3
 
       transfusion                  Open the desktop app
       transfusion --docker         Open the local development server
@@ -12,8 +12,13 @@ priv fn usage() -> str {
       transfusion [options] mkdir REMOTE
 
     REMOTE is sftp://[user@]host[:port]/path or sftp://host/~/relative-path.
+    For S3 use s3://bucket/key with AWS CLI v2 credentials.
     Use a trusted SSH host alias or a known host. SSH keys are the default.
 
+      --rustfs            Use the local RustFS server (alone opens the GUI)
+      --profile NAME      AWS credentials profile
+      --region REGION     AWS region
+      --endpoint-url URL  HTTPS endpoint for S3-compatible services
       --password          Prompt for the account password
       -i FILE             SSH identity file
       --known-hosts FILE  SSH host key database
@@ -30,14 +35,23 @@ priv struct Request {
     remote: str,
     operation: Operation,
     options: SftpOptions,
+    s3: S3Options = S3Options {},
 }
 
 priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     let options = SftpOptions {}
+    let s3 = S3Options {}
     let recursive = false
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("-") {
-        if args[i] == "-r" {
+        if args[i] == "--rustfs" { s3.rustfs = true }
+        else if args[i] == "--profile" || args[i] == "--region" || args[i] == "--endpoint-url" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() { fail Invalid { message: "Missing value for ${args[i]}" } }
+            if args[i] == "--profile" { s3.profile = args[i + 1].clone() }
+            else if args[i] == "--region" { s3.aws_region = args[i + 1].clone() }
+            else { s3.endpoint_url = args[i + 1].clone() }
+            i += 1
+        } else if args[i] == "-r" {
             recursive = true
         } else if args[i] == "--password" {
             options.password = true
@@ -56,6 +70,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
         }
         i += 1
     }
+    if s3.rustfs && (!s3.profile.is_empty() || !s3.aws_region.is_empty() || !s3.endpoint_url.is_empty()) {
+        fail Invalid { message: "--rustfs uses a dedicated local profile and endpoint." }
+    }
     if options.password && !options.identity.is_empty() {
         fail Invalid { message: "Choose either --password or -i" }
     }
@@ -67,11 +84,11 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
         let local = args[if upload { i + 1 } else { i + 2 }].clone()
         let remote = args[if upload { i + 2 } else { i + 1 }].clone()
         let operation: Operation = if upload { .Upload { local, recursive } } else { .Download { local, recursive } }
-        return Request { remote, operation, options }
+        return Request { remote, operation, options, s3 }
     }
     if count == 1 && !recursive && (verb == "ls" || verb == "mkdir") {
         let operation: Operation = if verb == "ls" { .List } else { .MakeDirectory }
-        return Request { remote: args[i + 1].clone(), operation, options }
+        return Request { remote: args[i + 1].clone(), operation, options, s3 }
     }
     fail Invalid { message: "Invalid command or arguments. See transfusion --help" }
 }
@@ -80,14 +97,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         try {
-            if args.is_empty() || (args.len() == 1 && args[0] == "--docker") {
-                return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop(!args.is_empty()) }
+            if args.is_empty() || (args.len() == 1 && (args[0] == "--docker" || args[0] == "--rustfs")) {
+                return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop(!args.is_empty(), !args.is_empty() && args[0] == "--rustfs") }
             }
             if args[0] == "--help" || args[0] == "-h" {
                 std.sys.Stdio.write_out("${usage()}\n")?
                 return 0
             }
             let request = parse(args)?
+            request.s3.home = std.sys.Env.var("HOME") ?? ""
+            if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
             let output = dispatch(request)?
             match request.operation {
                 .Upload { .. } => std.sys.Stdio.eprintln("Upload complete."),

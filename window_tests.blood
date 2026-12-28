@@ -92,3 +92,20 @@ test "compact window keeps connection and transfer history reachable" {
         assert sh.screenshot("${tmp.path()}/transfusion-history.png")
     }
 }
+
+test "S3 connection form exposes the RustFS shortcut and AWS fields" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(1160.0, 780.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 1160.0, 780.0)
+        defer scene.close()
+        let app = Desktop { home: "/Users/test", local: Pane { path: "/Users/test" }, rustfs: "http://127.0.0.1:9000" }
+        act(mut app, .Provider { s3: true })?
+        let start = scene.step_host(app, mut sh)
+        let _ = sh.present(mut scene, start, true)
+        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        assert cursor_for(scene, form.child("dev")) is .Pointer
+        assert cursor_for(scene, form.child("bucket").child("uri")) is .Text
+        assert scene.rect_of(form.child("account")).is_none()
+    }
+}

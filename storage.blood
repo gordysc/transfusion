@@ -15,14 +15,25 @@ priv service Storage {
     fn execute(address: str, operation: Operation) -> Response from {} fails { Invalid, TransferError, std.sys.IoError }
 }
 
-priv fn dispatch(request: Request) -> Response needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
     let split = request.remote.find("://") ?? 0
     if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
     let scheme = request.remote[0..split]
     let address = request.remote[split + 3..request.remote.len()].clone()
     match scheme {
-        "sftp" => provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? },
-        _ => fail Invalid { message: "Unsupported storage provider. Available provider is sftp" },
+        "s3" => {
+            if request.options.password || !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() {
+                fail Invalid { message: "SSH options cannot be used with S3." }
+            }
+            provide { OpenS3(request.s3) } { Storage.execute(address, request.operation)? }
+        },
+        "sftp" => {
+            if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
+                fail Invalid { message: "AWS options require an s3:// address." }
+            }
+            provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? }
+        },
+        _ => fail Invalid { message: "Unsupported storage provider. Choose sftp or s3" },
     }
 }
 

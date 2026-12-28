@@ -1,0 +1,210 @@
+namespace transfusion
+
+priv struct S3Options {
+    home: str = "",
+    profile: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
+    rustfs: bool = false,
+}
+
+priv struct ObjectPath { bucket: str, key: str }
+
+priv fn check_key(key: str) fails { Invalid } {
+    if key.is_empty() { return }
+    let clean = if key.ends_with("/") { key[0..key.len() - 1].clone() } else { key.clone() }
+    for part in clean.split("/") {
+        if part == "." || part == ".." || part.is_empty() {
+            fail Invalid { message: "Cannot map this S3 key to a safe file path." }
+        }
+    }
+    for c in key.chars() {
+        if c < 32 || c == 127 || c == '\\' { fail Invalid { message: "Unsupported character in S3 key." } }
+    }
+}
+
+priv fn object_path(address: str) -> ObjectPath fails { Invalid } {
+    let slash = address.find("/") ?? address.len()
+    let bucket = address[0..slash].clone()
+    if bucket.len() < 3 || bucket.len() > 63 || bucket.starts_with("-") || bucket.starts_with(".") ||
+        bucket.ends_with("-") || bucket.ends_with(".") || bucket.contains("..") {
+        fail Invalid { message: "Enter a bucket name, for example s3://my-bucket/" }
+    }
+    for c in bucket.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.') {
+            fail Invalid { message: "Use a bucket name without credentials or an endpoint URL." }
+        }
+    }
+    let key = if slash == address.len() { "" } else { address[slash + 1..address.len()].clone() }
+    check_key(key)?
+    ObjectPath { bucket, key }
+}
+
+priv fn prefix(key: str) -> str {
+    if key.is_empty() || key.ends_with("/") { key.clone() } else { "$key/" }
+}
+
+priv fn rustfs_endpoint(executable: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${checkout(executable)}/.dev/rustfs/port") ?? ""
+    let port = std.num.parse_u64(raw.trim()) ?? 0
+    if port == 0 || port > 65535 { "" } else { "http://127.0.0.1:$port" }
+}
+
+priv fn aws_program(opts: S3Options) -> str needs { std.sys.Fs } {
+    let home = opts.home
+    for file in ["$home/.local/bin/aws", "/opt/homebrew/bin/aws", "/usr/local/bin/aws"] {
+        if std.sys.Fs.exists(file) ?? false { return file.clone() }
+    }
+    "aws"
+}
+
+priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    let cmd = std.sys.command(aws_program(opts))
+    let endpoint = opts.endpoint_url.clone()
+    if opts.rustfs {
+        if !endpoint.starts_with("http://127.0.0.1:") { fail Invalid { message: "Run make docker/rustfs-up in the project first." } }
+        // Never give local RustFS a real AWS session or read the user's profile.
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null",
+            "AWS_ACCESS_KEY_ID=transfusion", "AWS_SECRET_ACCESS_KEY=transfusion-local", "AWS_DEFAULT_REGION=us-east-1"])
+    } else {
+        if !opts.profile.is_empty() { args.push("--profile=${opts.profile}") }
+        if !opts.aws_region.is_empty() { args.push("--region=${opts.aws_region}") }
+        if !endpoint.is_empty() && (!endpoint.starts_with("https://") || endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#")) {
+            fail Invalid { message: "Use an HTTPS endpoint without credentials, or select Local RustFS." }
+        }
+    }
+    if !endpoint.is_empty() { args.push("--endpoint-url=$endpoint") }
+    args.push("--no-cli-pager")
+    args.push("--no-cli-auto-prompt")
+    args.push("--cli-connect-timeout=10")
+    args.push("--output=json")
+    cmd.args = move args
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Cannot launch aws. Install AWS CLI v2 (brew install awscli)." },
+    }
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        let error = result.stderr.trim()
+        if error.contains("Unable to locate credentials") { fail TransferError { message: "Configure AWS credentials with aws configure or choose an AWS profile." } }
+        if opts.rustfs && error.contains("Could not connect") { fail TransferError { message: "RustFS is offline. Run make docker/rustfs-up." } }
+        fail TransferError { message: if error.is_empty() { "S3 operation failed." } else { error } }
+    }
+    result.stdout
+}
+
+@derive(std.Json)
+priv struct Objects { folders: Vec<str>, files: Vec<Vec<str>> }
+
+priv fn list_objects(opts: S3Options, path: ObjectPath, deep: bool) -> Objects needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    // AWS CLI paginates before applying a JSON query. Preserve spaces and Unicode in keys.
+    let args: Vec<str> = ["s3api", "list-objects-v2", "--bucket=${path.bucket}", "--prefix=${prefix(path.key)}",
+        "--query", "{folders:CommonPrefixes[].Prefix || `[]`,files:Contents[].[Key,to_string(Size)] || `[]`}"]
+    if !deep { args.push("--delimiter=/") }
+    let data = aws(opts, move args)?
+    std.json.decode<Objects>(data) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Invalid S3 listing from AWS CLI." },
+    }
+}
+
+priv fn relative_key(key: str, base: str) -> str fails { Invalid } {
+    if !key.starts_with(base) { fail Invalid { message: "S3 returned a key outside the requested folder." } }
+    let name = key[base.len()..key.len()].clone()
+    check_key(name)?
+    name
+}
+
+priv fn object_listing(objects: Objects, base: str) -> Response fails { Invalid } {
+    let items: Vec<Entry> = []
+    for folder in objects.folders {
+        let name = relative_key(folder, base)?
+        if !name.ends_with("/") || name.len() < 2 { continue }
+        let leaf = name[0..name.len() - 1].clone()
+        if !leaf.contains("/") { items.push(Entry { name: leaf, folder: true }) }
+    }
+    for file in objects.files {
+        if file.len() != 2 { fail Invalid { message: "Invalid S3 object entry." } }
+        let name = relative_key(file[0], base)?
+        if !name.is_empty() && !name.contains("/") { items.push(Entry { name, size: file[1].clone(), folder: false }) }
+    }
+    order(mut items)
+    let lines: Vec<str> = []
+    for item in items {
+        lines.push(if item.folder { "${item.name}/\n" } else { "${item.size}\t${item.name}\n" })
+    }
+    Response { items, text: std.text.join(lines, "") }
+}
+
+priv fn local_operand(local: str) -> str fails { Invalid } {
+    if local.is_empty() { fail Invalid { message: "Enter a local path." } }
+    if local.starts_with("/") { local.clone() } else { "./$local" }
+}
+
+priv fn download_prefix(opts: S3Options, path: ObjectPath, local: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    let objects = list_objects(opts, path, true)?
+    let base = prefix(path.key)
+    if objects.files.is_empty() { fail TransferError { message: "No objects found under this prefix." } }
+    // Build a new tree. Never merge untrusted keys into existing symlinks.
+    let names: Vec<str> = []
+    for file in objects.files {
+        if file.len() != 2 { fail Invalid { message: "Invalid S3 object entry." } }
+        names.push(relative_key(file[0], base)?)
+    }
+    std.sys.Fs.create_dir(local)?
+    for name in names {
+        if name.is_empty() { continue }
+        let dest = child_path(local, name)
+        if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
+        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
+        if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
+        let _ = aws(opts, ["s3", "cp", "s3://${path.bucket}/$base$name", dest, "--only-show-errors"])?
+    }
+}
+
+// Recursive cp skips empty directories. Add explicit markers for empty leaves.
+priv fn empty_folders(local: str, key: str, mut markers: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let empty = true
+    for entry in std.sys.Fs.list(local)? {
+        if entry.kind != .File && entry.kind != .Dir { continue }
+        check_key(entry.name)?
+        empty = false
+        if entry.kind == .Dir {
+            empty_folders(child_path(local, entry.name), "$key${entry.name}/", mut markers)?
+        }
+    }
+    if empty && !key.is_empty() { markers.push(key.clone()) }
+}
+
+priv fn create_marker(opts: S3Options, bucket: str, key: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    let _ = aws(opts, ["s3api", "put-object", "--bucket=$bucket", "--key=$key"])?
+}
+
+priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs } {
+    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
+        let path = object_path(address)?
+        let uri = "s3://${path.bucket}/${path.key}"
+        match operation {
+            .List | .Browse => return object_listing(list_objects(opts, path, false)?, prefix(path.key))?,
+            .MakeDirectory => {
+                if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
+                create_marker(opts, path.bucket, prefix(path.key))?
+            },
+            .Upload { local, recursive } | .Download { local, recursive } => {
+                let file = local_operand(local)?
+                if recursive {
+                    if operation is .Download { .. } { download_prefix(opts, path, file)? }
+                    else {
+                        let markers: Vec<str> = []
+                        empty_folders(file, prefix(path.key), mut markers)?
+                        let _ = aws(opts, ["s3", "cp", file, prefix(uri), "--recursive", "--no-follow-symlinks", "--only-show-errors"])?
+                        for key in markers { create_marker(opts, path.bucket, key)? }
+                    }
+                } else {
+                    if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Include a file name in the S3 key." } }
+                    let args: Vec<str> = if operation is .Upload { .. } { ["s3", "cp", file, uri, "--no-follow-symlinks", "--only-show-errors"] }
+                        else { ["s3", "cp", uri, file, "--only-show-errors"] }
+                    let _ = aws(opts, move args)?
+                }
+            },
+        }
+        Response {}
+    }
+}

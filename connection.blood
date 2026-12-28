@@ -1,10 +1,10 @@
 namespace transfusion
 
-priv fn auth_choice(mut v: ui.View<Event>, title: str, glyph: str, selected: bool, password: bool) {
+priv fn auth_choice(mut v: ui.View<Event>, title: str, glyph: str, selected: bool, move event: Event) {
     let style = v.style(ui.Style { bg: .Some(if selected { raised() } else { ground() }),
         hover_bg: .Some(if selected { ground() } else { tint() }), radius: 3.0 })
     v.row(title, ui.Box { style, gap: 7.0, align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
-        v.on_click(.Auth { password })
+        v.on_click(move event)
         icon(mut v, glyph, 14.0, if selected { accent() } else { muted() })
         text_line(mut v, title, 13.0, ui.FACE_SEMIBOLD, if selected { ink() } else { muted() })
     }
@@ -42,6 +42,10 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
         v.scroll("details", ui.Box { h: .Fill }) { mut v =>
             v.col("form", ui.Box { gap: if compact { 10.0 } else { 16.0 } }) { mut v =>
                 strong(mut v, "Connect to a server", 24.0)
+                v.row("provider", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
+                    auth_choice(mut v, "SFTP", "server.rack", !s.use_s3, .Provider { s3: false })
+                    auth_choice(mut v, "S3", "externaldrive.fill", s.use_s3, .Provider { s3: true })
+                }
                 if !s.settings && !s.servers.is_empty() {
                     strong(mut v, "Saved servers", 13.0)
                     for i in 0..s.servers.len() {
@@ -50,8 +54,8 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         v.row("saved-$index", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                             v.row("open", ui.Box { style: shortcut, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
                                 if !waiting { v.on_click(.Reconnect { index }) }
-                                icon(mut v, if item.password_mode { "lock.fill" } else { "key.fill" }, 14.0, accent())
-                                let title = if item.username.is_empty() { item.host.clone() } else { "${item.username}@${item.host}" }
+                                icon(mut v, if item.s3 { "externaldrive.fill" } else if item.password_mode { "lock.fill" } else { "key.fill" }, 14.0, accent())
+                                let title = if item.s3 { "S3 · ${item.host}" } else if item.username.is_empty() { item.host.clone() } else { "${item.username}@${item.host}" }
                                 let label = fit(mut v, title, width - padding * 2.0 - 150.0, 13.0)
                                 text_line(mut v, label, 13.0, ui.FACE_MONO, ink())
                                 space(mut v)
@@ -61,15 +65,15 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         }
                     }
                 }
-                if !s.dev.host.is_empty() && !s.settings {
+                if !s.settings && (if s.use_s3 { !s.rustfs.is_empty() } else { !s.dev.host.is_empty() }) {
                     v.row("dev", ui.Box { gap: 12.0, style: shortcut, align: .Center, pad: ui.Insets.xy(14.0, 13.0) }) { mut v =>
-                        if !waiting { v.on_click(.Dev) }
+                        if !waiting { v.on_click(if s.use_s3 { .RustDev } else { .Dev }) }
                         v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 8.0), style: badge }) { mut v =>
                             icon(mut v, "server.rack", 20.0, accent())
                         }
                         v.col("where", ui.Box { gap: 3.0 }) { mut v =>
-                            strong(mut v, "Local Docker server", 14.0)
-                            caption(mut v, "dev@${s.dev.host}")
+                            strong(mut v, if s.use_s3 { "Local RustFS" } else { "Local Docker server" }, 14.0)
+                            caption(mut v, if s.use_s3 { "s3://transfusion" } else { "dev@${s.dev.host}" })
                         }
                         if width >= 400.0 { text_line(mut v, "Connect", 13.0, ui.FACE_SEMIBOLD, accent()) }
                         icon(mut v, "arrow.right.circle.fill", 20.0, accent())
@@ -80,35 +84,61 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         hairline(mut v, "after")
                     }
                 }
-                v.col("address", ui.Box { gap: 6.0 }) { mut v =>
-                    strong(mut v, "Server", 13.0)
-                    v.field("host", "Host, host:port or SSH alias", s.host, field) { move value => Event.Host { value } }
-                }
-                v.col("account", ui.Box { gap: 6.0 }) { mut v =>
-                    strong(mut v, "Username", 13.0)
-                    v.field("username", if s.options.password { "Username" } else { "Optional for SSH aliases" }, s.username, field) { move value => Event.Username { value } }
-                }
-                v.col("auth", ui.Box { gap: 7.0 }) { mut v =>
-                    strong(mut v, "Authentication", 13.0)
-                    v.row("choices", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
-                        auth_choice(mut v, "SSH key", "key.fill", !s.options.password, false)
-                        auth_choice(mut v, "Password", "lock.fill", s.options.password, true)
+                if s.use_s3 {
+                    v.col("bucket", ui.Box { gap: 6.0 }) { mut v =>
+                        strong(mut v, "Bucket or S3 path", 13.0)
+                        v.field("uri", "s3://my-bucket/photos", s.bucket, field) { move value => Event.Bucket { value } }
                     }
-                    if !s.dev.host.is_empty() && s.host.trim() == s.dev.host && s.options.known_hosts.is_empty() {
-                        caption(mut v, if s.options.password { "Docker host key found. Password on connect." } else { "Docker host key found. Use the username dev." })
-                    } else {
-                        caption(mut v, if s.options.password { "Password requested when you connect." }
-                            else { "Uses your SSH agent or default keys." })
+                    v.row("config", ui.Box { gap: 10.0 }) { mut v =>
+                        v.col("profile", ui.Box { gap: 6.0 }) { mut v =>
+                            strong(mut v, "AWS profile", 13.0)
+                            v.field("value", "Default", s.aws_options.profile, field) { move value => Event.Profile { value } }
+                        }
+                        v.col("region", ui.Box { gap: 6.0 }) { mut v =>
+                            strong(mut v, "Region", 13.0)
+                            v.field("value", "From profile", s.aws_options.aws_region, field) { move value => Event.Region { value } }
+                        }
                     }
-                }
-                v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-                    v.on_click(.Settings)
-                    icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
-                    text_line(mut v, "SSH options", 13.0, ui.FACE_MONO, accent())
-                }
-                if s.settings {
-                    if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
-                    path_field(mut v, "Known hosts", s.options.known_hosts, false)
+                    caption(mut v, "Uses AWS CLI v2 credentials.")
+                    v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        v.on_click(.Settings)
+                        icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
+                        text_line(mut v, "Custom S3 endpoint", 13.0, ui.FACE_MONO, accent())
+                    }
+                    if s.settings || !s.aws_options.endpoint_url.is_empty() {
+                        v.field("endpoint", "https://storage.example.com", s.aws_options.endpoint_url, field) { move value => Event.EndpointUrl { value } }
+                    }
+                } else {
+                    v.col("address", ui.Box { gap: 6.0 }) { mut v =>
+                        strong(mut v, "Server", 13.0)
+                        v.field("host", "Host, host:port or SSH alias", s.host, field) { move value => Event.Host { value } }
+                    }
+                    v.col("account", ui.Box { gap: 6.0 }) { mut v =>
+                        strong(mut v, "Username", 13.0)
+                        v.field("username", if s.options.password { "Username" } else { "Optional for SSH aliases" }, s.username, field) { move value => Event.Username { value } }
+                    }
+                    v.col("auth", ui.Box { gap: 7.0 }) { mut v =>
+                        strong(mut v, "Authentication", 13.0)
+                        v.row("choices", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
+                            auth_choice(mut v, "SSH key", "key.fill", !s.options.password, .Auth { password: false })
+                            auth_choice(mut v, "Password", "lock.fill", s.options.password, .Auth { password: true })
+                        }
+                        if !s.dev.host.is_empty() && s.host.trim() == s.dev.host && s.options.known_hosts.is_empty() {
+                            caption(mut v, if s.options.password { "Docker host key found. Password on connect." } else { "Docker host key found. Use the username dev." })
+                        } else {
+                            caption(mut v, if s.options.password { "Password requested when you connect." }
+                                else { "Uses your SSH agent or default keys." })
+                        }
+                    }
+                    v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                        v.on_click(.Settings)
+                        icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, accent())
+                        text_line(mut v, "SSH options", 13.0, ui.FACE_MONO, accent())
+                    }
+                    if s.settings {
+                        if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
+                        path_field(mut v, "Known hosts", s.options.known_hosts, false)
+                    }
                 }
             }
         }

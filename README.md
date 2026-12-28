@@ -3,8 +3,9 @@
 # Transfusion
 
 A native macOS file transfer app written in [Blood](https://blood-lang.org/).
-The SFTP adapter streams files through OpenSSH. It uses your SSH configuration,
-agent, and trusted host keys.
+Transfer files between your Mac and an SFTP server or S3 bucket. The SFTP
+adapter uses OpenSSH. The S3 adapter uses AWS CLI v2 for credentials, request
+signing and file transfers. Each adapter only needs its own tools.
 
 ## Quick start
 
@@ -27,13 +28,41 @@ run `make app/deps` before retrying.
 
 ### Try it locally
 
-With Docker Desktop running, run `make docker/open` in this repo. The app
-opens connected to **Local Docker server**. You should see `welcome.txt`
-on the right. No host, password or SSH file paths are needed.
+With Docker Desktop running, choose a local service from the project folder.
+
+| Command | Opens a connected window |
+| --- | --- |
+| `make docker/open` | SFTP on port 2222 |
+| `make docker/rustfs-open` | S3 via RustFS on port 9000, requires AWS CLI v2 |
+
+Both create a sample `welcome.txt` on the right. Try dragging it into a
+local folder. Neither shortcut requires you to enter credentials.
+
+### Connect to S3
+
+1. Install AWS CLI v2 with `brew install awscli` if needed. For a real AWS
+   account, configure a profile with `aws configure --profile work` or use
+   your existing AWS sign-in. Refresh an SSO session with
+   `aws sso login --profile work` before connecting.
+2. Click **S3**. Enter a bucket name or an address like
+   `s3://my-bucket/reports`. Enter your profile and region, or leave them
+   blank for the AWS CLI defaults. For another compatible service, expand
+   **Custom S3 endpoint** and enter its HTTPS URL.
+3. Click **Connect**. The bucket must already exist. Browsing requires
+   permission to list the chosen prefix. Downloads and uploads also require
+   read and write permissions respectively. **Save server** remembers the
+   bucket, profile name, region and endpoint. AWS credentials stay with the
+   AWS CLI.
+
+The S3 pane shows prefixes as folders. **New folder** creates a zero-byte
+object ending in `/`. The house icon returns to the bucket root. Recursive
+downloads require a new local folder and check the keys before writing.
+Transfusion rejects ambiguous paths such as `a/../b` or `a//b` and keys
+containing control characters or backslashes. Uploads skip symbolic links.
 
 ### Transfer files
 
-1. If disconnected, click **Local Docker server** or enter your server and
+1. For SFTP, click **Local Docker server** or enter your server and
    username. For an SSH alias you can leave the username empty. Choose
    **SSH key** or **Password** and click **Connect**. Password mode opens a
    masked macOS dialog. Use **SSH options** to browse for custom key files.
@@ -56,9 +85,9 @@ keeps your search and selected names. **New folder** works on either side.
 
 ### Save a connection
 
-After connecting, click **Save server**. Click the saved entry on the
+After connecting to a non-local profile, click **Save server**. Click the saved entry on the
 connection screen to reconnect or **Remove** to forget it. Transfusion saves
-the address, username, authentication method and any SSH file paths in
+connection details, including SSH file paths or AWS profile names, in
 `~/Library/Application Support/Transfusion/servers.json`. Passwords and
 private key contents stay out of this file. Docker has its own shortcut.
 
@@ -113,6 +142,42 @@ files without a confirmation prompt.
 - Exit codes are `0` for success, `1` for transfer or I/O errors and `2` for
   invalid arguments. Listings go to stdout and status messages go to stderr.
 
+### S3 commands
+
+Use a complete object key for single files. For a recursive upload, the
+contents of the local directory go directly under the requested prefix.
+
+```sh
+./transfusion --profile work --region us-west-2 ls s3://my-bucket/reports
+./transfusion mkdir s3://my-bucket/incoming
+./transfusion put report.pdf s3://my-bucket/incoming/report.pdf
+./transfusion get s3://my-bucket/incoming/report.pdf ./copy.pdf
+./transfusion -r put ./photos s3://my-bucket/photos
+./transfusion -r get s3://my-bucket/photos ./restored
+./transfusion --endpoint-url https://storage.example.org ls s3://my-bucket
+```
+
+## Local S3 server
+
+Run `make docker/rustfs-open` to start RustFS, create `s3://transfusion`
+and open the app. To reconnect, select **S3** and click **Local RustFS**.
+The shortcut and `--rustfs` use isolated development credentials and the
+port recorded in `.dev/rustfs/port`. No real AWS account is required.
+
+```sh
+make docker/rustfs-up
+./transfusion --rustfs ls s3://transfusion
+make docker/rustfs-test
+```
+
+The [RustFS console](http://127.0.0.1:9001/rustfs/console/) uses access key
+`transfusion` and secret key `transfusion-local`. Both ports bind to loopback.
+These credentials are for local development only. To change ports, run
+`make docker/rustfs-open RUSTFS_PORT=9100 RUSTFS_CONSOLE_PORT=9101`.
+The integration test uses a temporary prefix and a temporary AWS profile
+against RustFS. It checks the GUI model, binary files, Unicode names,
+recursive copies, empty directories and symlink exclusion.
+
 ## Local SFTP server
 
 Run this from the repository root with Docker Desktop running.
@@ -139,7 +204,7 @@ use **SSH options → Known hosts → Browse** to choose the file printed by
 - `make docker/test` checks both sign-in methods against Docker with a test password helper.
 - `make docker/ls` lists files through the Transfusion CLI using the test key.
 - `make docker/status` and `make docker/logs` show container health and logs.
-- `make docker/down` stops the server. The Docker volume preserves uploads and
+- `make docker/down` stops both servers. The Docker volume preserves uploads and
   the server host key across restarts.
 - If port 2222 is busy, use `make docker/up SFTP_PORT=2223` and connect to
   the address printed by the command.
@@ -172,9 +237,9 @@ In `storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
 and passes it the address without the scheme and the operation. The layer
 handles provider-specific paths, credentials, streaming and errors.
 
-For S3 or Dropbox, implement a new layer alongside `sftp.blood`, register its
+For another service such as Dropbox, add a layer alongside `sftp.blood` and
+`s3.blood`, register its
 scheme in `dispatch`, and supply its configuration when constructing the layer.
 Return structured entries for `Browse` so the GUI can display files and folders.
 Keep provider-specific options out of `Storage.execute`. Define how the provider
 handles directories, including an explicit error for unsupported operations.
-Only SFTP is implemented today.

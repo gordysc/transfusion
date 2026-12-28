@@ -83,7 +83,7 @@ app/clean:
 # DOCKER
 # ==================================================================================== #
 
-## docker/help: show the help for the local SFTP server
+## docker/help: show help for the local SFTP and RustFS servers
 
 ## docker/up: start the local SFTP server and prepare development SSH keys
 .PHONY: docker/up
@@ -101,7 +101,23 @@ docker/open: docker/up app/bundle
 docker/test: docker/up app/bundle
 	sh docker/test-sftp.sh
 
-## docker/down: stop the server and preserve uploaded files and host keys
+## docker/rustfs-up: start RustFS and prepare the local S3 bucket
+.PHONY: docker/rustfs-up
+docker/rustfs-up:
+	docker compose up -d --wait rustfs
+	@sh docker/setup-rustfs.sh
+
+## docker/rustfs-open: open the app connected to the local S3 bucket
+.PHONY: docker/rustfs-open
+docker/rustfs-open: docker/rustfs-up app/bundle
+	open -n ./Transfusion.app --args --rustfs
+
+## docker/rustfs-test: exercise the S3 adapter against RustFS
+.PHONY: docker/rustfs-test
+docker/rustfs-test: docker/rustfs-up app/build
+	sh docker/test-rustfs.sh
+
+## docker/down: stop both servers and preserve data and host keys
 .PHONY: docker/down
 docker/down:
 	docker compose down

@@ -55,7 +55,7 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
     let remote = child_path(s.remote.path, file.name)
     let operation: Operation = if upload { .Upload { local: local.clone(), recursive: file.folder } }
         else { .Download { local: local.clone(), recursive: file.folder } }
-    let request = Request { remote, operation, options: connection_options(s, s.remote.path) }
+    let request = storage_request(s, remote, move operation)
     // Never pass an existing directory as a file target. OpenSSH would
     // silently change the destination by appending the source basename.
     let exists = false
@@ -64,7 +64,7 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         for item in s.remote.items {
             if item.name == file.name {
                 exists = true
-                conflict = item.folder || item.link
+                conflict = conflict || item.folder || item.link
             }
         }
     } else {

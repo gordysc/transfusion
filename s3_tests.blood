@@ -1,0 +1,91 @@
+namespace transfusion
+
+test "RustFS desktop connects, navigates and downloads through the S3 adapter" {
+    provide { std.sys.Host } {
+        let binary = std.sys.Env.var("TRANSFUSION_RUSTFS_BINARY") ?? ""
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-s3")?
+        defer tmp.close_quiet()
+        let s = Desktop { rustfs: rustfs_endpoint(binary), home: std.sys.Env.var("HOME") ?? "", local: Pane { path: tmp.path().clone() },
+            options: SftpOptions { password: true, identity: "unused-key" } }
+        act(mut s, .RustDev)?
+        let .Some(job) = s.pending.clone() else { assert false; return }
+        assert job.s3.rustfs && !job.options.password && job.options.identity.is_empty()
+        let .Some(base) = std.sys.Env.var("TRANSFUSION_RUSTFS_TEST") else { return }
+        assert !job.s3.endpoint_url.is_empty()
+        finish(mut s, run_job(job))?
+        assert !s.error && s.remote.path == "s3://transfusion/"
+        act(mut s, .Jump { remote: true, path: base.clone() })?
+        let .Some(list) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(list))?
+        assert s.remote.items.len() == 3 && s.remote.items[2].name == "single file"
+        act(mut s, .Drop { remote: true, index: 2 })?
+        let .Some(get) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(get))?
+        assert !s.error && std.sys.Fs.exists("${tmp.path()}/single file")?
+        assert s.receipts[0].outcome == "Downloaded"
+        act(mut s, .NewFolder)?
+        act(mut s, .FolderName { value: "from GUI" })?
+        act(mut s, .Create)?
+        let .Some(mkdir) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(mkdir))?
+        let .Some(reload) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(reload))?
+        assert !s.error && s.remote.items[1].name == "from GUI"
+        act(mut s, .Press { remote: true, index: 1 })?
+        let .Some(open) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(open))?
+        assert s.remote.items.is_empty()
+        act(mut s, .Drop { remote: false, index: 0 })?
+        let .Some(put) = s.pending.clone() else { assert false; return }
+        assert put.remote == "$base/from GUI/single file"
+        finish(mut s, run_job(put))?
+        let .Some(refresh) = s.pending.clone() else { assert false; return }
+        finish(mut s, run_job(refresh))?
+        assert !s.error && s.remote.items[0].name == "single file"
+        assert s.receipts[1].outcome == "Uploaded"
+        act(mut s, .Disconnect)?
+        act(mut s, .Provider { s3: false })?
+        assert s.options.password && s.options.identity == "unused-key"
+    }
+}
+
+test "S3 parsing, safe local paths and CLI options" {
+    let req = parse(["--profile", "work", "--region", "eu-west-1", "ls", "s3://photos/2026"])?
+    assert req.s3.profile == "work" && req.s3.aws_region == "eu-west-1"
+    assert (try parse(["--rustfs", "--profile", "real", "ls", "s3://bucket"])).is_err()
+    for invalid in ["", "bad@host", "a:b", "bucket/../target", "bucket/a//b", "bucket/./b", "bucket/a\nb"] {
+        assert (try object_path(invalid)).is_err()
+    }
+    assert (try relative_key("outside", "prefix/")).is_err()
+    assert (try relative_key("prefix/../../outside", "prefix/")).is_err()
+    assert location("s3://bucket/~/notes", true) == "/~/notes"
+    assert remote_parent("s3://bucket/folder") == "s3://bucket/"
+    let items = object_listing(Objects { folders: ["x/pics/"], files: [["x/", "0"], ["x/a b", "10"]] }, "x/")?.items
+    assert items.len() == 2 && items[0].folder && items[1].name == "a b"
+}
+
+test "saved SFTP servers from before S3 still load" {
+    let previous = "[{\"host\":\"box\",\"username\":\"me\",\"password_mode\":false,\"identity\":\"\",\"known_hosts\":\"\"}]"
+    let saved = std.json.decode<Vec<Favorite>>(previous)?
+    assert !saved[0].s3 && saved[0].host == "box"
+}
+
+test "S3 favorites preserve profile, prefix and endpoint separately from SSH" {
+    provide { std.sys.Host } {
+        let s = Desktop { host: "old-ssh", username: "ssh-user", options: SftpOptions { password: true } }
+        act(mut s, .Provider { s3: true })?
+        act(mut s, .Bucket { value: "s3://bucket/folder/" })?
+        act(mut s, .Profile { value: "work" })?
+        act(mut s, .Region { value: "us-west-2" })?
+        act(mut s, .EndpointUrl { value: "https://storage.example.org" })?
+        let saved = std.json.encode(favorite(s))
+        assert !saved.contains("ssh-user")
+        let next = Desktop { servers: [std.json.decode<Favorite>(saved)?] }
+        act(mut next, .Reconnect { index: 0 })?
+        let .Some(request) = next.pending else { assert false; return }
+        assert request.remote == "s3://bucket/folder"
+        assert request.s3.profile == "work" && request.s3.aws_region == "us-west-2"
+        assert request.s3.endpoint_url == "https://storage.example.org" && !request.s3.rustfs
+        assert !request.options.password
+    }
+}

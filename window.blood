@@ -73,7 +73,7 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
         space(mut v)
         if online {
             icon(mut v, "lock.fill", 13.0, accent())
-            let title = fit(mut v, if s.shortcut { "Local Docker server" } else { s.host }, std.num.max(0.0, std.num.min(width * 0.34, width - (if s.shortcut { 495.0 } else { 600.0 }))), 13.0)
+            let title = fit(mut v, if s.use_s3 && s.shortcut { "RustFS · transfusion" } else if s.use_s3 { s.bucket } else if s.shortcut { "Local Docker server" } else { s.host }, std.num.max(0.0, std.num.min(width * 0.34, width - (if s.shortcut { 495.0 } else { 600.0 }))), 13.0)
             if width > 680.0 { text_line(mut v, title, 13.0, ui.FACE_MONO, ink()) }
             if idle(s) {
                 if !s.shortcut {
@@ -85,7 +85,7 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
             }
         } else {
             icon(mut v, "lock.shield", 15.0, accent())
-            text_line(mut v, "SFTP", 13.0, ui.FACE_SEMIBOLD, ink())
+            text_line(mut v, if s.use_s3 { "S3" } else { "SFTP" }, 13.0, ui.FACE_SEMIBOLD, ink())
         }
     }
 }

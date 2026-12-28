@@ -3,7 +3,7 @@ namespace transfusion
 priv fn breadcrumbs(p: Pane, remote: bool, home: str, mut v: ui.View<Event>) {
     let bar = v.style(ui.Style { bg: .Some(panel()), radius: 3.0, clip_children: true })
     let root = if remote { p.path[0..p.path.find_from("/", 7) ?? p.path.len()].clone() } else { "" }
-    let start = if remote { "$root/~" } else { home.clone() }
+    let start = if remote && root.starts_with("s3://") { "$root/" } else if remote { "$root/~" } else { home.clone() }
     let width = if v.width() < 780.0 { v.width() } else { v.width() / 2.0 }
     v.row("path", ui.Box { gap: 6.0, style: bar, pad: ui.Insets.xy(8.0, 5.0), align: .Center }) { mut v =>
         if !p.history.is_empty() { action(mut v, "back", "← Back", .Back { remote }) }
@@ -89,7 +89,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let bg = paint(mut v, if over { tint() } else { ground() })
     let width = v.width()
     let short = width < 940.0 || v.height() < 680.0
-    let title = if remote { "Remote server" } else { "This Mac" }
+    let title = if remote && s.use_s3 { "S3 bucket" } else if remote { "Remote server" } else { "This Mac" }
     let count = p.selected.len()
     let online = !s.remote.path.is_empty()
     let ready = online && count > 0 && idle(s)
@@ -98,7 +98,7 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     v.col(title, ui.Box { h: .Fill, style: bg, gap: if short { 5.0 } else { 12.0 }, pad: ui.Insets.xy(pad, pad) }) { mut v =>
         if !idle(s) { v.describe(ui.DISABLED, "") }
         v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            icon(mut v, if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
+            icon(mut v, if remote && s.use_s3 { "externaldrive.fill" } else if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
             strong(mut v, title, 18.0)
             space(mut v)
             if !remote { action(mut v, "browse", "Browse…", .LocalFolder) }

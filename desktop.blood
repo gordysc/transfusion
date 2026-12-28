@@ -1,6 +1,8 @@
 namespace transfusion
 
 priv enum Event {
+    Provider { s3: bool }, RustDev,
+    Bucket { value: str }, Profile { value: str }, Region { value: str }, EndpointUrl { value: str },
     Tab, Activity, ClearActivity, Retry, EndDrag,
     Dragging { remote: bool, index: u64, over: bool },
     Drop { remote: bool, index: u64 }, Press { remote: bool, index: u64 },
@@ -29,6 +31,10 @@ priv struct Pane {
 }
 
 priv struct Desktop {
+    use_s3: bool = false,
+    bucket: str = "",
+    aws_options: S3Options = S3Options {},
+    rustfs: str = "",
     receipts: Vec<Receipt> = [],
     local_tab: bool = false,
     drawer: bool = false,
@@ -62,7 +68,7 @@ priv struct Desktop {
 
 priv struct Reply { data: Response = Response {}, error: str = "" }
 
-priv fn run_job(job: Request) -> Reply needs { std.sys.Process } {
+priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs } {
     try { Reply { data: dispatch(job)? } } catch {
         Invalid { message } => Reply { error: message },
         TransferError { message } => Reply { error: message },
@@ -70,7 +76,7 @@ priv fn run_job(job: Request) -> Reply needs { std.sys.Process } {
     }
 }
 
-priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>) needs { std.sys.Process } {
+priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>) needs { std.sys.Process, std.sys.Fs } {
     loop {
         let job = input.recv() catch { std.sync.ChannelClosed {} => return }
         let _ = output.try_send(run_job(job))
@@ -100,7 +106,7 @@ priv fn child_path(base: str, name: str) -> str {
 priv fn remote_parent(path: str) -> str {
     let slash = path.find_from("/", 7) ?? path.len()
     if slash == path.len() { return "$path/" }
-    if path.ends_with("/~") { return "${path[0..slash]}/" }
+    if !path.starts_with("s3://") && path.ends_with("/~") { return "${path[0..slash]}/" }
     let parent = std.path.parent(path) ?? ""
     if parent.len() <= slash { "${path[0..slash]}/" } else { parent }
 }
@@ -119,8 +125,17 @@ priv fn connection_options(s: Desktop, url: str) -> SftpOptions {
     options
 }
 
+priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> Request {
+    if s.use_s3 {
+        let s3 = if s.shortcut { S3Options { rustfs: true, endpoint_url: s.rustfs.clone() } } else { s.aws_options.clone() }
+        s3.home = s.home.clone()
+        return Request { remote: remote.clone(), operation, options: SftpOptions {}, s3 }
+    }
+    Request { remote: remote.clone(), operation, options: connection_options(s, remote) }
+}
+
 priv fn browse(mut s: Desktop, path: str) {
-    s.pending = .Some(Request { remote: path.clone(), operation: .Browse, options: connection_options(s, path) })
+    s.pending = .Some(storage_request(s, path, .Browse))
 }
 
 priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -136,7 +151,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     if !reply.error.is_empty() {
         s.error = true
         s.retry_after_refresh = false
-        s.status = if reply.error.contains("Host key verification failed") {
+        s.status = if s.use_s3 { reply.error.clone() } else if reply.error.contains("Host key verification failed") {
             if s.host == s.dev.host { "Docker host key changed. Run make docker/up to refresh it, then reconnect." }
             else { "Untrusted server. Choose a verified known hosts file in SSH options." }
         } else if job.options.password && reply.error.contains("Permission denied (") {
@@ -196,6 +211,11 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
     if s.error { s.status = "Ready" }
     s.error = false
     match event {
+        .Provider { s3 } => { s.use_s3 = s3; s.settings = false },
+        .Bucket { value } => s.bucket = value.clone(),
+        .Profile { value } => s.aws_options.profile = value.clone(),
+        .Region { value } => s.aws_options.aws_region = value.clone(),
+        .EndpointUrl { value } => s.aws_options.endpoint_url = value.clone(),
         .Auth { password } => s.options.password = password,
         .Username { value } => s.username = value.clone(),
         .Host { value } => s.host = value.clone(),
@@ -233,13 +253,37 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
             let item = s.servers[index].clone()
             toggle_server(mut s, item)?
         },
-        .Dev | .Connect | .Reconnect { .. } => {
+        .Dev | .RustDev | .Connect | .Reconnect { .. } => {
             if event is .Reconnect { index } {
                 if index >= s.servers.len() { return }
                 let server = s.servers[index].clone()
                 use_server(mut s, server)
             }
-            s.shortcut = event is .Dev
+            s.shortcut = event is .Dev || event is .RustDev
+            if event is .Dev { s.use_s3 = false }
+            if event is .RustDev { s.use_s3 = true }
+            if event is .Connect && !s.use_s3 && s.host.trim().starts_with("s3://") {
+                s.bucket = s.host.trim()
+                s.use_s3 = true
+                s.settings = false
+                s.status = "Check the AWS profile and region, then connect."
+                return
+            }
+            if s.use_s3 {
+                let bucket = if s.shortcut { "transfusion" } else { s.bucket.trim() }
+                let path = if bucket.starts_with("s3://") { bucket } else { "s3://$bucket" }
+                if (try object_path(path[5..path.len()])).is_err() {
+                    s.error = true
+                    s.status = "Enter a bucket or s3://bucket/folder without credentials."
+                    return
+                }
+                let end = path.find_from("/", 5) ?? path.len()
+                if end == path.len() { path = "$path/" }
+                else if path.ends_with("/") && end + 1 < path.len() { path = path[0..path.len() - 1].clone() }
+                s.status = "Connecting…"
+                browse(mut s, path)
+                return
+            }
             if event is .Dev {
                 if s.dev.host.is_empty() { return }
                 s.host = s.dev.host.clone()
@@ -364,13 +408,13 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
                 return
             }
             s.creating = false
-            s.pending = .Some(Request { remote: child_path(s.remote.path, s.folder), operation: .MakeDirectory, options: connection_options(s, s.remote.path) })
+            s.pending = .Some(storage_request(s, child_path(s.remote.path, s.folder), .MakeDirectory))
         },
         .Poll => (),
     }
 }
 
-priv fn desktop(local_server: bool) -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
+priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let executable = std.sys.Process.self_path() ?? ""
     let dev = dev_server(executable)
@@ -379,17 +423,20 @@ priv fn desktop(local_server: bool) -> u8 needs { std.sys.Process, ui.WindowHost
     defer remove_session_directory(directory)
     let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
     let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "" }
-    let model = Desktop { local: initial, options, home, dev }
+    let model = Desktop { local: initial, options, home, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
     }
     if local_server {
-        if model.dev.host.is_empty() {
+        if rustfs && model.rustfs.is_empty() {
+            model.error = true
+            model.status = "Run make docker/rustfs-open from the project folder."
+        } else if !rustfs && model.dev.host.is_empty() {
             model.error = true
             model.status = "Docker setup missing. Run make docker/open from the project folder."
         } else {
             try {
-                act(mut model, .Dev)?
+                act(mut model, if rustfs { .RustDev } else { .Dev })?
                 if model.pending is .Some(job) {
                     let reply = run_job(job)
                     finish(mut model, reply)?
@@ -412,7 +459,7 @@ priv fn desktop(local_server: bool) -> u8 needs { std.sys.Process, ui.WindowHost
                 try {
                     if event is .Poll {
                         if output.try_recv() is .Ok(reply) {
-                            if s.options.password && s.remote.path.is_empty() && !reply.error.is_empty() {
+                            if !s.use_s3 && s.options.password && s.remote.path.is_empty() && !reply.error.is_empty() {
                                 close_session(socket)
                             }
                             finish(mut s, reply)?
@@ -440,8 +487,9 @@ priv fn desktop(local_server: bool) -> u8 needs { std.sys.Process, ui.WindowHost
                             }
                             return
                         }
+                        if event is .RustDev { s.rustfs = rustfs_endpoint(executable) }
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
-                        if event is .Disconnect && s.options.password { close_session(socket) }
+                        if event is .Disconnect && !s.use_s3 && s.options.password { close_session(socket) }
                         act(mut s, event)?
                         if event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
                             cmds.focus(ui.key("frame").child("status").child("name"))

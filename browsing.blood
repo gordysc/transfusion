@@ -61,12 +61,16 @@ priv fn readable_size(size: str) -> str {
 // Accept only the exact loopback address written by docker/setup-sftp.sh.
 priv struct DevServer { host: str = "", dir: str = "" }
 
-priv fn dev_server(executable: str) -> DevServer needs { std.sys.Fs } {
+priv fn checkout(executable: str) -> str {
     let root = std.path.parent(executable) ?? ""
     if root.ends_with("/Contents/MacOS") {
         for _i in 0..3 { root = std.path.parent(root) ?? "" }
     }
-    let dir = "$root/.dev/sftp"
+    root
+}
+
+priv fn dev_server(executable: str) -> DevServer needs { std.sys.Fs } {
+    let dir = "${checkout(executable)}/.dev/sftp"
     let hosts = std.sys.Fs.read_text("$dir/known_hosts") ?? ""
     if !hosts.starts_with("[127.0.0.1]:") || !(std.sys.Fs.exists("$dir/id_ed25519") ?? false) {
         return DevServer {}
@@ -137,7 +141,7 @@ priv fn location(path: str, remote: bool) -> str {
     if !remote { return path.clone() }
     let start = path.find_from("/", 7) ?? path.len()
     let relative = path[start..path.len()].clone()
-    if relative == "/~" || relative.starts_with("/~/") { relative[1..relative.len()].clone() }
+    if !path.starts_with("s3://") && (relative == "/~" || relative.starts_with("/~/")) { relative[1..relative.len()].clone() }
     else { relative }
 }
 
@@ -154,7 +158,8 @@ priv fn open_location(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoErr
         s.remote.path[0..end].clone()
     } else { "" }
     let expanded = if raw.starts_with("~") {
-        if remote { "/$raw" } else { "${s.home}${raw[1..raw.len()]}" }
+        if remote && root.starts_with("s3://") { if raw == "~" { "/" } else { raw[1..raw.len()].clone() } }
+        else if remote { "/$raw" } else { "${s.home}${raw[1..raw.len()]}" }
     } else { raw.clone() }
     let path = "$root${std.path.normalize(expanded)}"
     navigate(mut s, remote, path)?

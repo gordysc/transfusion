@@ -3,6 +3,10 @@ namespace transfusion
 // Keep this allowlist independent of the SSH session and its transient state.
 @derive(std.Json, Eq)
 priv struct Favorite {
+    s3: bool = false,
+    profile: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
     host: str,
     username: str,
     password_mode: bool,
@@ -11,6 +15,11 @@ priv struct Favorite {
 }
 
 priv fn favorite(s: Desktop) -> Favorite {
+    if s.use_s3 {
+        return Favorite { s3: true, host: s.bucket.trim(), profile: s.aws_options.profile.trim(),
+            aws_region: s.aws_options.aws_region.trim(), endpoint_url: s.aws_options.endpoint_url.trim(),
+            username: "", password_mode: false, identity: "", known_hosts: "" }
+    }
     Favorite { host: s.host.trim(), username: s.username.trim(), password_mode: s.options.password,
         identity: if s.options.password { "" } else { s.options.identity.clone() },
         known_hosts: s.options.known_hosts.clone() }
@@ -52,6 +61,12 @@ priv fn toggle_server(mut s: Desktop, item: Favorite) needs { std.sys.Fs } fails
 }
 
 priv fn use_server(mut s: Desktop, item: Favorite) {
+    s.use_s3 = item.s3
+    if item.s3 {
+        s.bucket = item.host.clone()
+        s.aws_options = S3Options { profile: item.profile.clone(), aws_region: item.aws_region.clone(), endpoint_url: item.endpoint_url.clone() }
+        return
+    }
     s.host = item.host.clone()
     s.username = item.username.clone()
     s.options.password = item.password_mode
