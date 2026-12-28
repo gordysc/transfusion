@@ -1,6 +1,7 @@
 namespace transfusion
 
 priv enum Event {
+    Manage { kind: FileAction }, FileValue { value: str }, ApplyFile, Reveal,
     Provider { s3: bool }, RustDev,
     Bucket { value: str }, Profile { value: str }, Region { value: str }, EndpointUrl { value: str },
     Tab, Activity, ClearActivity, Retry, EndDrag,
@@ -31,6 +32,8 @@ priv struct Pane {
 }
 
 priv struct Desktop {
+    editing_file: Option<FileAction> = .None,
+    file_value: str = "",
     use_s3: bool = false,
     bucket: str = "",
     aws_options: S3Options = S3Options {},
@@ -69,7 +72,12 @@ priv struct Desktop {
 priv struct Reply { data: Response = Response {}, error: str = "" }
 
 priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs } {
-    try { Reply { data: dispatch(job)? } } catch {
+    try {
+        if job.operation is .Manage { kind, value } {
+            if kind == .Rename || kind == .Move || kind == .Duplicate { check_destination(job, value)? }
+        }
+        Reply { data: dispatch(job)? }
+    } catch {
         Invalid { message } => Reply { error: message },
         TransferError { message } => Reply { error: message },
         std.sys.IoError { kind, .. } => Reply { error: "I/O error $kind" },
@@ -194,6 +202,15 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
             s.batch.index += 1
             next_file(mut s)?
         },
+        .Manage { kind, .. } => {
+            s.status = match kind {
+                .Rename => "File renamed", .Move => "File moved", .Delete => "File deleted",
+                .Duplicate => "File duplicated", .Permissions => "Permissions updated",
+            }
+            s.remote.selected.clear()
+            let current = s.remote.path.clone()
+            browse(mut s, current)
+        },
         .MakeDirectory => {
             s.status = "Folder created"
             let current = s.remote.path.clone()
@@ -204,13 +221,17 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
 }
 
 priv fn idle(s: Desktop) -> bool {
-    s.pending.is_none() && s.confirm.is_none() && !s.creating && !s.editing_path
+    s.editing_file.is_none() && s.pending.is_none() && s.confirm.is_none() && !s.creating && !s.editing_path
 }
 
 priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.error { s.status = "Ready" }
     s.error = false
     match event {
+        .Reveal => (),
+        .Manage { kind } => begin_management(mut s, kind),
+        .FileValue { value } => s.file_value = value.clone(),
+        .ApplyFile => submit_management(mut s),
         .Provider { s3 } => { s.use_s3 = s3; s.settings = false },
         .Bucket { value } => s.bucket = value.clone(),
         .Profile { value } => s.aws_options.profile = value.clone(),
@@ -385,6 +406,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
         },
         .Confirm => { s.pending = s.confirm.clone(); s.confirm = .None },
         .Cancel => {
+            s.editing_file = .None
             s.confirm = .None
             s.creating = false
             s.editing_path = false
@@ -475,6 +497,16 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if s.confirm.is_some() && !(event is .Confirm) && !(event is .Skip) && !(event is .Cancel) { return }
                         if s.creating && !(event is .FolderName) && !(event is .Create) && !(event is .Cancel) { return }
                         if s.editing_path && !(event is .PathInput) && !(event is .Go) && !(event is .Cancel) { return }
+                        if s.editing_file.is_some() && !(event is .FileValue { .. }) && !(event is .ApplyFile) && !(event is .Cancel) { return }
+                        if event is .Reveal {
+                            let cmd = std.sys.command("/usr/bin/open")
+                            cmd.args = ["-R"]
+                            for i in s.local.selected { cmd.args.push(child_path(s.local.path, s.local.items[i].name)) }
+                            if s.local.selected.is_empty() { cmd.args = [s.local.path.clone()] }
+                            let result = std.sys.Process.run_status(cmd)?
+                            if result.status != (std.sys.Exit.Code { code: 0 }) { s.error = true; s.status = "Could not reveal selection in Finder." }
+                            return
+                        }
                         if event is .LocalFolder {
                             let folder = choose_path(true)?
                             if !folder.is_empty() { navigate(mut s, false, folder)? }
@@ -491,7 +523,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
                         if event is .Disconnect && !s.use_s3 && s.options.password { close_session(socket) }
                         act(mut s, event)?
-                        if event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
+                        if event is .Manage { .. } || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
                             cmds.focus(ui.key("frame").child("status").child("name"))
                         }
                     }

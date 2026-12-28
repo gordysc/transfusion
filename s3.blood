@@ -183,6 +183,24 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs 
         let uri = "s3://${path.bucket}/${path.key}"
         match operation {
             .List | .Browse => return object_listing(list_objects(opts, path, false)?, prefix(path.key))?,
+            .Manage { kind, value } => {
+                if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions {
+                    fail Invalid { message: "Choose an S3 file." }
+                }
+                if kind != .Delete {
+                    if !value.starts_with("s3://${path.bucket}/") { fail Invalid { message: "Choose a location in this bucket." } }
+                    let _ = object_path(value[5..value.len()])?
+                    let _ = aws(opts, ["s3", "cp", uri, value.clone(), "--only-show-errors"])?
+                }
+                if kind != .Duplicate {
+                    let _ = aws(opts, ["s3api", "delete-object", "--bucket=${path.bucket}", "--key=${path.key}"]) catch {
+                        Invalid { message } | TransferError { message } => {
+                            if kind == .Delete { fail TransferError { message } }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                    }
+                }
+            },
             .MakeDirectory => {
                 if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
                 create_marker(opts, path.bucket, prefix(path.key))?

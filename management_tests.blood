@@ -1,0 +1,78 @@
+namespace transfusion
+
+test "management prompts, validation and cancellation do not write" {
+    provide { std.sys.Host } {
+        let s = Desktop { remote: Pane { path: "sftp://box/~", items: [Entry { name: "test", folder: false, mode: "640" }], selected: [0] } }
+        act(mut s, .Manage { kind: .Permissions })?
+        assert s.file_value == "640" && !idle(s)
+        act(mut s, .FileValue { value: "888" })?
+        act(mut s, .ApplyFile)?
+        assert s.error && s.pending.is_none()
+        act(mut s, .Cancel)?
+        act(mut s, .Manage { kind: .Delete })?
+        assert s.pending.is_none()
+        act(mut s, .Cancel)?
+        assert idle(s) && s.pending.is_none()
+        act(mut s, .Manage { kind: .Rename })?
+        act(mut s, .FileValue { value: "../file" })?
+        act(mut s, .ApplyFile)?
+        assert s.error && s.pending.is_none()
+        assert mode_digits("-rw-r-----") == "640"
+        assert (try batch(.Manage { kind: .Delete, value: "" }, "/a*")).is_err()
+    }
+}
+
+priv fn run_pending(mut s: Desktop) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    while s.pending.clone() is .Some(job) {
+        finish(mut s, run_job(job))?
+        if s.error { std.sys.Stdio.eprintln(s.status); return }
+    }
+}
+
+test "manage disposable remote files" {
+    provide { std.sys.Host } {
+        assert valid_mode("600") && !valid_mode("6000")
+        let .Some(binary) = std.sys.Env.var("TF_MANAGE_BINARY") else { return }
+        let tmp = std.r#test.TempDir.with_prefix("tf-actions")?
+        defer tmp.close_quiet()
+        let name = std.sys.Env.var("TF_MANAGE_NAME") ?? ""
+        assert name.starts_with("tf-actions-") && !name.contains("/")
+        std.sys.Fs.write_atomic("${tmp.path()}/$name", "temporary content")?
+        for s3 in [false, true] {
+            let s = Desktop { home: std.sys.Env.var("HOME") ?? "", local: local_pane(tmp.path())?,
+                dev: dev_server(binary), rustfs: rustfs_endpoint(binary) }
+            act(mut s, if s3 { .RustDev } else { .Dev })?
+            run_pending(mut s)?
+            assert !s.error
+            let root = s.remote.path.clone()
+            let dir = child_path(root, "$name-dir")
+            s.pending = .Some(storage_request(s, dir, .MakeDirectory))
+            run_pending(mut s)?
+            assert !s.error
+            act(mut s, .Drop { remote: false, index: 0 })?
+            run_pending(mut s)?
+            assert !s.error
+            for step in 0..7 {
+                if step == 0 && s3 { continue }
+                let wanted = if step >= 3 && step <= 4 { "$name copy" } else if step == 6 { "$name renamed" } else { "$name" }
+                s.remote.selected.clear()
+                for i in 0..s.remote.items.len() {
+                    if s.remote.items[i].name == wanted { s.remote.selected.push(i) }
+                }
+                assert s.remote.selected.len() == 1
+                let kind: FileAction = if step == 0 { .Permissions } else if step == 1 || step == 2 { .Duplicate }
+                    else if step == 3 { .Move } else if step == 5 { .Rename } else { .Delete }
+                act(mut s, .Manage { kind })?
+                let value = if step == 0 { "600" } else if step == 3 { location(dir, true) }
+                    else if step == 5 { "$name renamed" } else { "$name copy" }
+                act(mut s, .FileValue { value })?
+                act(mut s, .ApplyFile)?
+                run_pending(mut s)?
+                if step == 2 { assert s.error && s.status.contains("already exists"); continue }
+                assert !s.error
+                if step == 3 { act(mut s, .Jump { remote: true, path: dir.clone() })?; run_pending(mut s)? }
+                if step == 4 { act(mut s, .Jump { remote: true, path: root.clone() })?; run_pending(mut s)? }
+            }
+        }
+    }
+}

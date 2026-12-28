@@ -117,6 +117,11 @@ docker/rustfs-open: docker/rustfs-up app/bundle
 docker/rustfs-test: docker/rustfs-up app/build
 	sh docker/test-rustfs.sh
 
+## docker/manage-test: test file actions against both local servers
+.PHONY: docker/manage-test
+docker/manage-test: docker/up docker/rustfs-up app/build
+	sh docker/test-management.sh
+
 ## docker/down: stop both servers and preserve data and host keys
 .PHONY: docker/down
 docker/down:

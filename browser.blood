@@ -78,7 +78,8 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
                 icon(mut v, if p.query.is_empty() { "folder" } else { "magnifyingglass" }, 32.0, muted())
                 strong(mut v, if p.query.is_empty() { "No visible files" } else { "No matching files" }, 15.0)
-                if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
+                if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
+            if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
             }
         }
     }
@@ -105,9 +106,19 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
             action(mut v, "refresh", "Refresh", .Refresh { remote })
         }
+        if remote && count == 1 && !p.items[p.selected[0]].folder && idle(s) {
+            v.row("manage", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                for kind in [FileAction.Rename, FileAction.Move, FileAction.Duplicate, FileAction.Permissions, FileAction.Delete] {
+                    if kind == .Permissions && s.use_s3 { continue }
+                    let label = if kind == .Permissions && short { "Mode" } else { action_name(kind) }
+                    action(mut v, label, label, .Manage { kind })
+                }
+            }
+        }
         breadcrumbs(p, remote, s.home, mut v)
         v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
+            if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
             if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
             action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
         }

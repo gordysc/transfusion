@@ -113,7 +113,7 @@ pub fn main() -> u8 {
                 .Download { .. } => std.sys.Stdio.eprintln("Download complete."),
                 .MakeDirectory => std.sys.Stdio.eprintln("Directory created."),
                 .List => std.sys.Stdio.write_out(output.text)?,
-                .Browse => (),
+                .Browse | .Manage { .. } => (),
             }
             0
         } catch {

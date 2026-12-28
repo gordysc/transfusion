@@ -83,6 +83,26 @@ containing control characters or backslashes. Uploads skip symbolic links.
 Click **Name** or **Size** to sort, then click again to reverse. Refreshing
 keeps your search and selected names. **New folder** works on either side.
 
+### Manage files
+
+Select one remote file to reveal **Rename**, **Move**, **Duplicate** and
+**Delete**. Enter a folder path for Move, such as `/reports` or `~/archive`.
+Use a name without slashes for Rename or Duplicate. Delete requires a
+separate confirmation. Escape cancels the prompt.
+
+The app checks for an existing destination before writing. Another client
+could still create a file between the check and the write. S3 moves and
+renames copy the object within its bucket and then delete the source.
+SFTP duplication requires server support for OpenSSH's copy-data extension.
+SFTP **Permissions** (shown as **Mode** in compact windows) accepts three
+octal digits such as `644`. Special permission bits are not preserved.
+
+Click **Finder** or press **⇧⌘R** to reveal selected local items. With no
+selection this opens the current local folder.
+
+Run `make docker/manage-test` to exercise file operations against both
+development servers. See the [workflow roadmap](ROADMAP.md) for upcoming work.
+
 ### Save a connection
 
 After connecting to a non-local profile, click **Save server**. Click the saved entry on the
