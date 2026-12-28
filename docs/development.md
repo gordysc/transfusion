@@ -8,7 +8,8 @@ Blood’s pinned UI packages.
 - `make app/open` builds `Transfusion.app`, signs it locally and launches it.
   You can move a copy to Applications.
 - `./transfusion` also opens the GUI after a build. Keep `macos/askpass`
-  alongside the source when running it. The app bundle includes its own copy.
+  and `assets/icon.png` alongside the source when running it. The app bundle
+  includes its own copies.
 - The Make targets run `blood pkg fetch` to verify the packages in
   `package.lock`. If a direct Blood command reports a missing package
   provenance receipt, run `make app/deps` before retrying.

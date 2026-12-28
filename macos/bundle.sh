@@ -17,3 +17,5 @@ sips -z 1024 1024 assets/icon.png --out "$icons/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$icons" -o "$contents/Resources/Transfusion.icns"
 codesign --force --sign - Transfusion.app
 codesign --verify --strict Transfusion.app
+# macOS caches icons by the bundle's modification date, which changes inside it leave alone.
+touch Transfusion.app

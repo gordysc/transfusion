@@ -1,0 +1,22 @@
+namespace transfusion
+
+priv extern service Dock {
+    fn set_icon(path: [u8]) = "transfusion_set_dock_icon"
+}
+
+// Transfusion.app declares its icon in Info.plist. A bare executable has none,
+// so macOS shows its generic "exec" icon unless the app sets one itself.
+priv fn dock_icon(executable: str) -> str {
+    let dir = std.path.parent(executable) ?? ""
+    if dir.is_empty() || dir.ends_with("/Contents/MacOS") { "" } else { "$dir/assets/icon.png" }
+}
+
+priv fn show_dock_icon(executable: str) needs { Dock } {
+    let path = dock_icon(executable)
+    if !path.is_empty() { Dock.set_icon(std.bytes.of_str(path).view_of()) }
+}
+
+test "only the bare executable sets its own Dock icon" {
+    assert dock_icon("/code/transfusion/transfusion") == "/code/transfusion/assets/icon.png"
+    assert dock_icon("/Applications/Transfusion.app/Contents/MacOS/transfusion") == ""
+}

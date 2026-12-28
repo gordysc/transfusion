@@ -98,7 +98,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         try {
             if args.is_empty() || (args.len() == 1 && (args[0] == "--docker" || args[0] == "--rustfs")) {
-                return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop(!args.is_empty(), !args.is_empty() && args[0] == "--rustfs") }
+                return provide { ui.WindowHost, Dock, std.tasks.PoolTasks } { desktop(!args.is_empty(), !args.is_empty() && args[0] == "--rustfs") }
             }
             if args[0] == "--help" || args[0] == "-h" {
                 std.sys.Stdio.write_out("${usage()}\n")?
