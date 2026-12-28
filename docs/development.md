@@ -10,7 +10,7 @@ The first build fetches Blood’s pinned UI packages.
   missing. The Make targets verify the wgpu-native v29.0.1.1 archive by SHA-256
   and use Bubblewrap to expose its headers and library to Blood for that
   command only. Keep `.dev/wgpu-29.0.1.1`, `linux/askpass` and the Python
-  helpers in `macos/` beside the executable. The Swift workspace is macOS-only.
+  helpers in `helpers/` beside the executable. The Swift workspace is macOS-only.
 - On macOS, `make app/open` builds `Transfusion.app`, signs it locally and launches it.
   Use `make app/install` to build and copy it to Applications.
 - On macOS, `./transfusion` also opens the GUI after `make app/build`. Keep `transfusion-ui`, `macos/askpass`
@@ -44,10 +44,10 @@ hosts, byte-for-byte transfers, unusual filenames, recursive copies and errors.
 
 ## Architecture and storage providers
 
-The GUI in `window.blood` renders the panes and controls. The model in
-`desktop.blood` sends requests to a background worker and applies replies
-on the UI thread. The CLI in `main.blood` builds the same requests.
-In `storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
+The GUI in `src/app/window.blood` renders the panes and controls. The model in
+`src/app/desktop.blood` sends requests to a background worker and applies replies
+on the UI thread. The CLI in `src/cli/main.blood` builds the same requests.
+In `src/storage/storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
 and passes it the address without the scheme and the operation. The layer
 handles provider-specific paths, credentials, streaming and errors.
 
@@ -55,8 +55,8 @@ The SFTP adapter uses the system OpenSSH tools. The S3 adapter uses AWS CLI v2
 for credentials, request signing and file transfers. Each adapter only needs
 its own tools.
 
-For another service such as Dropbox, add a layer alongside `sftp.blood` and
-`s3.blood`, register its scheme in `dispatch`, and supply its configuration
+For another service such as Dropbox, add a layer folder alongside `src/storage/sftp/` and
+`src/storage/s3/`, register its scheme in `dispatch`, and supply its configuration
 when constructing the layer.
 Return structured entries for `Browse` so the GUI can display files and folders.
 Keep provider-specific options out of `Storage.execute`. Define how the provider
@@ -146,7 +146,7 @@ a temporary certificate and removes the service on exit. It covers plain
 FTP, explicit and implicit FTPS, HTTP and HTTPS, including invalid logins,
 untrusted certificates, Unicode filenames and recursive binary transfers.
 
-Keep `macos/classic.py` beside the checkout binary in its original directory.
+Keep `helpers/classic.py` beside the checkout binary in its original directory.
 The bundle copies the helper into Resources. It requires Python 3.9 or later
 and uses only the standard library.
 

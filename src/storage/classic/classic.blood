@@ -311,7 +311,7 @@ priv layer OpenClassic(
         let server = classic_address(address)?
         if prompt && server.user.is_empty() { fail Invalid { message: "Include a username before @ when using --password." } }
         let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
-        let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/classic.py" } else { "$dir/macos/classic.py" }
+        let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/classic.py" } else { "$dir/helpers/classic.py" }
         let value = ""
         let action = match operation {
             .List | .Browse => "ls",
