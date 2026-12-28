@@ -27,7 +27,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         let fd = Darwin.open(file.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Problem("Cannot open the transfer queue.") }
         lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Problem("The workspace is already open.") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Problem("Transfusion is already open.") }
     }
 
     private var file: URL { dir.appendingPathComponent("queue.json") }

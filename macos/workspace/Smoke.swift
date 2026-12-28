@@ -10,6 +10,12 @@ func smokeTest() throws {
         let drive = try JSONDecoder().decode(Saved.self, from: Data(data.utf8)).place()
         precondition(drive.address == provider + "://work/Docs" && drive.flags.isEmpty)
     }
+    for scheme in classicSchemes {
+        let data = #"{"scheme":"\#(scheme)","host":"server/files","username":"dev","password_mode":true,"identity":"","known_hosts":""}"#
+        let record = try JSONDecoder().decode(Saved.self, from: Data(data.utf8))
+        let location = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(record)).place()
+        precondition(location.address == scheme + "://dev@server/files" && location.flags == ["--password"])
+    }
     let root = fm.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("workspace-" + UUID().uuidString)
     try privateFolder(root)
@@ -95,6 +101,9 @@ func smokeTest() throws {
     }
     let remote = try ssh.child("a file")
     try remote.write(from: first.url)
+    try remote.run(["set-mode", remote.address, "640"])
+    let listing = try ssh.list()
+    precondition(listing.first { $0.name == remote.leaf }?.mode == "640")
     let sshDuplicate = try Plan.build(ssh, ssh, items: ssh.list(), mode: "Duplicate", name: "duplicate")
     try execute(sshDuplicate.approved(mirror: false))
     let relay = try Plan.build(ssh, s3, items: ssh.list(), mode: "Copy")

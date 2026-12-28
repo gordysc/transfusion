@@ -28,15 +28,35 @@ struct PaneView: View {
     @State private var naming = ""
     @State private var name = ""
     @State private var targeted = false
-    @State private var showHidden = false
-    var saved: [Saved] {
-        guard let data = try? Data(contentsOf: support.appendingPathComponent("servers.json"))
-        else { return [] }
-        return (try? JSONDecoder().decode([Saved].self, from: data)) ?? []
+    @State private var connecting = false
+
+    @State private var permissions = false
+    @State private var bySize = false
+    @State private var descending = false
+
+    var visible: [Item] {
+        pane.entries.filter {
+            (pane.showHidden || !$0.name.hasPrefix(".")) &&
+                (pane.query.isEmpty || $0.name.localizedCaseInsensitiveContains(pane.query))
+        }.sorted { a, b in
+            if a.folder != b.folder { return a.folder }
+            let x = Int(a.size) ?? 0, y = Int(b.size) ?? 0
+            if bySize && x != y { return descending ? x > y : x < y }
+            return a.name.localizedStandardCompare(b.name) == (descending ? .orderedDescending : .orderedAscending)
+        }
+    }
+
+    func sortButton(_ size: Bool) -> some View {
+        Button((size ? "Size" : "Name") + (size == bySize ? (descending ? " ↓" : " ↑") : "")) {
+            descending = size == bySize && !descending
+            bySize = size
+        }.buttonStyle(.plain)
     }
 
     var connection: some View {
         Menu {
+            Button("New connection…") { connecting = true }
+            Button("Mac home") { pane.home() }
             Button("Choose Mac folder…") {
                 let picker = NSOpenPanel()
                 picker.canChooseDirectories = true; picker.canChooseFiles = false
@@ -45,50 +65,82 @@ struct PaneView: View {
             Button("Local Docker SFTP") { pane.dev() }
             Button("Local RustFS") { pane.load(Place(root: "s3://transfusion", flags: ["--rustfs"])) }
             Divider()
-            ForEach(Array(saved.enumerated()), id: \.offset) { _, server in
-                Button(server.host + "  " + (server.profile ?? server.username)) {
+            ForEach(Array(desk.servers.enumerated()), id: \.offset) { _, server in
+                Button(server.label) {
                     do { try pane.load(server.place()) } catch { pane.error = error.localizedDescription }
                 }
             }
+            if !desk.servers.isEmpty {
+                Menu("Remove saved server") {
+                    ForEach(Array(desk.servers.enumerated()), id: \.offset) { index, server in
+                        Button(server.label) {
+                            var next = desk.servers
+                            next.remove(at: index)
+                            do { try desk.save(next) } catch { pane.error = error.localizedDescription }
+                        }
+                    }
+                }
+            }
         } label: { Label(pane.place.title, systemImage: pane.place.local ? "desktopcomputer" : "server.rack") }
-            .fixedSize().hand()
+            .frame(maxWidth: 200).hand()
+    }
+
+    var copyLabel: String {
+        let title = pane.place.local == other.place.local ? "Copy" : pane.place.local ? "Upload" : "Download"
+        return left ? title + " →" : "← " + title
     }
 
     var controls: some View {
         HStack {
             connection
+            Button("Connect…") { connecting = true }.hand()
             Spacer()
             Button { if let p = pane.history.last { pane.load(p, back: true) } } label: {
                 Image(systemName: "arrow.left")
             }.disabled(pane.history.isEmpty)
             Button { pane.load(pane.place.parent) } label: { Image(systemName: "arrow.up") }
             Button { pane.load(pane.place) } label: { Image(systemName: "arrow.clockwise") }
-            Menu("Actions") {
-                Button("Sync to opposite pane…") { desk.plan(pane, other, "Sync") }
-                Button("Move to opposite pane…") { desk.plan(pane, other, "Move") }
-                    .disabled(pane.selected.isEmpty)
-                ForEach(["Rename", "Duplicate"], id: \.self) { action in
-                    Button(action + "…") {
-                        naming = action
-                        name = (action == "Duplicate" ? "Copy of " : "") + (pane.selected.first?.name ?? "")
-                    }.disabled(pane.selected.count != 1)
-                }
-                Button("Edit in…") {
-                    if let item = pane.selected.first, let p = try? pane.place.child(item.name) { desk.edit(p) }
-                }.disabled(pane.place.local || pane.selected.count != 1 || pane.selected.first?.folder == true)
-                Button("Delete…", role: .destructive) { desk.plan(pane, other, "Delete") }
-                    .disabled(pane.selected.isEmpty)
-                Divider()
-                Toggle("Show hidden files", isOn: $showHidden)
-            }.fixedSize().hand().disabled(pane.loading || other.loading || queue.paused)
+            Menu("Actions") { actions(pane.selection) }
+                .fixedSize().hand().disabled(pane.loading || other.loading || queue.paused)
         }
+    }
+
+    @ViewBuilder func actions(_ ids: Set<String>) -> some View {
+        let items = pane.entries.filter { ids.contains($0.id) }
+        Button("New folder…") { name = ""; naming = "New folder" }
+        if pane.place.local {
+            Button("Show in Finder") {
+                if items.isEmpty { NSWorkspace.shared.open(pane.place.url) }
+                else { NSWorkspace.shared.activateFileViewerSelecting(items.map { pane.place.url.appendingPathComponent($0.name) }) }
+            }
+        } else if pane.place.root.hasPrefix("sftp://") {
+            Button("Permissions…") { pane.selection = ids; permissions = true }
+                .disabled(!items.contains(where: \.editable) || queue.running)
+        }
+        Button("Sync to opposite pane…") { desk.plan(pane, other, "Sync") }
+        Button("Move to opposite pane…") { pane.selection = ids; desk.plan(pane, other, "Move") }
+            .disabled(items.isEmpty)
+        ForEach(["Rename", "Duplicate"], id: \.self) { action in
+            Button(action + "…") {
+                pane.selection = ids
+                naming = action
+                name = (action == "Duplicate" ? "Copy of " : "") + (items.first?.name ?? "")
+            }.disabled(items.count != 1)
+        }
+        Button("Edit in…") {
+            if let item = items.first, let p = try? pane.place.child(item.name) { desk.edit(p) }
+        }.disabled(pane.place.local || items.count != 1 || items.first?.folder == true)
+        Button("Delete…", role: .destructive) { pane.selection = ids; desk.plan(pane, other, "Delete") }
+            .disabled(items.isEmpty)
+        Divider()
+        Toggle("Show hidden files", isOn: $pane.showHidden)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             controls
             HStack {
-                TextField("Local path, sftp:// or s3://", text: $pane.address).onSubmit { pane.go() }
+                TextField("Local path or remote URL", text: $pane.address).onSubmit { pane.go() }
                 Button("Go") { pane.go() }.hand()
             }
             TextField("Filter this folder", text: $pane.query)
@@ -99,15 +151,17 @@ struct PaneView: View {
             }
             if !pane.error
                 .isEmpty { Text(pane.error).foregroundStyle(red).textSelection(.enabled).lineLimit(4) }
+            HStack {
+                sortButton(false)
+                Spacer()
+                sortButton(true)
+            }.foregroundStyle(.secondary)
             List(selection: $pane.selection) {
-                ForEach(pane.entries
-                    .filter {
-                        (showHidden || !$0.name.hasPrefix(".")) &&
-                            (pane.query.isEmpty || $0.name.localizedCaseInsensitiveContains(pane.query))
-                    }) { item in
-                        row(item).tag(item.id)
-                    }
+                ForEach(visible) { item in row(item).tag(item.id) }
             }.listStyle(.plain).scrollContentBackground(.hidden)
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if !pane.loading && !other.loading && !queue.paused { actions(ids) }
+                }
                 .overlay {
                     if pane.loading { ProgressView() }
                     else if pane.entries.isEmpty { Text("Empty folder").foregroundStyle(.secondary) }
@@ -122,16 +176,29 @@ struct PaneView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Sync…") { desk.plan(pane, other, "Sync") }.hand()
-                Button(left ? "Copy →" : "← Copy") { desk.plan(pane, other, "Copy") }
+                Button(copyLabel) { desk.plan(pane, other, "Copy") }
                     .buttonStyle(.borderedProminent).disabled(pane.selection.isEmpty).hand()
             }.disabled(queue.paused || pane.loading || other.loading)
         }.padding(16).background(targeted ? red.opacity(0.15) : Color.black)
-            .onAppear { if !pane.initialized { pane.load(pane.place) } }
-            .onChange(of: queue.revision) { pane.load(pane.place) }
-            .onChange(of: showHidden) { pane.selection.removeAll() }
+            .onChange(of: queue.revision, initial: true) {
+                if !pane.initialized || pane.revision != queue.revision {
+                    pane.revision = queue.revision
+                    if !pane.loading { pane.load(pane.place) }
+                }
+            }
+            .onChange(of: pane.showHidden) { pane.selection.removeAll() }
+            .sheet(isPresented: $permissions) { PermissionSheet(pane: pane) }
+            .sheet(isPresented: $connecting) { ConnectionSheet(desk: desk, pane: pane) }
             .alert(naming, isPresented: Binding(get: { !naming.isEmpty }, set: { if !$0 { naming = "" } })) {
                 TextField("New name", text: $name)
-                Button("Preview") { let action = naming; desk.plan(pane, pane, action, name: name) }
+                if naming == "New folder" {
+                    Button("Create") {
+                        do { try queue.start([Change(step: .mkdir, target: pane.place.child(name))]) }
+                        catch { pane.error = error.localizedDescription }
+                    }.disabled(name.isEmpty)
+                } else {
+                    Button("Preview") { desk.plan(pane, pane, naming, name: name) }
+                }
                 Button("Cancel", role: .cancel) {}
             }
     }
@@ -142,6 +209,7 @@ struct PaneView: View {
                 .foregroundStyle(item.folder ? red : .secondary)
             Text(item.name).lineLimit(1).truncationMode(.middle)
             Spacer()
+            if let mode = item.mode, !mode.isEmpty { Text(mode).foregroundStyle(.secondary) }
             if !pane.place.local, let source = try? pane.place.child(item.name) {
                 ExportIcon(source: source, folder: item.folder).frame(width: 22, height: 20)
             }
@@ -170,7 +238,8 @@ struct Preview: View {
     @State private var mirror = false
     @State private var confirm = false
     @State private var error = ""
-    var approved: [Change] { plan.approved(mirror: mirror) }
+    @State private var skip = false
+    var approved: [Change] { plan.approved(mirror: mirror).filter { !skip || $0.step != .replace } }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(plan.title + " preview").font(.title2.bold())
@@ -179,12 +248,15 @@ struct Preview: View {
             }
             if plan.changes
                 .contains(where: \.relay) { Text("Files pass through a private temporary folder on this Mac.") }
+            if !plan.moving && plan.changes.contains(where: { $0.step == .replace }) {
+                Toggle("Skip existing files", isOn: $skip)
+            }
             if plan.sync { Toggle("Delete unmatched destination items", isOn: $mirror).tint(red) }
             Text("Includes hidden files and nested folders. Review all replacements.")
                 .foregroundStyle(.secondary)
             List(plan.changes) { c in
                 HStack {
-                    Text(c.step == .keep ? (mirror ? "Delete" : "Keep") : c.step.rawValue)
+                    Text(skip && c.step == .replace ? "Skip" : c.step == .keep ? (mirror ? "Delete" : "Keep") : c.step.rawValue)
                         .foregroundStyle(c.destructive || c
                             .step == .conflict || (mirror && c.step == .keep) ? red : Color.primary).frame(
                             width: 125,

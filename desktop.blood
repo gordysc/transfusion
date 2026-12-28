@@ -1,7 +1,7 @@
 namespace transfusion
 
 priv enum Event {
-    Workspace, Actions, ContextMenu { index: u64, x: f32, y: f32 }, CloseMenu,
+    Actions, ContextMenu { index: u64, x: f32, y: f32 }, CloseMenu,
     Manage { kind: FileAction }, FileValue { value: str }, TogglePermission { index: u64 }, ApplyFile, Reveal,
     Classic { scheme: str },
     Provider { s3: bool }, RustDev,
@@ -266,7 +266,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
     match event {
         .Actions => open_file_menu(mut s, .Header, .None),
         .ContextMenu { index, x, y } => open_file_menu(mut s, .Context { x, y }, .Some(index)),
-        .CloseMenu | .Workspace | .Reveal => (),
+        .CloseMenu | .Reveal => (),
         .Manage { kind } => begin_management(mut s, kind),
         .FileValue { value } => {
             if editing_permissions(s) { type_mode(mut s, value) } else { s.file_value = value.clone() }
@@ -583,31 +583,6 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         else { cmds.after(std.time.millis(90), .Poll); return }
                     } else {
                         if s.drag.is_some() && !(event is .Dragging { .. }) && !(event is .EndDrag) && !(event is .Drop { .. }) && !(event is .Press { .. }) { return }
-                        if event is .Workspace && std.os.macos() {
-                            let dir = std.path.parent(executable) ?? "."
-                            let cmd = std.sys.command("/usr/bin/open")
-                            cmd.args = ["$dir/Workspace.app", "--args", "--folders", s.local.path.clone()]
-                            if s.remote.path.starts_with("sftp://") || (s.use_s3 && !s.remote.path.is_empty()) {
-                                cmd.args.push(s.remote.path.clone())
-                                let config = storage_request(s, s.remote.path, .Browse)
-                                if config.s3.rustfs { cmd.args.push("--rustfs") }
-                                else if s.use_s3 {
-                                    if !config.s3.provider.is_empty() { cmd.args.push("--provider"); cmd.args.push(config.s3.provider.clone()) }
-                                    if !config.s3.account.is_empty() { cmd.args.push("--account"); cmd.args.push(config.s3.account.clone()) }
-                                    if !config.s3.project.is_empty() { cmd.args.push("--project"); cmd.args.push(config.s3.project.clone()) }
-                                    if !config.s3.profile.is_empty() { cmd.args.push("--profile"); cmd.args.push(config.s3.profile.clone()) }
-                                    if !config.s3.aws_region.is_empty() { cmd.args.push("--region"); cmd.args.push(config.s3.aws_region.clone()) }
-                                    if !config.s3.endpoint_url.is_empty() { cmd.args.push("--endpoint-url"); cmd.args.push(config.s3.endpoint_url.clone()) }
-                                } else {
-                                    if config.options.password { cmd.args.push("--password") }
-                                    else if !config.options.identity.is_empty() { cmd.args.push("-i"); cmd.args.push(config.options.identity.clone()) }
-                                    if !config.options.known_hosts.is_empty() { cmd.args.push("--known-hosts"); cmd.args.push(config.options.known_hosts.clone()) }
-                                }
-                            }
-                            let result = std.sys.Process.run_status(cmd)?
-                            if result.status != (std.sys.Exit.Code { code: 0 }) { s.error = true; s.status = "Build the workspace with make app/bundle." }
-                            return
-                        }
                         if event is .Activity && !editing_permissions(s) { s.drawer = !s.drawer; return }
                         if s.pending.is_some() {
                             if event is .Stop { s.batch.stopping = true }

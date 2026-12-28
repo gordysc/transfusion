@@ -29,8 +29,6 @@ test "render window" {
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-start.png")
-        let workspace = ui.key("window").child("frame").child("header").child("workspace")
-        assert scene.rect_of(workspace).is_some() == std.os.macos()
         let panes = ui.key("window").child("frame").child("panes")
         assert cursor_for(scene, panes.child(local_title()).child("filter").child("hidden")) is .Pointer
         let form = panes.child("connection").child("details").child("form")
