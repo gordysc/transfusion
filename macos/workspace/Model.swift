@@ -186,16 +186,12 @@ struct Edit: Codable, Identifiable {
         saved = try digest(copy)
         savedStat = try? localVersion(url.path).etag
         let remoteVersion = try source.version()
-        if copyVersion.size <= chunk {
-            let check = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
-            defer { try? fm.removeItem(at: check) }
-            try source.read(to: check)
-            guard try digest(check) == saved
-            else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
-        } else {
-            guard remoteVersion.size == copyVersion.size
-            else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
+        var verified = remoteVersion.size == copyVersion.size
+        if verified && source.s3 && isSinglePartETag(remoteVersion.etag) {
+            verified = try md5ETag(copy) == remoteVersion.etag
         }
+        guard verified
+        else { throw Problem("Remote edit could not be verified. Your working copy is preserved.") }
         baseline = remoteVersion.etag
         try persist()
     }

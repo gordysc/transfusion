@@ -321,6 +321,48 @@ func smokeTest() throws {
     precondition(perfCount == 500)
     precondition(perfElapsed < .seconds(5), "500-file copy took too long: \(perfElapsed)")
 
+    // Metadata-first remote planning: zero network calls for Delete, Copy, and Sync when Item.version is present.
+    let legacyItem = try JSONDecoder().decode(Item.self, from: Data(#"{"name":"old","folder":false,"size":"5","link":false}"#.utf8))
+    precondition(legacyItem.versionToken == nil)
+    let versionedItem = try JSONDecoder().decode(Item.self, from: Data(#"{"name":"f","folder":false,"size":"5","link":false,"version":"sftp:5:644:Dec-28-04:15"}"#.utf8))
+    precondition(versionedItem.versionToken == "sftp:5:644:Dec-28-04:15")
+    let fakeRemote = try Place.parse("sftp://unreachable.invalid/dir")
+    let fakeS3 = try Place.parse("s3://unreachable-bucket/dir")
+    precondition(itemDate(versionedItem, place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "s", folder: false, size: "5", version: "sftp:5:Dec 28 04:15"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "y", folder: false, size: "5", version: "sftp:5:644:Dec-28-2024"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "m", folder: false, size: "5", version: "ftp:5:20261228041530"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "fl", folder: false, size: "5", version: "ftp:5:Dec-28-04:15"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "c", folder: false, size: "5", version: "cloud:5:2026-12-28T04:15:30Z"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "d", folder: false, size: "5", version: "drive:5:2026-12-28T04:15:30.123456Z:id1"), place: fakeRemote) != nil)
+    precondition(itemDate(Item(name: "w", folder: false, size: "5", version: "dav:5:Mon, 28 Dec 2026 04:15:00 GMT|\"e1\""), place: fakeRemote) != nil)
+    let etag = try md5ETag(first.url)
+    precondition(isSinglePartETag(etag) && !isSinglePartETag("\"abc-2\""))
+    let delPlan = try Plan.build(fakeRemote, a, items: [versionedItem], mode: "Delete")
+    precondition(delPlan.changes.count == 1 && delPlan.changes[0].step == .delete && delPlan.changes[0].before == versionedItem.versionToken)
+    var dlPlan = Plan(title: "Copy")
+    try dlPlan.compare(fakeRemote, a, items: [versionedItem], existing: [])
+    precondition(dlPlan.changes.count == 1 && dlPlan.changes[0].step == .copy && dlPlan.changes[0].original == versionedItem.versionToken)
+    let firstAttr = try fm.attributesOfItem(atPath: first.path)
+    let firstSize = String((firstAttr[.size] as? NSNumber)?.intValue ?? 0)
+    let nowFmt = DateFormatter()
+    nowFmt.locale = Locale(identifier: "en_US_POSIX")
+    nowFmt.timeZone = TimeZone.current
+    nowFmt.dateFormat = "MMM-d-HH:mm"
+    let freshRemoteItem = Item(name: "a file", folder: false, size: firstSize, version: "sftp:\(firstSize):644:\(nowFmt.string(from: Date()))")
+    let localItems = try a.list().filter { !$0.folder }
+    var unchangedSync = Plan(title: "Sync", sync: true)
+    try unchangedSync.compare(a, fakeRemote, items: localItems, existing: [freshRemoteItem])
+    precondition(unchangedSync.changes.isEmpty)
+    let diffSizeRemoteItem = Item(name: "a file", folder: false, size: "9999", version: "sftp:9999:644:\(nowFmt.string(from: Date()))")
+    var changedSync = Plan(title: "Sync", sync: true)
+    try changedSync.compare(a, fakeRemote, items: localItems, existing: [diffSizeRemoteItem])
+    precondition(changedSync.changes.count == 1 && changedSync.changes[0].step == .replace && changedSync.changes[0].before == diffSizeRemoteItem.versionToken)
+    let s3SameItem = Item(name: "a file", folder: false, size: firstSize, version: etag)
+    var s3Sync = Plan(title: "Sync", sync: true)
+    try s3Sync.compare(a, fakeS3, items: localItems, existing: [s3SameItem])
+    precondition(s3Sync.changes.isEmpty)
+
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()
     if checkout

@@ -156,7 +156,12 @@ def dav_prop(response):
                 size = prop.findtext(DAV + "getcontentlength") or ""
                 etag = (prop.findtext(DAV + "getetag") or "").strip()
                 modified = (prop.findtext(DAV + "getlastmodified") or "").strip()
-                ver = "" if folder else (f"dav:{size}:{etag}" if etag else f"dav:{size}:{modified}")
+                ver = "" if folder else (
+                    f"dav:{size}:{modified}|{etag}" if modified and etag
+                    else f"dav:{size}:{modified}" if modified
+                    else f"dav:{size}:{etag}" if etag
+                    else ""
+                )
                 return folder, size, ver
     raise ValueError("Cannot read WebDAV resource properties")
 

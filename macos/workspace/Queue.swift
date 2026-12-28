@@ -601,6 +601,12 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             report(c.size)
             try check()
             phase(c, "Verifying")
+            if !a.local && c.size > 0 {
+                var st = stat()
+                guard Darwin.lstat(stageFile.path, &st) == 0, Int(st.st_size) == c.size else {
+                    throw Problem("Source changed during copy")
+                }
+            }
             if let original = c.original {
                 guard try a.matches(original, size: c.size) else { throw Problem("Source changed during copy") }
             }

@@ -107,7 +107,25 @@ struct Plan: Identifiable {
                 if sync, let old, matches[0].size == item.size {
                     if a.sameStore(b), stamp == old { continue }
                     if a.local && b.local, try filesEqual(a.url, b.url) { continue }
-                    if !a.sameStore(b), fileSize <= chunk {
+                    if (a.s3 && b.local) || (a.local && b.s3) {
+                        let etag = a.s3 ? stamp : old
+                        let localPlace = a.local ? a : b
+                        if isSinglePartETag(etag) {
+                            if try md5ETag(localPlace.url) == etag { continue }
+                        } else if fileSize <= chunk {
+                            let localHash = try digest(localPlace.url)
+                            let remote = a.s3 ? a : b
+                            let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                            defer { try? fm.removeItem(at: tmp) }
+                            try remote.read(to: tmp)
+                            if try digest(tmp) == localHash { continue }
+                        }
+                    } else if !a.sameStore(b),
+                              let srcDate = itemDate(item, place: a),
+                              let dstDate = itemDate(matches[0], place: b) {
+                        let tol = max(srcDate.tolerance, dstDate.tolerance)
+                        if dstDate.date.timeIntervalSince(srcDate.date) >= -tol { continue }
+                    } else if !a.sameStore(b), fileSize <= chunk {
                         let localHash = a.local ? try digest(a.url) : b.local ? try digest(b.url) : nil
                         let remote = a.local ? b : a
                         if let localHash, !remote.local {

@@ -112,8 +112,16 @@ echo "mock \$ecret ' test"
         assert password_logins == ["tester", "tester", "unknown"]
         listing, _ = await run("ls", url + "/incoming")
         assert b"two words.bin" in listing
+        entries_out, _ = await run("entries", url + "/incoming")
+        import json
+        entries = json.loads(entries_out)
+        match = next(e for e in entries if e["name"] == "two words.bin")
+        assert match["version"].startswith(f"sftp:{len(data)}:"), match
         ver_out, _ = await run("version-of", url + "/~/incoming/two words.bin")
-        assert b'"etag":"sftp:' in ver_out and f'"size":{len(data)}'.encode() in ver_out, ver_out
+        ver = json.loads(ver_out)
+        assert ver["etag"] == match["version"] and ver["size"] == len(data), (ver, match)
+        await run("version-of", url + "/incoming", expected=1)
+        await run("version-of", url + "/missing", expected=1)
         await run("move-file", url + "/~/incoming/two words.bin", url + "/~/incoming/moved file.bin")
         assert (remote / "incoming" / "moved file.bin").read_bytes() == data
         assert not (remote / "incoming" / "two words.bin").exists()
