@@ -232,7 +232,20 @@ final class Desk: ObservableObject {
         let src = a.place, dst = b.place, items = a.selected
         perform("Comparing files and checking destinations…", {
             try Plan.build(src, dst, items: items, mode: mode, name: name)
-        }) { self.preview = $0 }
+        }) { plan in
+            if mode == "Copy" { self.submitCopy(plan) }
+            else { self.preview = plan }
+        }
+    }
+
+    func submitCopy(_ plan: Plan) {
+        guard !plan.changes.isEmpty else { return }
+        guard plan.changes.allSatisfy({ $0.step == .copy || $0.step == .mkdir }) else {
+            preview = plan
+            return
+        }
+        do { try queue.start(plan.changes) }
+        catch { self.error = error.localizedDescription }
     }
 
     func drop(_ urls: [URL], to dest: Place) {
@@ -249,7 +262,7 @@ final class Desk: ObservableObject {
                 try p.compare(src, dest, items: [item], existing: existing)
             }
             return p
-        }) { self.preview = $0 }
+        }, submitCopy)
     }
 
     func edit(_ source: Place) {
