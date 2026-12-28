@@ -1,6 +1,6 @@
 namespace transfusion
 
-priv struct Endpoint { target: str, port: str, path: str }
+priv struct Endpoint { target: str, port: str, path: str, loopback: bool }
 
 priv fn endpoint(address: str) -> Endpoint fails { Invalid } {
     let slash = address.find("/") ?? address.len()
@@ -29,7 +29,9 @@ priv fn endpoint(address: str) -> Endpoint fails { Invalid } {
     let path = address[slash..address.len()].clone()
     if path.is_empty() || path == "/~" { path = "." }
     if path.starts_with("/~/") { path = ".${path[2..path.len()]}" }
-    Endpoint { target: target.clone(), port, path }
+    let host = names[names.len() - 1]
+    let loopback = host == "localhost" || host == "127.0.0.1"
+    Endpoint { target: target.clone(), port, path, loopback }
 }
 
 priv fn literal(path: str) -> str fails { Invalid } {
@@ -103,7 +105,8 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
         let server = endpoint(address)?
         let input = batch(operation, server.path)?
         let cmd = std.sys.command("/usr/bin/sftp")
-        cmd.args = ["-oStrictHostKeyChecking=yes", "-oConnectTimeout=15"]
+        let checking = if server.loopback { "accept-new" } else { "yes" }
+        cmd.args = ["-oStrictHostKeyChecking=$checking", "-oConnectTimeout=15"]
         if !server.port.is_empty() { cmd.args.push("-oPort=${server.port}") }
         if !options.known_hosts.is_empty() {
             let database = literal(options.known_hosts)?
@@ -161,6 +164,15 @@ test "login directory and absolute paths" {
     assert endpoint("box")?.path == "."
     assert endpoint("box/")?.path == "/"
     assert endpoint("box/dir")?.path == "/dir"
+}
+
+test "only literal loopback hosts accept new SFTP keys" {
+    for address in ["localhost", "client-a@localhost:2222", "127.0.0.1", "dev@127.0.0.1:2222/~/files"] {
+        assert endpoint(address)?.loopback
+    }
+    for address in ["localhost@remote", "localhost.example", "dev@127.0.0.1.example", "box/localhost"] {
+        assert !endpoint(address)?.loopback
+    }
 }
 
 test "reject invalid hosts and ports" {
