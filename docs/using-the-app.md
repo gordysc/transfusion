@@ -121,7 +121,9 @@ See the [roadmap](../ROADMAP.md) for upcoming work.
 
 ## Save a connection
 
-After connecting to a non-local profile, click **Save server**. Click the saved entry on the
+Enter an optional **Server name** in the connection form, or leave it blank
+to use a label based on the connection details. Click **Save server** before
+connecting on macOS or after connecting on Omarchy. Click the saved entry on the
 connection screen to reconnect or **Remove** to forget it. Transfusion saves
 connection details, including SSH file paths or AWS profile names, in
 `~/.local/share/transfusion/servers.json` on Omarchy or

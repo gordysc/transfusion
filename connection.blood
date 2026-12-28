@@ -72,9 +72,7 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                             v.row("open", ui.Box { style: shortcut, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
                                 if !waiting { v.on_click(.Reconnect { index }) }
                                 icon(mut v, if item.s3 { "externaldrive.fill" } else if item.scheme == "ftp" || item.scheme == "http" { "lock.open" } else if item.password_mode { "lock.fill" } else { "key.fill" }, 14.0, accent())
-                                let account = if item.username.is_empty() { item.host.clone() } else { "${item.username}@${item.host}" }
-                                let title = if item.s3 { "${provider_title(item.provider)} · ${item.host}" } else if !item.scheme.is_empty() { "${protocol_name(item.scheme)} · $account" } else { account }
-                                let label = fit(mut v, title, width - padding * 2.0 - 150.0, 13.0)
+                                let label = fit(mut v, server_label(item), width - padding * 2.0 - 150.0, 13.0)
                                 text_line(mut v, label, 13.0, ui.FACE_MONO, ink())
                                 space(mut v)
                                 icon(mut v, "arrow.right", 14.0, accent())
@@ -214,6 +212,10 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
                         path_field(mut v, "Known hosts", s.options.known_hosts, false)
                     }
+                }
+                v.col("server-name", ui.Box { gap: 6.0 }) { mut v =>
+                    strong(mut v, "Server name", 13.0)
+                    v.field("name", "Optional", s.server_name, field) { move value => Event.ServerName { value } }
                 }
             }
         }

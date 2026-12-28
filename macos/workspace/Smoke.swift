@@ -14,7 +14,12 @@ func smokeTest() throws {
     precondition(tab.right.disconnected && tab.right.history.isEmpty && tab.right.error.isEmpty)
 
     let json = #"{"host":"files/start","username":"","identity":"","known_hosts":"","password_mode":false,"s3":true,"profile":"team","provider":"swift","project":"work","aws_region":"DFW"}"#
-    let saved = try JSONDecoder().decode(Saved.self, from: Data(json.utf8)).place()
+    var server = try JSONDecoder().decode(Saved.self, from: Data(json.utf8))
+    precondition(server.label == "swift · files/start · team")
+    server.name = "Team archive"
+    let restored = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(server))
+    precondition(restored.label == "Team archive")
+    let saved = try restored.place()
     precondition(saved.address == "swift://files/start" && saved.virtualFolders)
     precondition(saved.flags == ["--project", "work", "--profile", "team", "--region", "DFW"])
     for provider in ["dropbox", "gdrive", "onedrive", "business", "box"] {
