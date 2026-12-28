@@ -17,6 +17,9 @@ struct TransfusionApp: App {
     @NSApplicationDelegateAdaptor(LaunchDelegate.self) var delegate
     @StateObject var desk: Desk
     init() {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--askpass" {
+            requestPassword(CommandLine.arguments[2])
+        }
         do {
             if CommandLine.arguments.contains("--test-workspace") {
                 try smokeTest()
