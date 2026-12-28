@@ -1,180 +1,174 @@
 namespace transfusion
 
-priv fn ink() -> ui.Color { ui.Color.srgb(237, 241, 247, 1.0) }
-priv fn muted() -> ui.Color { ui.Color.srgb(159, 173, 194, 1.0) }
-priv fn orange() -> ui.Color { ui.Color.srgb(255, 144, 77, 1.0) }
-priv fn surface() -> ui.Color { ui.Color.srgb(31, 37, 48, 1.0) }
-priv fn base() -> ui.Color { ui.Color.srgb(21, 26, 35, 1.0) }
-priv fn line_color() -> ui.Color { ui.Color.srgb(53, 63, 79, 1.0) }
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+priv fn ink() -> ui.Color { rgb(29, 39, 60) }
+priv fn muted() -> ui.Color { rgb(93, 108, 130) }
+priv fn paper() -> ui.Color { rgb(255, 255, 255) }
+priv fn wash() -> ui.Color { rgb(243, 246, 250) }
+priv fn rule() -> ui.Color { rgb(219, 225, 234) }
+priv fn blue() -> ui.Color { rgb(33, 86, 196) }
+priv fn tint() -> ui.Color { rgb(228, 238, 255) }
+priv fn orange() -> ui.Color { rgb(255, 133, 77) }
 
-priv fn label(mut v: ui.View<Event>, text: str, size: f32, color: ui.Color) {
-    let style = v.style(ui.Style { color: .Some(color), font: ui.Font { size_pt: size } })
+priv fn paint(mut v: ui.View<Event>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color) })
+}
+
+priv fn text_line(mut v: ui.View<Event>, text: str, size: f32, face: u8, color: ui.Color) {
+    let style = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
     v.label_styled(text, style)
 }
 
-priv fn symbol(mut v: ui.View<Event>, name: str, size: f32, color: ui.Color) {
-    let style = v.style(ui.Style { color: .Some(color) })
-    v.icon_styled("symbol", name, ui.Size { w: size, h: size }, ui.IconSpec {}, style)
+priv fn caption(mut v: ui.View<Event>, text: str) {
+    text_line(mut v, text, 13.0, ui.FACE_REGULAR, muted())
 }
 
-priv fn control(mut v: ui.View<Event>, key: str, title: str, move event: Event, active: bool, accent: bool) {
-    let bg = if accent && active { orange() } else { line_color() }
-    let fg = if accent && active { base() } else { ink() }
-    let hover = if accent { ui.Color.srgb(255, 166, 108, 1.0) } else { ui.Color.srgb(73, 87, 107, 1.0) }
-    let style = v.style(ui.Style {
-        bg: .Some(bg), color: .Some(fg), radius: 7.0,
-        hover_bg: if active { .Some(hover) } else { .None },
-        opacity: if active { 1.0 } else { 0.45 },
-        pad: ui.Insets.xy(13.0, 7.0), font: ui.Font { size_pt: 13.0 },
-    })
-    if active { v.button_styled(key, title, style, move event) }
-    else { v.text(key, title, style) }
+priv fn strong(mut v: ui.View<Event>, text: str, size: f32) {
+    text_line(mut v, text, size, ui.FACE_SEMIBOLD, ink())
+}
+
+priv fn icon(mut v: ui.View<Event>, name: str, size: f32, color: ui.Color) {
+    v.system_symbol("icon-$name", name, size + 3.0, size, 1, .Color { color })
+}
+
+priv fn space(mut v: ui.View<Event>) { v.spacer("flex", .Fill, .Fixed { pt: 1.0 }) }
+
+priv fn hairline(mut v: ui.View<Event>, key: str) {
+    let st = paint(mut v, rule())
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+priv fn fit(mut v: ui.View<Event>, name: str, width: f32, size: f32) -> str from {} {
+    let font = ui.Font.sized(size, ui.FACE_MEDIUM)
+    if v.measure_text(name, font) <= width { return name.clone() }
+    let lo: u64 = 0
+    let hi = name.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text(name[0..name.floor_char_boundary(mid)], font) <= width - 16.0 {
+            lo = mid
+        } else { hi = mid - 1 }
+    }
+    "${name[0..name.floor_char_boundary(lo)]}…"
+}
+
+priv fn button(mut v: ui.View<Event>, key: str, title: str, move event: Event, primary: bool) {
+    let bg = if primary { blue() } else { wash() }
+    let hover = if primary { rgb(29, 68, 157) } else { rule() }
+    let fg = if primary { paper() } else { ink() }
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), color: .Some(fg),
+        pad: ui.Insets.xy(12.0, 7.0), radius: 7.0, font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.button_styled(key, title, style, move event)
+}
+
+priv fn action(mut v: ui.View<Event>, key: str, title: str, move event: Event) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.0)), color: .Some(blue()), hover_bg: .Some(tint()), radius: 5.0,
+        pad: ui.Insets.xy(5.0, 4.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.button_styled(key, title, style, move event)
 }
 
 priv fn field_style(mut v: ui.View<Event>) -> ui.FieldSpec {
-    let st = v.style(ui.Style { bg: .Some(base()), color: .Some(ink()), radius: 7.0,
-        border_w: 1.0, border: .Some(line_color()), pad: ui.Insets.xy(10.0, 6.0) })
-    ui.FieldSpec { style: st }
+    let st = v.style(ui.Style { bg: .Some(paper()), color: .Some(ink()), radius: 7.0,
+        border_w: 1.0, border: .Some(rgb(197, 207, 221)), hover_border: .Some(blue()),
+        caret_ink: .Some(blue()), pad: ui.Insets.xy(11.0, 7.0) })
+    ui.FieldSpec { style: st, h: .Fixed { pt: 36.0 }, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
 }
 
 priv fn header(s: Desktop, mut v: ui.View<Event>) {
-    let connected = !s.remote.path.is_empty()
-    let field = field_style(mut v)
-    let bar = v.style(ui.Style { bg: .Some(surface()) })
-    v.col("header", ui.Box { gap: 12.0, pad: ui.Insets.xy(20.0, 16.0), style: bar }) { mut v =>
-        v.row("server", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            symbol(mut v, "arrow.left.arrow.right.circle.fill", 30.0, orange())
-            label(mut v, "Transfusion", 20.0, ink())
-            v.spacer("gap", .Fixed { pt: 12.0 }, .Hug)
-            label(mut v, "SFTP", 13.0, muted())
-            if connected {
-                label(mut v, s.host, 14.0, ink())
-                v.spacer("space", .Fill, .Hug)
-                control(mut v, "disconnect", "Disconnect", .Disconnect, true, false)
-            } else {
-                v.field("host", if s.options.password { "server:port" } else { "user@server:port" }, s.host, field) { move value => Event.Host { value } }
-                control(mut v, "settings", if s.settings { "Hide options" } else { "SSH options" }, .Settings, true, false)
-                control(mut v, "connect", "Connect", .Connect, !s.host.trim().is_empty(), true)
-            }
+    let online = !s.remote.path.is_empty()
+    let bar = paint(mut v, ink())
+    let mark = v.style(ui.Style { bg: .Some(orange()), radius: 9.0 })
+    let width = v.width()
+    v.row("header", ui.Box { style: bar, gap: 11.0, align: .Center, pad: ui.Insets { left: 86.0, top: 13.0, bottom: 13.0, right: 22.0 } }) { mut v =>
+        v.row("mark", ui.Box { w: .Hug, style: mark, pad: ui.Insets.xy(6.0, 6.0) }) { mut v =>
+            icon(mut v, "arrow.left.arrow.right", 19.0, ink())
         }
-        if !connected {
-            v.row("auth", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                label(mut v, "Sign in with", 13.0, muted())
-                control(mut v, "key-mode", "SSH key", .Auth { password: false }, true, !s.options.password)
-                control(mut v, "password-mode", "Password", .Auth { password: true }, true, s.options.password)
-                if s.options.password {
-                    v.field("username", "Username", s.username, field) { move value => Event.Username { value } }
-                    label(mut v, "Password requested on connect", 13.0, muted())
-                }
+        text_line(mut v, "Transfusion", 19.0, ui.FACE_BOLD, paper())
+        space(mut v)
+        if online {
+            icon(mut v, "lock.fill", 13.0, rgb(117, 224, 185))
+            let title = fit(mut v, if s.shortcut { "Local Docker server" } else { s.host }, width * 0.34, 13.0)
+            text_line(mut v, title, 13.0, ui.FACE_MEDIUM, paper())
+            if s.pending.is_none() && s.confirm.is_none() && !s.creating {
+                let st = v.style(ui.Style { bg: .Some(rgb(52, 65, 89)), color: .Some(paper()), radius: 6.0,
+                    hover_bg: .Some(rgb(79, 93, 117)), pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                v.button_styled("leave", "Disconnect", st, .Disconnect)
             }
-        }
-        if !connected && s.settings {
-            v.row("keys", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                if !s.options.password {
-                    label(mut v, "Private key", 13.0, muted())
-                    v.field("identity", "Use SSH defaults", s.options.identity, field) { move value => Event.Identity { value } }
-                }
-                label(mut v, "Known hosts", 13.0, muted())
-                v.field("known", "Use SSH defaults", s.options.known_hosts, field) { move value => Event.Known { value } }
-            }
+        } else {
+            icon(mut v, "lock.shield", 15.0, rgb(176, 195, 225))
+            text_line(mut v, "SFTP", 13.0, ui.FACE_SEMIBOLD, rgb(205, 217, 236))
         }
     }
 }
 
-priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
-    let online = !s.remote.path.is_empty()
-    let ready = !remote || online
-    let title = if remote { "Remote" } else { "This Mac" }
-    let panel = v.style(ui.Style { bg: .Some(base()), clip_children: true })
-    let hover = v.style(ui.Style { hover_bg: .Some(surface()), radius: 5.0 })
-    let selected = v.style(ui.Style { bg: .Some(ui.Color.srgb(65, 54, 50, 1.0)), radius: 5.0 })
-    let pathbar = v.style(ui.Style { bg: .Some(surface()), radius: 6.0, clip_children: true })
-    let folder = if p.selected is .Some(i) { p.items[i].folder } else { false }
-    v.col(title, ui.Box { h: .Fill, style: panel, gap: 12.0, pad: ui.Insets.xy(18.0, 16.0) }) { mut v =>
-        v.row("title", ui.Box { min_h: 30.0, gap: 9.0, align: .Center }) { mut v =>
-            symbol(mut v, if remote { "externaldrive.connected.to.line.below" } else { "desktopcomputer" }, 19.0, muted())
-            label(mut v, title, 17.0, ink())
-            v.spacer("space", .Fill, .Hug)
-            if ready {
-                control(mut v, "up", "Up", .Up { remote }, true, false)
-                control(mut v, "refresh", "Refresh", .Refresh { remote }, true, false)
-                if remote { control(mut v, "new", "New folder", .NewFolder, true, false) }
-            }
-        }
-        v.row("path", ui.Box { style: pathbar, pad: ui.Insets.xy(11.0, 8.0) }) { mut v =>
-            label(mut v, if ready { p.path } else { "No server connected" }, 13.0, muted())
-        }
-        if ready {
-            v.scroll("list-${p.path}", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-                let count: u64 = 0
-                for i in 0..p.items.len() {
-                    let file = p.items[i]
-                    if file.link || (!s.hidden && file.name.starts_with(".")) { continue }
-                    count += 1
-                    let chosen = p.selected == .Some(i)
-                    let style = if chosen { selected } else { hover }
-                    v.row("item-$i", ui.Box { gap: 10.0, align: .Center, style, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
-                        if chosen && file.folder { v.on_click(.Open { remote }) }
-                        else { v.on_click(.Select { remote, index: i }) }
-                        let color = if file.folder { ui.Color.srgb(112, 180, 245, 1.0) } else { muted() }
-                        symbol(mut v, if file.folder { "folder.fill" } else { "doc" }, 16.0, color)
-                        label(mut v, file.name, 14.0, if chosen { orange() } else { ink() })
-                        v.spacer("space", .Fill, .Hug)
-                        if file.folder { label(mut v, "›", 16.0, muted()) }
-                        else if !file.size.is_empty() { label(mut v, "${file.size} B", 12.0, muted()) }
-                    }
-                }
-                if count == 0 { label(mut v, "No visible files", 14.0, muted()) }
-            }
+priv fn footer(s: Desktop, mut v: ui.View<Event>) {
+    let bg = paint(mut v, if s.error { rgb(255, 239, 234) } else { paper() })
+    let width = v.width()
+    let busy = s.pending.is_some()
+    v.row("status", ui.Box { style: bg, min_h: 53.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+        if s.creating {
+            let field = field_style(mut v)
+            icon(mut v, "folder.badge.plus", 18.0, blue())
+            v.field("name", "New remote folder name", s.folder, field) { move value => Event.FolderName { value } }
+            if s.error { caption(mut v, s.status) }
+            button(mut v, "cancel", "Cancel", .Cancel, false)
+            button(mut v, "create", "Create folder", .Create, true)
+        } else if s.confirm.is_some() {
+            icon(mut v, "exclamationmark.triangle.fill", 17.0, rgb(194, 96, 12))
+            let question = fit(mut v, s.status, width - 315.0, 14.0)
+            strong(mut v, question, 14.0)
+            space(mut v)
+            button(mut v, "cancel", "Stop", .Cancel, false)
+            button(mut v, "skip", "Skip", .Skip, false)
+            button(mut v, "replace", "Replace", .Confirm, true)
+        } else if !s.batch.files.is_empty() {
+            let i = s.batch.index
+            let total = s.batch.files.len()
+            let verb = if s.batch.upload { "Uploading" } else { "Downloading" }
+            let name = fit(mut v, s.batch.files[i].name, width - 480.0, 14.0)
+            icon(mut v, "arrow.left.arrow.right", 17.0, blue())
+            strong(mut v, "$verb $name", 14.0)
+            space(mut v)
+            caption(mut v, "${i + 1} of $total")
+            if i + 1 < total && !s.batch.stopping { button(mut v, "stop", "Stop after this file", .Stop, false) }
+            if s.batch.stopping { caption(mut v, "Stopping after this file") }
         } else {
-            v.col("offline", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
-                symbol(mut v, "server.rack", 46.0, muted())
-                label(mut v, "Connect to an SFTP server", 18.0, ink())
-                label(mut v, if s.options.password { "Enter your server and username above." } else { "Enter user@host or an SSH alias above." }, 14.0, muted())
-                label(mut v, if s.options.password { "A secure dialog will ask for your password." } else { "Uses your SSH keys and trusted hosts." }, 13.0, muted())
-            }
-        }
-        v.row("actions", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
-            control(mut v, "open", "Open folder", .Open { remote }, folder, false)
-            v.spacer("space", .Fill, .Hug)
-            control(mut v, "transfer", if remote { "←  Download" } else { "Upload  →" },
-                .Transfer { upload: !remote }, online && p.selected.is_some(), true)
+            let color = if s.error { rgb(167, 49, 34) } else if busy { blue() } else { muted() }
+            let glyph = if s.error { "exclamationmark.triangle.fill" } else if busy { "hourglass" }
+                else if s.status.contains("complete") || s.status.contains("finished") { "checkmark.circle.fill" } else { "info.circle" }
+            icon(mut v, glyph, 15.0, color)
+            let first = s.status.find("\n") ?? s.status.len()
+            let status = fit(mut v, s.status[0..first].clone(), width - 205.0, 13.0)
+            text_line(mut v, status, 13.0, ui.FACE_MEDIUM, color)
+            space(mut v)
+            if !busy { action(mut v, "hidden", if s.hidden { "Hide hidden files" } else { "Show hidden files" }, .Hidden) }
         }
     }
 }
 
 priv fn draw(s: Desktop, mut v: ui.View<Event>) {
-    let divider = v.style(ui.Style { bg: .Some(line_color()) })
-    let footer = v.style(ui.Style { bg: .Some(surface()) })
+    let divider = paint(mut v, rule())
+    let online = !s.remote.path.is_empty()
+    let narrow = v.width() < 780.0
+    if s.confirm.is_some() || s.creating { v.key(.Escape, ui.Mods {}, .Cancel) }
+    if s.creating { v.key(.Enter, ui.Mods {}, .Create) }
+    if !online { v.key(.Enter, ui.Mods { cmd: true }, .Connect) }
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .LocalFolder)
+    if online { v.key(.Char { ch: 'n' }, ui.Mods { cmd: true, shift: true }, .NewFolder) }
+    v.key(.Char { ch: '.' }, ui.Mods { cmd: true, shift: true }, .Hidden)
     v.col("frame", ui.Box { h: .Fill, style: divider, gap: 1.0 }) { mut v =>
         header(s, mut v)
-        v.row("panes", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
-            browser(s.local, false, s, mut v)
-            browser(s.remote, true, s, mut v)
-        }
-        v.col("footer", ui.Box { style: footer, gap: 8.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
-            if s.creating {
-                v.row("create", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    let field = field_style(mut v)
-                    v.field("name", "Remote folder name", s.folder, field) { move value => Event.FolderName { value } }
-                    control(mut v, "cancel", "Cancel", .Cancel, true, false)
-                    control(mut v, "create", "Create folder", .Create, true, true)
-                }
+        if narrow {
+            v.col("stack", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                browser(s.local, false, s, mut v)
+                if online { browser(s.remote, true, s, mut v) } else { connection(s, mut v) }
             }
-            v.row("status", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                let tone = if s.error || s.pending.is_some() { orange() } else { muted() }
-                symbol(mut v, if s.error { "exclamationmark.triangle" } else if s.pending.is_some() { "hourglass" } else { "info.circle" }, 15.0, tone)
-                let first = s.status.find("\n") ?? s.status.len()
-                let end = s.status.floor_char_boundary(std.num.min(first, 100))
-                label(mut v, s.status[0..end], 13.0, tone)
-                v.spacer("space", .Fill, .Hug)
-                if s.confirm.is_some() {
-                    control(mut v, "cancel", "Cancel", .Cancel, true, false)
-                    control(mut v, "confirm", "Replace", .Confirm, true, true)
-                } else {
-                    control(mut v, "hidden", if s.hidden { "Hide dotfiles" } else { "Show dotfiles" }, .Hidden, true, false)
-                }
+        } else {
+            v.row("panes", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                browser(s.local, false, s, mut v)
+                if online { browser(s.remote, true, s, mut v) } else { connection(s, mut v) }
             }
         }
+        footer(s, mut v)
     }
 }

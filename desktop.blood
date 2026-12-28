@@ -1,10 +1,12 @@
 namespace transfusion
 
 priv enum Event {
-    Poll, Connect, Disconnect, Settings, Hidden, Cancel, Confirm,
+    Poll, Connect, Disconnect, Settings, Hidden, Cancel, Confirm, Skip, Stop, Dev,
+    LocalFolder, Choose { key: bool }, Jump { remote: bool, path: str },
+    All { remote: bool }, Filter { remote: bool, value: str },
     Auth { password: bool }, Username { value: str },
     Host { value: str }, Identity { value: str }, Known { value: str },
-    Select { remote: bool, index: u64 }, Up { remote: bool }, Open { remote: bool },
+    Select { remote: bool, index: u64 }, Up { remote: bool },
     Refresh { remote: bool }, Transfer { upload: bool },
     NewFolder, FolderName { value: str }, Create,
 }
@@ -12,10 +14,15 @@ priv enum Event {
 priv struct Pane {
     path: str = "",
     items: Vec<Entry> = [],
-    selected: Option<u64> = .None,
+    selected: Vec<u64> = [],
+    query: str = "",
 }
 
 priv struct Desktop {
+    home: str = "",
+    dev: DevServer = DevServer {},
+    shortcut: bool = false,
+    batch: Batch = Batch {},
     host: str = "",
     username: str = "",
     options: SftpOptions = SftpOptions {},
@@ -27,7 +34,7 @@ priv struct Desktop {
     confirm: Option<Request> = .None,
     creating: bool = false,
     folder: str = "",
-    status: str = "Enter a server or SSH alias to connect.",
+    status: str = "Ready",
     error: bool = false,
 }
 
@@ -52,7 +59,12 @@ priv fn local_pane(path: str) -> Pane needs { std.sys.Fs } fails { std.sys.IoErr
     let items: Vec<Entry> = []
     for file in std.sys.Fs.list(path)? {
         if file.kind == .Dir || file.kind == .File {
-            items.push(Entry { name: file.name.clone(), folder: file.kind == .Dir })
+            let size = ""
+            if file.kind == .File {
+                let info = try std.sys.Fs.stat(child_path(path, file.name))
+                if info is .Ok(meta) { size = "${meta.len}" }
+            }
+            items.push(Entry { name: file.name.clone(), folder: file.kind == .Dir, size })
         }
     }
     order(mut items)
@@ -71,8 +83,22 @@ priv fn remote_parent(path: str) -> str {
     if parent.len() <= slash { "${path[0..slash]}/" } else { parent }
 }
 
+priv fn connection_options(s: Desktop, url: str) -> SftpOptions {
+    let options = s.options.clone()
+    if s.dev.host.is_empty() || !url.starts_with("sftp://") { return options }
+    let end = url.find_from("/", 7) ?? url.len()
+    let target = url[7..end].clone()
+    let parts = target.split("@")
+    if parts[parts.len() - 1] != s.dev.host { return options }
+    if s.shortcut || options.known_hosts.is_empty() { options.known_hosts = "${s.dev.dir}/known_hosts" }
+    if target == "dev@${s.dev.host}" && !options.password && (s.shortcut || options.identity.is_empty()) {
+        options.identity = "${s.dev.dir}/id_ed25519"
+    }
+    options
+}
+
 priv fn browse(mut s: Desktop, path: str) {
-    s.pending = .Some(Request { remote: path.clone(), operation: .Browse, options: s.options.clone() })
+    s.pending = .Some(Request { remote: path.clone(), operation: .Browse, options: connection_options(s, path) })
 }
 
 priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -85,12 +111,24 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     if !reply.error.is_empty() {
         s.error = true
         s.status = if reply.error.contains("Host key verification failed") {
-            "Host key verification failed. Verify the server fingerprint and check your known hosts file."
-        } else if job.options.password && reply.error.contains("Permission denied") {
+            if s.host == s.dev.host { "Docker host key changed. Run make docker/up to refresh it, then reconnect." }
+            else { "Untrusted server. Choose a verified known hosts file in SSH options." }
+        } else if job.options.password && reply.error.contains("Permission denied (") {
             "Sign-in failed or cancelled. Check your username and password."
         } else if reply.error.contains("Permission denied (publickey") {
             "Sign-in failed. Check the username and SSH key in SSH options."
-        } else { reply.error.clone() }
+        } else if reply.error.contains("Permission denied") {
+            "Access denied. Check the permissions for this folder."
+        } else if reply.error.contains("Connection refused") {
+            if s.dev.host == s.host { "Local server offline. Run make docker/up and try again." }
+            else { "Connection refused. Check the server and port." }
+        } else if reply.error.contains("Could not resolve hostname") { "Server not found. Check the hostname or SSH alias." }
+        else { reply.error.clone() }
+        if !s.batch.files.is_empty() {
+            let name = s.batch.files[s.batch.index].name.clone()
+            s.status = "$name · ${s.status}"
+            end_batch(mut s)?
+        }
         return
     }
     match job.operation {
@@ -99,12 +137,12 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
             s.settings = false
             if s.status == "Connecting…" || s.status == "Loading…" { s.status = "Connected" }
         },
-        .Download { .. } => {
-            s.status = "Download complete"
-            s.local = local_pane(s.local.path)?
+        .Download { .. } | .Upload { .. } => {
+            s.batch.index += 1
+            next_file(mut s)?
         },
-        .Upload { .. } | .MakeDirectory => {
-            s.status = if job.operation is .Upload { "Upload complete" } else { "Folder created" }
+        .MakeDirectory => {
+            s.status = "Folder created"
             let current = s.remote.path.clone()
             browse(mut s, current)
         },
@@ -112,47 +150,8 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-priv fn transfer(mut s: Desktop, upload: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let source = if upload { s.local } else { s.remote }
-    let .Some(i) = source.selected else { return }
-    let file = source.items[i]
-    let local = child_path(s.local.path, file.name)
-    let remote = child_path(s.remote.path, file.name)
-    let operation: Operation = if upload { .Upload { local: local.clone(), recursive: file.folder } }
-        else { .Download { local: local.clone(), recursive: file.folder } }
-    let request = Request { remote, operation, options: s.options.clone() }
-    // Never pass an existing directory as a file target. OpenSSH would
-    // silently change the destination by appending the source basename.
-    let exists = false
-    let conflict = false
-    if upload {
-        for item in s.remote.items {
-            if item.name == file.name {
-                exists = true
-                conflict = item.folder || item.link
-            }
-        }
-    } else {
-        for item in std.sys.Fs.list(s.local.path)? {
-            if item.name == file.name {
-                exists = true
-                conflict = item.kind != .File
-            }
-        }
-        if !exists && std.sys.Fs.exists(local)? { conflict = true }
-    }
-    if conflict || (exists && file.folder) {
-        s.error = true
-        s.status = "A folder or link conflicts with this name. Choose another destination."
-        return
-    }
-    if exists {
-        s.status = "Replace the existing file “${file.name}”?"
-        s.confirm = .Some(request)
-    } else { s.pending = .Some(request) }
-}
-
 priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.error { s.status = "Ready" }
     s.error = false
     match event {
         .Auth { password } => s.options.password = password,
@@ -163,18 +162,26 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
         .Settings => s.settings = !s.settings,
         .Hidden => {
             s.hidden = !s.hidden
-            s.local.selected = .None
-            s.remote.selected = .None
+            s.local.selected.clear()
+            s.remote.selected.clear()
         },
-        .Connect => {
+        .Dev | .Connect => {
+            s.shortcut = event is .Dev
+            if event is .Dev {
+                if s.dev.host.is_empty() { return }
+                s.host = s.dev.host.clone()
+                s.username = "dev"
+                s.options.password = false
+            }
             let host = s.host.trim()
+            if host.is_empty() { s.error = true; s.status = "Enter the server address first."; return }
             if host.contains("://") && !host.starts_with("sftp://") {
                 s.error = true
                 s.status = "Enter an SFTP host or SSH alias."
                 return
             }
             let url = if host.starts_with("sftp://") { host } else { "sftp://$host" }
-            if s.options.password {
+            if s.options.password || !s.username.trim().is_empty() {
                 let user = s.username.trim()
                 let stop = url.find_from("/", 7) ?? url.len()
                 let authority = url[7..stop].clone()
@@ -191,6 +198,8 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
                     }
                     url = "sftp://$user@${url[7..url.len()]}"
                 }
+            }
+            if s.options.password {
                 // A failed shutdown must never send a new login to the old host.
                 if !s.options.socket.is_empty() && std.sys.Fs.exists(s.options.socket)? {
                     s.status = "Previous session is still closing. Retry or reopen Transfusion."
@@ -212,25 +221,38 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
             s.status = "Disconnected"
         },
         .Select { remote, index } => {
-            if remote { s.remote.selected = .Some(index) } else { s.local.selected = .Some(index) }
+            if remote { select_item(mut s.remote, index) } else { select_item(mut s.local, index) }
         },
-        .Up { remote } | .Open { remote } | .Refresh { remote } => {
-            let pane = if remote { s.remote } else { s.local }
-            let path = pane.path.clone()
-            if event is .Up {
-                path = if remote { remote_parent(path) } else { std.path.parent(path) ?? "/" }
-            }
-            if event is .Open {
-                let .Some(i) = pane.selected else { return }
-                if !pane.items[i].folder { return }
-                path = child_path(path, pane.items[i].name)
-            }
+        .All { remote } => {
+            let hidden = s.hidden
+            if remote { select_all(mut s.remote, hidden) } else { select_all(mut s.local, hidden) }
+        },
+        .Filter { remote, value } => {
+            if remote { filter_list(mut s.remote, value) } else { filter_list(mut s.local, value) }
+        },
+        .Up { remote } | .Refresh { remote } | .Jump { remote, .. } => {
+            let path = if remote { s.remote.path.clone() } else { s.local.path.clone() }
+            if event is .Up { path = if remote { remote_parent(path) } else { std.path.parent(path) ?? "/" } }
+            if event is .Jump { path: target, .. } { path = target.clone() }
             if remote { s.status = "Loading…" }
             navigate(mut s, remote, path)?
         },
-        .Transfer { upload } => transfer(mut s, upload)?,
+        .LocalFolder | .Choose { .. } => (),
+        .Transfer { upload } => begin_batch(mut s, upload)?,
+        .Stop => s.batch.stopping = true,
+        .Skip => {
+            s.confirm = .None
+            s.batch.skipped += 1
+            s.batch.index += 1
+            next_file(mut s)?
+        },
         .Confirm => { s.pending = s.confirm.clone(); s.confirm = .None },
-        .Cancel => { s.confirm = .None; s.creating = false; s.status = "Cancelled" },
+        .Cancel => {
+            s.confirm = .None
+            s.creating = false
+            if !s.batch.files.is_empty() { s.batch.stopping = true; end_batch(mut s)? }
+            else { s.status = "Cancelled" }
+        },
         .NewFolder => { s.creating = true; s.folder = "" },
         .FolderName { value } => s.folder = value.clone(),
         .Create => {
@@ -240,26 +262,45 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
                 return
             }
             s.creating = false
-            s.pending = .Some(Request { remote: child_path(s.remote.path, s.folder), operation: .MakeDirectory, options: s.options.clone() })
+            s.pending = .Some(Request { remote: child_path(s.remote.path, s.folder), operation: .MakeDirectory, options: connection_options(s, s.remote.path) })
         },
         .Poll => (),
     }
 }
 
-priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
+priv fn desktop(local_server: bool) -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/"
-    let initial = local_pane(home) ?? Pane { path: home }
+    let executable = std.sys.Process.self_path() ?? ""
+    let dev = dev_server(executable)
+    let initial = local_pane(home) ?? Pane { path: home.clone() }
     let directory = session_directory() ?? ""
     defer remove_session_directory(directory)
     let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
     let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "" }
+    let model = Desktop { local: initial, options, home, dev }
+    if local_server {
+        if model.dev.host.is_empty() {
+            model.error = true
+            model.status = "Docker setup missing. Run make docker/open from the project folder."
+        } else {
+            try {
+                act(mut model, .Dev)?
+                if model.pending is .Some(job) {
+                    let reply = run_job(job)
+                    finish(mut model, reply)?
+                }
+            } catch {
+                std.sys.IoError { .. } => { model.error = true; model.status = "Cannot open Docker connection files." },
+            }
+        }
+    }
     let input = std.sync.Channel.new<Request>(0)
     let output = std.sync.Channel.new<Reply>(0)
     defer input.release()
     defer output.release()
     scope {
         let worker = fork { work(input, output) }
-        let code = ui.app.run("Transfusion", 1060.0, 690.0, Desktop { local: initial, options }, draw) { mut s, move event, mut cmds =>
+        let code = ui.app.run("Transfusion", 1120.0, 750.0, model, draw) { mut s, move event, mut cmds =>
             try {
                 if event is .Poll {
                     if output.try_recv() is .Ok(reply) {
@@ -270,9 +311,25 @@ priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks,
                     }
                     else { cmds.after(std.time.millis(90), .Poll); return }
                 } else {
-                    if s.pending.is_some() { return }
-                    if s.confirm.is_some() && !(event is .Confirm) && !(event is .Cancel) { return }
+                    if s.pending.is_some() {
+                        if event is .Stop { s.batch.stopping = true }
+                        return
+                    }
+                    if s.confirm.is_some() && !(event is .Confirm) && !(event is .Skip) && !(event is .Cancel) { return }
                     if s.creating && !(event is .FolderName) && !(event is .Create) && !(event is .Cancel) { return }
+                    if event is .LocalFolder {
+                        let folder = choose_path(true)?
+                        if !folder.is_empty() { s.local = local_pane(folder)? }
+                        return
+                    }
+                    if event is .Choose { key } {
+                        let file = choose_path(false)?
+                        if !file.is_empty() {
+                            if key { s.options.identity = file } else { s.options.known_hosts = file }
+                        }
+                        return
+                    }
+                    if event is .Connect || event is .Dev { s.dev = dev_server(executable) }
                     if event is .Disconnect && s.options.password { close_session(socket) }
                     act(mut s, event)?
                 }
@@ -287,7 +344,7 @@ priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks,
                     cmds.after(std.time.millis(90), .Poll)
                 }
             } catch {
-                std.sys.IoError { kind, path } => { s.error = true; s.status = "Cannot open $path ($kind)" },
+                std.sys.IoError { kind, path } => { s.batch = Batch {}; s.error = true; s.status = "Cannot open $path ($kind)" },
             }
         }
         input.close()

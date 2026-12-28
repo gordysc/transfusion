@@ -1,0 +1,134 @@
+namespace transfusion
+
+priv fn breadcrumbs(p: Pane, remote: bool, home: str, mut v: ui.View<Event>) {
+    let bar = v.style(ui.Style { bg: .Some(wash()), radius: 7.0, clip_children: true })
+    let root = if remote { p.path[0..p.path.find_from("/", 7) ?? p.path.len()].clone() } else { "" }
+    let start = if remote { "$root/~" } else { home.clone() }
+    let parent = if remote { remote_parent(p.path) } else { std.path.parent(p.path) ?? "/" }
+    let width = if v.width() < 780.0 { v.width() } else { v.width() / 2.0 }
+    v.row("path", ui.Box { gap: 6.0, style: bar, pad: ui.Insets.xy(10.0, 6.0), align: .Center }) { mut v =>
+        v.row("home", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            v.on_click(.Jump { remote, path: start.clone() })
+            icon(mut v, "house.fill", 13.0, blue())
+            text_line(mut v, "Home", 13.0, ui.FACE_MEDIUM, blue())
+        }
+        if p.path != start {
+            if parent != start && parent != p.path && width > 450.0 {
+                icon(mut v, "chevron.right", 9.0, muted())
+                let name = std.path.file_name(parent) ?? "/"
+                let display = fit(mut v, if name == "~" { "Home" } else { name }, 90.0, 13.0)
+                action(mut v, "parent", display, .Up { remote })
+            }
+            icon(mut v, "chevron.right", 10.0, muted())
+            let leaf = if p.path == "$root/" { "/" } else { std.path.file_name(p.path) ?? "/" }
+            let current = fit(mut v, leaf, width - 265.0, 13.0)
+            strong(mut v, current, 13.0)
+        }
+        space(mut v)
+        action(mut v, "up", "Up ↑", .Up { remote })
+    }
+}
+
+priv fn file_symbol(name: str, folder: bool, mut v: ui.View<Event>) {
+    if folder { icon(mut v, "folder.fill", 18.0, rgb(56, 147, 223)) }
+    else if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".svg") {
+        icon(mut v, "photo", 17.0, rgb(17, 137, 114))
+    } else if name.ends_with(".zip") || name.ends_with(".gz") {
+        icon(mut v, "archivebox.fill", 16.0, rgb(176, 111, 36))
+    } else if name.ends_with(".pdf") { icon(mut v, "doc.richtext.fill", 17.0, rgb(199, 67, 64)) }
+    else if name.ends_with(".blood") || name.ends_with(".json") || name.ends_with(".py") {
+        icon(mut v, "chevron.left.forwardslash.chevron.right", 16.0, rgb(126, 84, 199))
+    } else { icon(mut v, "doc.text", 16.0, muted()) }
+}
+
+priv fn file_rows(p: Pane, remote: bool, hidden: bool, mut v: ui.View<Event>) {
+    let plain = v.style(ui.Style { hover_bg: .Some(wash()), radius: 6.0 })
+    let selected = v.style(ui.Style { bg: .Some(tint()), radius: 6.0 })
+    let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
+    v.scroll("files-${p.path}-${p.query}", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        let count: u64 = 0
+        for i in 0..p.items.len() {
+            let item = p.items[i]
+            if !visible(item, p.query, hidden) { continue }
+            count += 1
+            let chosen = p.selected.contains(i)
+            let style = if chosen { selected } else { plain }
+            v.row("file-$i", ui.Box { style, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
+                v.row("check", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+                    v.on_click(.Select { remote, index: i })
+                    icon(mut v, if chosen { "checkmark.square.fill" } else { "square" }, 15.0,
+                        if chosen { blue() } else { rgb(165, 178, 195) })
+                }
+                v.row("entry", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
+                    if item.folder { v.on_click(.Jump { remote, path: child_path(p.path, item.name) }) }
+                    else { v.on_click(.Select { remote, index: i }) }
+                    file_symbol(item.name, item.folder, mut v)
+                    let name = fit(mut v, item.name, width - 198.0, 14.0)
+                    text_line(mut v, name, 14.0, ui.FACE_MEDIUM, if chosen { blue() } else { ink() })
+                    space(mut v)
+                    if item.folder { icon(mut v, "chevron.right", 11.0, muted()) }
+                    else { caption(mut v, readable_size(item.size)) }
+                }
+            }
+        }
+        if count == 0 {
+            v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
+                icon(mut v, if p.query.is_empty() { "folder" } else { "magnifyingglass" }, 32.0, muted())
+                strong(mut v, if p.query.is_empty() { "No visible files" } else { "No matching files" }, 15.0)
+                if !p.query.is_empty() { action(mut v, "clear", "Clear search", .Filter { remote, value: "" }) }
+            }
+        }
+    }
+}
+
+priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
+    let bg = paint(mut v, paper())
+    let width = v.width()
+    let short = width < 780.0 || v.height() < 540.0
+    let title = if remote { "Remote server" } else { "This Mac" }
+    let count = p.selected.len()
+    let online = !s.remote.path.is_empty()
+    let ready = online && count > 0 && s.pending.is_none() && s.confirm.is_none() && !s.creating
+    let field = field_style(mut v)
+    let pad = if short { 10.0 } else { 20.0 }
+    v.col(title, ui.Box { h: .Fill, style: bg, gap: if short { 5.0 } else { 12.0 }, pad: ui.Insets.xy(pad, pad) }) { mut v =>
+        v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
+            strong(mut v, title, 18.0)
+            space(mut v)
+            if remote { action(mut v, "new", "New folder", .NewFolder) }
+            else { action(mut v, "browse", "Choose folder…", .LocalFolder) }
+            action(mut v, "refresh", "Refresh", .Refresh { remote })
+        }
+        breadcrumbs(p, remote, s.home, mut v)
+        v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
+            if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
+            action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
+        }
+        if !short {
+            v.row("columns", ui.Box { align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                text_line(mut v, "Name", 12.0, ui.FACE_SEMIBOLD, muted())
+                space(mut v)
+                text_line(mut v, "Size", 12.0, ui.FACE_SEMIBOLD, muted())
+            }
+        }
+        file_rows(p, remote, s.hidden, mut v)
+        hairline(mut v, "divider")
+        v.row("actions", ui.Box { min_h: 32.0, gap: 8.0, align: .Center }) { mut v =>
+            if count > 0 { strong(mut v, "$count selected", 13.0) }
+            else {
+                let shown: u64 = 0
+                for file in p.items { if visible(file, p.query, s.hidden) { shown += 1 } }
+                caption(mut v, if shown == 1 { "1 item" } else { "$shown items" })
+            }
+            space(mut v)
+            if ready {
+                button(mut v, "transfer", if remote { "←  Download" } else { "Upload  →" }, .Transfer { upload: !remote }, true)
+            } else if !short && s.pending.is_none() && s.confirm.is_none() {
+                if !online { caption(mut v, if count == 0 { "Click a folder to open it" } else { "Connect to upload" }) }
+                else if count == 0 { caption(mut v, if remote { "Select items to download" } else { "Select items to upload" }) }
+            }
+        }
+    }
+}

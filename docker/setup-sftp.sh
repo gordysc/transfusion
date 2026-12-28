@@ -16,5 +16,6 @@ address=$(docker compose port sftp 22)
 host_key=$(docker compose exec -T sftp cat /data/host_ed25519.pub)
 printf '[127.0.0.1]:%s %s\n' "${address##*:}" "$host_key" > "$dir/known_hosts"
 
-printf '\nServer       %s\nUsername     dev\nPassword     transfusion\n' "$address"
-printf 'Known hosts  %s/known_hosts\nPrivate key  %s/id_ed25519\n' "$dir" "$dir"
+printf '\nIn Transfusion, click Local Docker server to connect. No SSH setup needed.\n'
+printf '\nFor manual password testing:\nServer       %s\nUsername     dev\nPassword     transfusion\n' "$address"
+printf '\nOptional paths for external clients:\nKnown hosts  %s/known_hosts\nPrivate key  %s/id_ed25519\n' "$dir" "$dir"

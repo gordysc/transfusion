@@ -1,0 +1,86 @@
+namespace transfusion
+
+priv struct Batch {
+    files: Vec<Entry> = [],
+    upload: bool = false,
+    index: u64 = 0,
+    skipped: u64 = 0,
+    stopping: bool = false,
+}
+
+priv fn begin_batch(mut s: Desktop, upload: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.remote.path.is_empty() { return }
+    let source = if upload { s.local } else { s.remote }
+    if source.selected.is_empty() { return }
+    let files: Vec<Entry> = []
+    for index in source.selected { files.push(source.items[index].clone()) }
+    s.batch = Batch { files, upload }
+    next_file(mut s)?
+}
+
+priv fn end_batch(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done = s.batch.index - s.batch.skipped
+    let upload = s.batch.upload
+    let total = s.batch.files.len()
+    if !s.error {
+        let action = if upload { "Upload" } else { "Download" }
+        s.status = if s.batch.stopping { "Stopped after $done of $total" }
+            else if total == 1 && done == 1 { "$action complete" }
+            else { "$action finished · $done transferred · ${s.batch.skipped} skipped" }
+    }
+    s.batch = Batch {}
+    if done > 0 {
+        if upload {
+            s.local.selected.clear()
+            let path = s.remote.path.clone()
+            browse(mut s, path)
+        } else {
+            s.remote.selected.clear()
+            s.local = local_pane(s.local.path)?
+        }
+    }
+}
+
+priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.batch.stopping || s.batch.index >= s.batch.files.len() {
+        end_batch(mut s)?
+        return
+    }
+    let upload = s.batch.upload
+    let file = s.batch.files[s.batch.index].clone()
+    let local = child_path(s.local.path, file.name)
+    let remote = child_path(s.remote.path, file.name)
+    let operation: Operation = if upload { .Upload { local: local.clone(), recursive: file.folder } }
+        else { .Download { local: local.clone(), recursive: file.folder } }
+    let request = Request { remote, operation, options: connection_options(s, s.remote.path) }
+    // Never pass an existing directory as a file target. OpenSSH would
+    // silently change the destination by appending the source basename.
+    let exists = false
+    let conflict = false
+    if upload {
+        for item in s.remote.items {
+            if item.name == file.name {
+                exists = true
+                conflict = item.folder || item.link
+            }
+        }
+    } else {
+        for item in std.sys.Fs.list(s.local.path)? {
+            if item.name == file.name {
+                exists = true
+                conflict = item.kind != .File
+            }
+        }
+        if !exists && std.sys.Fs.exists(local)? { conflict = true }
+    }
+    if conflict || (exists && file.folder) {
+        s.error = true
+        s.status = "“${file.name}” conflicts with a folder or link. Choose another destination."
+        end_batch(mut s)?
+        return
+    }
+    if exists {
+        s.status = "Replace the existing file “${file.name}”?"
+        s.confirm = .Some(request)
+    } else { s.pending = .Some(request) }
+}

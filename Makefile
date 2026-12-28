@@ -91,6 +91,16 @@ docker/up:
 	docker compose up -d --build --wait sftp
 	@sh docker/setup-sftp.sh
 
+## docker/open: start Docker and open a connected Transfusion window
+.PHONY: docker/open
+docker/open: docker/up app/bundle
+	open -n ./Transfusion.app --args --docker
+
+## docker/test: verify the GUI connection to Docker with SSH keys and password
+.PHONY: docker/test
+docker/test: docker/up app/bundle
+	sh docker/test-sftp.sh
+
 ## docker/down: stop the server and preserve uploaded files and host keys
 .PHONY: docker/down
 docker/down:

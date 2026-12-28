@@ -1,0 +1,92 @@
+namespace transfusion
+
+priv fn matches(name: str, query: str) -> bool {
+    if query.is_empty() { return true }
+    if query.len() > name.len() { return false }
+    for i in 0..=name.len() - query.len() {
+        let same = for j in 0..query.len() {
+            if std.text.ascii_lower(name.byte(i + j)) != std.text.ascii_lower(query.byte(j)) {
+                break false
+            }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+priv fn visible(item: Entry, query: str, hidden: bool) -> bool {
+    !item.link && (hidden || !item.name.starts_with(".")) && matches(item.name, query)
+}
+
+priv fn select_item(mut pane: Pane, index: u64) {
+    if index >= pane.items.len() { return }
+    for i in 0..pane.selected.len() {
+        if pane.selected[i] == index {
+            let _ = pane.selected.remove(i) ?? 0
+            return
+        }
+    }
+    pane.selected.push(index)
+}
+
+priv fn select_all(mut pane: Pane, hidden: bool) {
+    if !pane.selected.is_empty() { pane.selected.clear(); return }
+    for i in 0..pane.items.len() {
+        if visible(pane.items[i], pane.query, hidden) { pane.selected.push(i) }
+    }
+}
+
+priv fn filter_list(mut pane: Pane, query: str) {
+    pane.query = query.clone()
+    pane.selected.clear()
+}
+
+priv fn readable_size(size: str) -> str {
+    if size.is_empty() { return "—" }
+    let bytes = std.num.parse_u64(size) ?? 0
+    let amount = bytes
+    let decimal: u64 = 0
+    for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
+        if amount < 1000 {
+            if amount < 100 && decimal > 0 { return "$amount.$decimal $unit" }
+            return "$amount $unit"
+        }
+        decimal = (amount % 1000) / 100
+        amount = amount / 1000
+    }
+    "$bytes B"
+}
+
+// Offer a development connection only alongside a checkout with generated keys.
+// Accept only the exact loopback address written by docker/setup-sftp.sh.
+priv struct DevServer { host: str = "", dir: str = "" }
+
+priv fn dev_server(executable: str) -> DevServer needs { std.sys.Fs } {
+    let root = std.path.parent(executable) ?? ""
+    if root.ends_with("/Contents/MacOS") {
+        for _i in 0..3 { root = std.path.parent(root) ?? "" }
+    }
+    let dir = "$root/.dev/sftp"
+    let hosts = std.sys.Fs.read_text("$dir/known_hosts") ?? ""
+    if !hosts.starts_with("[127.0.0.1]:") || !(std.sys.Fs.exists("$dir/id_ed25519") ?? false) {
+        return DevServer {}
+    }
+    let end = hosts.find(" ") ?? 0
+    if end <= 12 { return DevServer {} }
+    let port = std.num.parse_u64(hosts[12..end]) ?? 0
+    if port == 0 || port > 65535 { return DevServer {} }
+    DevServer { host: "127.0.0.1:$port", dir }
+}
+
+priv fn choose_path(folder: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    let script = if folder { "POSIX path of (choose folder with prompt \"Open a local folder\")" }
+        else { "POSIX path of (choose file with prompt \"Choose an SSH file\" with invisibles)" }
+    cmd.args = ["-e", script]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) { return "" }
+    let path = result.stdout
+    let end = if path.ends_with("\n") { path.len() - 1 } else { path.len() }
+    if folder && end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    path[0..end].clone()
+}

@@ -88,6 +88,8 @@ echo "mock \$ecret ' test"
         )
         assert await gui.wait() == 0
         assert (root / "downloads/two words.bin").read_bytes() == data
+        for name in ["café", "-dash"]:
+            assert (remote / name).read_bytes() == data
         assert password_logins == ["tester"], password_logins
         assert not (root / "mux").exists()
         async def password_cli(login, expected):

@@ -51,6 +51,7 @@ test "desktop SFTP round trip" {
         let .Some(refresh) = state.pending.clone() else { assert false; return }
         finish(mut state, run_job(refresh))?
         assert state.remote.items[1].name == "two words.bin"
+        act(mut state, .Select { remote: false, index: 0 })?
         act(mut state, .Transfer { upload: true })?
         assert state.confirm.is_some() && state.pending.is_none()
         act(mut state, .Cancel)?
@@ -86,13 +87,30 @@ test "desktop SFTP round trip" {
         let .Some(copy) = state.pending.clone() else { assert false; return }
         finish(mut state, run_job(copy))?
         assert !state.error && state.status == "Download complete"
+
+        // Transfer two files in one batch over the same authenticated session.
+        state.local = Pane { path: root.clone(), items: [
+            Entry { name: "café", folder: false }, Entry { name: "-dash", folder: false },
+        ] }
+        act(mut state, .All { remote: false })?
+        act(mut state, .Transfer { upload: true })?
+        for _i in 0..2 {
+            let .Some(item) = state.pending.clone() else { assert false; return }
+            assert item.operation is .Upload
+            finish(mut state, run_job(item))?
+            assert !state.error
+        }
+        let .Some(reload) = state.pending.clone() else { assert false; return }
+        assert reload.operation is .Browse
+        finish(mut state, run_job(reload))?
+        assert state.remote.items.len() == 4
     }
 }
 
 test "refuse directory and link conflicts before starting upload" {
     provide { std.sys.Host } {
         let state = Desktop {
-            local: Pane { path: "/local", selected: .Some(0), items: [Entry { name: "photos", folder: false }] },
+            local: Pane { path: "/local", selected: [0], items: [Entry { name: "photos", folder: false }] },
             remote: Pane { path: "sftp://box/", items: [Entry { name: "photos", folder: true }] },
         }
         act(mut state, .Transfer { upload: true })?
@@ -123,4 +141,77 @@ test "password CLI takes no secret argument" {
     assert args.options.password
     assert (try parse(["--password", "-i", "key", "ls", "sftp://box"])).is_err()
     assert (try parse(["--password", "secret", "ls", "sftp://box"])).is_err()
+}
+
+test "Docker connection uses the project host key only on the configured loopback port" {
+    provide { std.sys.Host } {
+        let dev = DevServer { dir: "/project/.dev/sftp", host: "127.0.0.1:2222" }
+        let model = Desktop { host: dev.host.clone(), dev, username: "dev" }
+        act(mut model, .Connect)?
+        let .Some(job) = model.pending.clone() else { assert false; return }
+        assert job.options.known_hosts == "/project/.dev/sftp/known_hosts"
+        assert job.options.identity == "/project/.dev/sftp/id_ed25519"
+        assert connection_options(model, "sftp://dev@127.0.0.1:22222/~").known_hosts.is_empty()
+        assert connection_options(model, "sftp://dev@other:2222/~").identity.is_empty()
+        let .Some(binary) = std.sys.Env.var("TRANSFUSION_DOCKER_BINARY") else { return }
+        let server = dev_server(binary)
+        assert !server.host.is_empty()
+        let state = Desktop { dev: server.clone() }
+        act(mut state, .Dev)?
+        let .Some(shortcut) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(shortcut))?
+        assert !state.error && !state.remote.path.is_empty()
+        act(mut state, .Disconnect)?
+        let dir = session_directory()?
+        assert !dir.is_empty()
+        defer remove_session_directory(dir)
+        let socket = "$dir/mux"
+        defer close_session(socket)
+        state.options = SftpOptions { password: true, socket: socket.clone(), askpass: std.sys.Env.var("TRANSFUSION_TEST_PROMPT") ?? "" }
+        act(mut state, .Connect)?
+        let .Some(login) = state.pending.clone() else { assert false; return }
+        assert login.options.password && !login.options.known_hosts.is_empty()
+        finish(mut state, run_job(login))?
+        assert !state.error && !state.remote.path.is_empty()
+    }
+}
+
+test "folder filter and select all exclude hidden items and links" {
+    let pane = Pane { items: [
+        Entry { name: "one.PNG", folder: false },
+        Entry { name: "notes", folder: false },
+        Entry { name: ".two.png", folder: false },
+        Entry { name: "link.png", folder: false, link: true },
+    ] }
+    filter_list(mut pane, ".png")
+    select_all(mut pane, false)
+    assert pane.selected == [0]
+    filter_list(mut pane, "png")
+    assert pane.selected.is_empty()
+    select_all(mut pane, true)
+    assert pane.selected == [0, 2]
+    select_item(mut pane, 0)
+    assert pane.selected == [2]
+    assert readable_size("1923456") == "1.9 MB"
+}
+
+test "batch skips existing file and refreshes once after remaining upload" {
+    provide { std.sys.Host } {
+        let state = Desktop {
+            local: Pane { path: "/local", selected: [0, 1], items: [
+                Entry { name: "one", folder: false }, Entry { name: "two", folder: false },
+            ] },
+            remote: Pane { path: "sftp://box/~", items: [Entry { name: "one", folder: false }] },
+        }
+        act(mut state, .Transfer { upload: true })?
+        assert state.confirm.is_some() && state.pending.is_none()
+        act(mut state, .Skip)?
+        let .Some(second) = state.pending.clone() else { assert false; return }
+        assert second.remote == "sftp://box/~/two"
+        finish(mut state, Reply {})?
+        let .Some(refresh) = state.pending.clone() else { assert false; return }
+        assert refresh.operation is .Browse
+        assert state.status.contains("1 transferred · 1 skipped")
+        assert state.batch.files.is_empty()
+    }
 }

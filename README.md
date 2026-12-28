@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.png" width="64" height="64" alt="">
 
 # Transfusion
 
@@ -25,27 +25,33 @@ The Make targets run `blood pkg fetch` to verify the packages in `package.lock`.
 If a direct Blood command reports a missing package provenance receipt,
 run `make app/deps` before retrying.
 
-### Transfer a file
+### Try it locally
 
-1. Enter a server such as `files.example.com:2222` or an SSH alias.
-   Choose **Password**, enter your username, then click **Connect** and
-   enter your password in the masked macOS dialog. For **SSH key**, enter
-   `alice@files.example.com:2222` or an SSH alias and click **Connect**.
-   **SSH options** accepts custom paths to the known hosts file and, in
-   key mode, the private key.
-2. Browse **This Mac** and **Remote**. Select a folder and click **Open folder**
-   or click the selected folder again. **Up** returns to the parent directory.
-3. Select a local file or folder and click **Upload**. For the reverse direction,
-   select a remote item and click **Download**. The other pane shows the destination.
-4. Check the status at the bottom. The destination refreshes after a transfer.
-   Use **Refresh** to pick up changes made outside Transfusion.
+With Docker Desktop running, run `make docker/open` in this repo. The app
+opens connected to **Local Docker server**. You should see `welcome.txt`
+on the right. No host, password or SSH file paths are needed.
 
-The GUI transfers one selection at a time. Folder transfers include their
-contents recursively, including dotfiles. The GUI hides symbolic links and
-blocks folder name conflicts. It prompts before replacing a file found in
-the destination listing. A remote listing can become stale, so refresh it
-before transferring to a shared folder. Transfers write directly to the target
-and an interruption can leave partial data.
+### Transfer files
+
+1. If disconnected, click **Local Docker server** or enter your server and
+   username. For an SSH alias you can leave the username empty. Choose
+   **SSH key** or **Password** and click **Connect**. Password mode opens a
+   masked macOS dialog. Use **SSH options** to browse for custom key files.
+2. Open the destination folder in the opposite pane. Click a folder name
+   to go inside, use **Home** or **Up** to navigate, or press **⌘O** to
+   choose a local folder in Finder.
+3. Check the files or folders you want to copy. **Select all** applies to
+   the visible search results. Click **Upload** on the left or **Download**
+   on the right. The bottom bar shows the current item and position.
+4. For existing files, choose **Replace**, **Skip**, or **Stop**. During a
+   batch, **Stop after this file** lets the current item finish. The
+   destination refreshes after the batch.
+
+Folder transfers include their contents recursively, including hidden files.
+The GUI hides symbolic links and blocks folder name conflicts. A remote
+listing can become stale, so refresh it before transferring to a shared
+folder. Transfers write directly to the target and an interruption can
+leave partial data.
 
 ### SSH setup
 
@@ -92,30 +98,28 @@ files without a confirmation prompt.
 
 ## Local SFTP server
 
-With Docker Compose running, start the development server from the repo root.
+Run this from the repository root with Docker Desktop running.
 
 ```sh
-make docker/up
+make docker/open
 ```
 
-This starts an OpenSSH container bound to loopback, creates a development
-client key in `.dev/sftp/`, and reads the server's public key directly from
-the container. It prints absolute paths for the GUI. Your personal SSH
-configuration and known hosts file stay unchanged.
+This starts the container, prepares local SSH keys, builds the app and opens
+a connected window. For a server without launching the app, run
+`make docker/up`. To reconnect, click **Local Docker server** in Transfusion.
 
-| GUI field | Value |
-| --- | --- |
-| Server | `127.0.0.1:2222` |
-| Sign in with | **Password** |
-| Username | `dev` |
-| SSH options → Known hosts | Absolute path to `.dev/sftp/known_hosts` printed by `make docker/up` |
-| Password when prompted | `transfusion` |
+To test password authentication, disconnect and enter `127.0.0.1:2222` in
+**Server** and `dev` in **Username**. Choose **Password**, leave **SSH options**
+alone, and click **Connect**. Enter `transfusion` in the password dialog.
+These credentials are public and intended only for local testing.
 
-For **SSH key**, enter `dev@127.0.0.1:2222` and use the printed private key
-and known hosts paths. Use the numeric address so it matches the host entry.
-Both methods start in the writable `/files` directory with a sample
-`welcome.txt`. These credentials are public and intended only for local testing.
+The app in the checkout uses the host key read directly from the container
+for that exact loopback address. Personal SSH files stay unchanged. A copy
+moved to Applications cannot discover the checkout’s keys. In that case,
+use **SSH options → Known hosts → Browse** to choose the file printed by
+`make docker/up`, or run `make docker/open` from the checkout.
 
+- `make docker/test` checks both sign-in methods against Docker with a test password helper.
 - `make docker/ls` lists files through the Transfusion CLI using the test key.
 - `make docker/status` and `make docker/logs` show container health and logs.
 - `make docker/down` stops the server. The Docker volume preserves uploads and

@@ -5,6 +5,7 @@ priv fn usage() -> str {
     Transfusion — transfer files over SFTP
 
       transfusion                  Open the desktop app
+      transfusion --docker         Open the local development server
       transfusion [options] put LOCAL REMOTE
       transfusion [options] get REMOTE LOCAL
       transfusion [options] ls REMOTE
@@ -79,7 +80,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         try {
-            if args.is_empty() { return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop() } }
+            if args.is_empty() || (args.len() == 1 && args[0] == "--docker") {
+                return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop(!args.is_empty()) }
+            }
             if args[0] == "--help" || args[0] == "-h" {
                 std.sys.Stdio.write_out("${usage()}\n")?
                 return 0

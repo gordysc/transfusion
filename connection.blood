@@ -1,0 +1,98 @@
+namespace transfusion
+
+priv fn auth_choice(mut v: ui.View<Event>, title: str, glyph: str, selected: bool, password: bool) {
+    let style = v.style(ui.Style { bg: .Some(if selected { paper() } else { rule() }),
+        hover_bg: .Some(if selected { paper() } else { tint() }), radius: 6.0 })
+    v.row(title, ui.Box { style, gap: 7.0, align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        v.on_click(.Auth { password })
+        icon(mut v, glyph, 14.0, if selected { blue() } else { muted() })
+        text_line(mut v, title, 13.0, ui.FACE_SEMIBOLD, if selected { ink() } else { muted() })
+    }
+}
+
+priv fn path_field(mut v: ui.View<Event>, title: str, value: str, key: bool) {
+    let spec = field_style(mut v)
+    v.col(title, ui.Box { gap: 6.0 }) { mut v =>
+        strong(mut v, title, 13.0)
+        v.row("choose", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            if key {
+                v.field("identity", "Use SSH defaults", value, spec) { move value => Event.Identity { value } }
+            } else {
+                v.field("known", "Use SSH defaults", value, spec) { move value => Event.Known { value } }
+            }
+            action(mut v, "choose-file", "Browse…", .Choose { key })
+        }
+    }
+}
+
+priv fn connection(s: Desktop, mut v: ui.View<Event>) {
+    let panel = paint(mut v, wash())
+    let field = field_style(mut v)
+    let segmented = v.style(ui.Style { bg: .Some(rule()), radius: 8.0 })
+    let go = v.style(ui.Style { bg: .Some(blue()), hover_bg: .Some(rgb(24, 69, 162)), radius: 8.0 })
+    let shortcut = v.style(ui.Style { bg: .Some(paper()), hover_bg: .Some(tint()), radius: 10.0,
+        border: .Some(rule()), border_w: 1.0 })
+    let badge = v.style(ui.Style { bg: .Some(tint()), radius: 8.0 })
+    let waiting = s.pending.is_some()
+    let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
+    let padding = std.num.max(22.0, (width - 410.0) * 0.5)
+    v.scroll("connection", ui.Box { h: .Fill, style: panel, align: .Center, pad: ui.Insets.xy(padding, 30.0) }) { mut v =>
+        v.col("form", ui.Box { gap: 16.0 }) { mut v =>
+            strong(mut v, "Connect to a server", 24.0)
+            if !s.dev.host.is_empty() && !s.settings {
+                v.row("dev", ui.Box { gap: 12.0, style: shortcut, align: .Center, pad: ui.Insets.xy(14.0, 13.0) }) { mut v =>
+                    if !waiting { v.on_click(.Dev) }
+                    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 8.0), style: badge }) { mut v =>
+                        icon(mut v, "server.rack", 20.0, blue())
+                    }
+                    v.col("where", ui.Box { gap: 3.0 }) { mut v =>
+                        strong(mut v, "Local Docker server", 14.0)
+                        caption(mut v, "dev@${s.dev.host}")
+                    }
+                    if width >= 435.0 { text_line(mut v, "Connect", 13.0, ui.FACE_SEMIBOLD, blue()) }
+                    icon(mut v, "arrow.right.circle.fill", 20.0, blue())
+                }
+                v.row("manual", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    hairline(mut v, "before")
+                    caption(mut v, "or enter connection details")
+                    hairline(mut v, "after")
+                }
+            }
+            v.col("address", ui.Box { gap: 6.0 }) { mut v =>
+                strong(mut v, "Server", 13.0)
+                v.field("host", "Host, host:port or SSH alias", s.host, field) { move value => Event.Host { value } }
+            }
+            v.col("account", ui.Box { gap: 6.0 }) { mut v =>
+                strong(mut v, "Username", 13.0)
+                v.field("username", if s.options.password { "Username" } else { "Optional for SSH aliases" }, s.username, field) { move value => Event.Username { value } }
+            }
+            v.col("auth", ui.Box { gap: 7.0 }) { mut v =>
+                strong(mut v, "Authentication", 13.0)
+                v.row("choices", ui.Box { style: segmented, pad: ui.Insets.xy(3.0, 3.0), gap: 3.0 }) { mut v =>
+                    auth_choice(mut v, "SSH key", "key.fill", !s.options.password, false)
+                    auth_choice(mut v, "Password", "lock.fill", s.options.password, true)
+                }
+                if !s.dev.host.is_empty() && s.host.trim() == s.dev.host && s.options.known_hosts.is_empty() {
+                    caption(mut v, if s.options.password { "Docker host key found. Password on connect." } else { "Docker host key found. Use the username dev." })
+                } else {
+                    caption(mut v, if s.options.password { "Password requested when you connect." }
+                        else { "Uses your SSH agent or default keys." })
+                }
+            }
+            v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                v.on_click(.Settings)
+                icon(mut v, if s.settings { "chevron.down" } else { "chevron.right" }, 11.0, blue())
+                text_line(mut v, "SSH options", 13.0, ui.FACE_MEDIUM, blue())
+            }
+            if s.settings {
+                if !s.options.password { path_field(mut v, "Private key", s.options.identity, true) }
+                path_field(mut v, "Known hosts", s.options.known_hosts, false)
+            }
+            v.row("connect", ui.Box { style: go, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+                if !waiting { v.on_click(.Connect) }
+                text_line(mut v, if waiting { "Connecting…" } else { "Connect" }, 15.0, ui.FACE_SEMIBOLD, paper())
+                if !waiting { icon(mut v, "arrow.right", 14.0, paper()) }
+            }
+        }
+    }
+}

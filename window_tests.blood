@@ -17,13 +17,19 @@ test "render window" {
             Entry { name: "Documents", folder: true }, Entry { name: "Downloads", folder: true },
             Entry { name: "Projects", folder: true }, Entry { name: "notes.txt", folder: false },
         ] } }
+        app.home = "/Users/test"
+        app.dev = DevServer { host: "127.0.0.1:2222" }
+        let start = scene.step_host(app, mut sh)
+        let _ = sh.present(mut scene, start, true)
+        assert sh.screenshot("${tmp.path()}/transfusion-start.png")
+        scene.invalidate()
         app.host = "tester@files.example.com"
         app.remote = app.local.clone()
         app.remote.path = "sftp://tester@files.example.com/~/photos"
-        app.local.selected = .Some(1)
+        app.local.selected = [1]
         app.status = "Connected"
         let kind = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, kind, true)
-        assert sh.screenshot("${tmp.path()}/window.png")
+        assert sh.screenshot("${tmp.path()}/transfusion-connected.png")
     }
 }
