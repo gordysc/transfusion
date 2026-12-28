@@ -10,7 +10,7 @@ endef
 
 # $(call print_targets,<prefix>): print matching ## descriptions with target names in cyan
 define print_targets
-	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
+	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|test/workspace):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
 endef
 
 # ==================================================================================== #
@@ -57,30 +57,56 @@ $(SERVICES:%=%/help):
 app/deps:
 	blood pkg fetch
 
+ifeq ($(shell uname -s),Linux)
+WGPU := .dev/wgpu-29.0.1.1
+$(WGPU):
+	sh linux/fetch-wgpu.sh $@
+
+BLOOD := sh linux/blood.sh
+APP_DEPS := $(WGPU)
+OPEN_TARGET := app/release
+# A remote coding shell may lack the active Omarchy session's display variables.
+ifeq ($(WAYLAND_DISPLAY)$(DISPLAY),)
+OPEN := systemd-run --user --collect --quiet --same-dir "$(CURDIR)/transfusion"
+else
+OPEN := ./transfusion
+endif
+OPEN_SERVER := $(OPEN)
+else
+BLOOD := blood
+APP_DEPS := app/workspace
+OPEN_TARGET := app/bundle
+OPEN := open ./Transfusion.app
+OPEN_SERVER := open -n ./Transfusion.app --args
+WORKSPACE_TEST := test/workspace
+
 ## app/workspace: build the native multi-connection window
 .PHONY: app/workspace
 app/workspace:
 	sh macos/workspace/build.sh
+endif
 
 ## app/build: build ./transfusion
 .PHONY: app/build
-app/build: app/deps app/workspace
-	blood build
+app/build: app/deps $(APP_DEPS)
+	$(BLOOD) build
 
 ## app/release: build an optimized ./transfusion
 .PHONY: app/release
-app/release: app/deps app/workspace
-	blood build --release
+app/release: app/deps $(APP_DEPS)
+	$(BLOOD) build --release
 
+ifndef WGPU
 ## app/bundle: build a double-clickable Transfusion.app for macOS
 .PHONY: app/bundle
 app/bundle: app/release
 	sh macos/bundle.sh
+endif
 
-## app/open: build and open Transfusion.app in Finder
+## app/open: build and open Transfusion
 .PHONY: app/open
-app/open: app/bundle
-	open ./Transfusion.app
+app/open: $(OPEN_TARGET)
+	$(OPEN)
 
 ## app/run: launch the GUI or pass CLI arguments (ARGS='ls sftp://my-server')
 .PHONY: app/run
@@ -163,12 +189,12 @@ rustfs/up:
 	@sh docker/setup-rustfs.sh
 
 .PHONY: sftp/open
-sftp/open: sftp/up app/bundle
-	open -n ./Transfusion.app --args --docker
+sftp/open: sftp/up $(OPEN_TARGET)
+	$(OPEN_SERVER) --docker
 
 .PHONY: rustfs/open
-rustfs/open: rustfs/up app/bundle
-	open -n ./Transfusion.app --args --rustfs
+rustfs/open: rustfs/up $(OPEN_TARGET)
+	$(OPEN_SERVER) --rustfs
 
 .PHONY: $(SERVICES:%=%/kill)
 $(SERVICES:%=%/kill): %/kill:
@@ -223,30 +249,34 @@ check/all: check/types check/lint test/all
 
 ## test/unit: run Blood unit tests
 .PHONY: test/unit
-test/unit: app/deps
-	blood test
+test/unit: app/deps $(WGPU)
+	$(BLOOD) test
 
 ## test/integration: build and test against a temporary local SFTP server (requires uv)
 .PHONY: test/integration
 test/integration: app/build
 	uv run --script tests/sftp.py
 
+ifdef WORKSPACE_TEST
 ## test/workspace: exercise local sync, conflict handling and transfer recovery without Docker
 .PHONY: test/workspace
 test/workspace: app/workspace
 	Workspace.app/Contents/MacOS/workspace --test-workspace
+endif
 
 ## test/all: run unit, workspace and integration tests
 .PHONY: test/all
-test/all: test/unit test/workspace test/integration
+test/all: test/unit $(WORKSPACE_TEST) test/integration
 
 ## test/docker: test every storage provider and the workspace against Docker servers
 .PHONY: test/docker
-test/docker: docker/up app/bundle
+test/docker: docker/up $(OPEN_TARGET)
 	sh docker/test-sftp.sh
 	sh docker/test-rustfs.sh
 	sh docker/test-management.sh
+ifdef WORKSPACE_TEST
 	TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace
+endif
 	sh docker/classic/test.sh
 	sh docker/test-objects.sh
 

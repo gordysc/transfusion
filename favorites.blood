@@ -34,7 +34,9 @@ priv fn favorite(s: Desktop) -> Favorite {
         known_hosts: s.options.known_hosts.clone() }
 }
 
-priv fn saved_dir(home: str) -> str { "$home/Library/Application Support/Transfusion" }
+priv fn saved_dir(home: str) -> str {
+    if std.os.linux() { "$home/.local/share/transfusion" } else { "$home/Library/Application Support/Transfusion" }
+}
 
 priv fn load_servers(home: str) -> Vec<Favorite> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let file = "${saved_dir(home)}/servers.json"
@@ -45,7 +47,7 @@ priv fn load_servers(home: str) -> Vec<Favorite> needs { std.sys.Fs } fails { st
 priv fn save_servers(mut s: Desktop, move servers: Vec<Favorite>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.saved_unavailable {
         s.error = true
-        s.status = "Can’t read saved servers. Check servers.json in Application Support/Transfusion."
+        s.status = "Can’t read saved servers. Check servers.json in ${saved_dir(s.home)}."
         return
     }
     let dir = saved_dir(s.home)

@@ -12,3 +12,4 @@
 /.dev/rustfs/
 .DS_Store
 /Workspace.app/
+/.dev/wgpu-*/

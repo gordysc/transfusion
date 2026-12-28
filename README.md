@@ -2,7 +2,7 @@
 
 # Transfusion
 
-A native macOS file transfer app written in [Blood](https://blood-lang.org/).
+A native file transfer app for Omarchy Linux and macOS written in [Blood](https://blood-lang.org/).
 Connect to SFTP, FTP, FTPS, WebDAV, Amazon S3 and [ten more object
 storage providers](docs/object-storage.md), including B2, Azure Blob and Swift.
 
@@ -11,13 +11,22 @@ OneDrive for Business and Box. Choose **Storage** and open **Provider** to sign 
 
 ## Quick start
 
-Install Blood and the Xcode command line tools, then build and open the app:
+Install Blood 0.0.25. On **Omarchy**, run the following from a desktop terminal
+with a working Vulkan driver and Omarchy’s default Nerd Font for monospace. The first build downloads and verifies wgpu-native
+in the checkout. No system-wide renderer installation is needed.
+
+```sh
+sudo pacman -S --needed make clang curl unzip bubblewrap wayland libxkbcommon libxcb freetype2 harfbuzz fontconfig openssh python zenity xdg-utils
+make app/open
+```
+
+On **macOS**, install the Xcode command line tools, then run
 
 ```sh
 make app/open
 ```
 
-To try it with a sample server, start Docker Desktop and run
+To try it with a sample server, start Docker with Compose and run
 `make sftp/open` for SFTP. For S3, install AWS CLI v2 and run
 `make rustfs/open`. Both open a connected window.
 

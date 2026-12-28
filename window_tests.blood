@@ -26,8 +26,10 @@ test "render window" {
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-start.png")
+        let workspace = ui.key("frame").child("header").child("workspace")
+        assert scene.rect_of(workspace).is_some() == std.os.macos()
         let panes = ui.key("frame").child("panes")
-        assert cursor_for(scene, panes.child("This Mac").child("filter").child("hidden")) is .Pointer
+        assert cursor_for(scene, panes.child(local_title()).child("filter").child("hidden")) is .Pointer
         let form = panes.child("connection").child("details").child("form")
         let host = form.child("address").child("host")
         let .Some(field) = scene.rect_of(host) else { assert false; return }
@@ -47,7 +49,7 @@ test "render window" {
         let remote_filter = panes.child("Remote server").child("filter")
         assert scene.rect_of(remote_filter.child("search")).is_some()
         assert scene.rect_of(remote_filter.child("hidden")) is .None
-        let entry = panes.child("This Mac").child("files-/Users/test-").child("file-1").child("entry")
+        let entry = panes.child(local_title()).child("files-/Users/test-").child("file-1").child("entry")
         let .Some(row) = scene.rect_of(entry) else { assert false; return }
         let x = row.x + 10.0
         let y = row.y + 10.0

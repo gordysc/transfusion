@@ -62,10 +62,10 @@ containing control characters or backslashes. Uploads skip symbolic links.
 1. For SFTP, click **Local Docker server** or enter your server and
    username. For an SSH alias you can leave the username empty. Choose
    **SSH key** or **Password** and click **Connect**. Password mode opens a
-   masked macOS dialog. Use **SSH options** to browse for custom key files.
+   masked password dialog. Use **SSH options** to browse for custom key files.
 2. Open the destination folder. Click a folder name to enter it. Use the
    house icon, **Back**, **Up**, or click the path to type a location
-   beginning with `/` or `~`. Press **⌘O** to choose a local folder in Finder.
+   beginning with `/` or `~`. Press **Ctrl+O** on Omarchy or **⌘O** on macOS to choose a local folder.
 3. Drag a file or folder onto the opposite pane. Release when the destination
    lights up. To copy several items, check them and drag any checked item,
    or click **Upload** or **Download**. Narrow windows use tabs and the
@@ -102,7 +102,8 @@ SFTP duplication requires server support for OpenSSH's copy-data extension.
 SFTP **Permissions** (shown as **Mode** in compact windows) accepts three
 octal digits such as `644`. Special permission bits are not preserved.
 
-Click **Finder** or press **⇧⌘R** to reveal selected local items. With no
+On Omarchy, **Files** or **Ctrl+Shift+R** opens the current folder in the
+default file manager. On macOS, click **Finder** or press **⇧⌘R** to reveal selected local items. With no
 selection this opens the current local folder.
 
 See the [roadmap](../ROADMAP.md) for upcoming work.
@@ -112,5 +113,6 @@ See the [roadmap](../ROADMAP.md) for upcoming work.
 After connecting to a non-local profile, click **Save server**. Click the saved entry on the
 connection screen to reconnect or **Remove** to forget it. Transfusion saves
 connection details, including SSH file paths or AWS profile names, in
-`~/Library/Application Support/Transfusion/servers.json`. Passwords and
+`~/.local/share/transfusion/servers.json` on Omarchy or
+`~/Library/Application Support/Transfusion/servers.json` on macOS. Passwords and
 private key contents stay out of this file. Docker has its own shortcut.

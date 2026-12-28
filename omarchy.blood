@@ -1,0 +1,47 @@
+namespace transfusion
+
+// Omarchy uses a Nerd Font for monospace. Map the shared SF Symbol names
+// to its Font Awesome glyphs so selection and disclosure states stay distinct.
+priv fn omarchy_icon(name: str) -> str {
+    match name {
+        "desktopcomputer" => "",
+        "server.rack" => "",
+        "externaldrive.fill" => "",
+        "globe" => "",
+        "folder" => "",
+        "folder.fill" => "",
+        "folder.badge.plus" => "",
+        "house.fill" => "",
+        "pencil" => "",
+        "photo" => "",
+        "archivebox.fill" => "",
+        "doc.richtext.fill" => "",
+        "doc.text" => "",
+        "chevron.left.forwardslash.chevron.right" => "",
+        "chevron.right" => "",
+        "chevron.up" => "",
+        "chevron.down" => "",
+        "square" => "",
+        "checkmark.square.fill" => "",
+        "magnifyingglass" => "",
+        "eye" => "",
+        "eye.slash" => "",
+        "key.fill" => "",
+        "lock.fill" => "",
+        "lock.shield" => "",
+        "lock.open" => "",
+        "clock" => "",
+        "hourglass" => "",
+        "trash" => "",
+        "arrow.up.circle" => "",
+        "arrow.down.circle" => "",
+        "arrow.left.circle.fill" => "",
+        "arrow.right.circle.fill" => "",
+        "arrow.right" => "",
+        "arrow.left.arrow.right" => "",
+        "exclamationmark.triangle.fill" => "",
+        "checkmark.circle.fill" => "",
+        "info.circle" => "",
+        _ => "•",
+    }
+}

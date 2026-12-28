@@ -83,10 +83,15 @@ priv fn dev_server(executable: str) -> DevServer needs { std.sys.Fs } {
 }
 
 priv fn choose_path(folder: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/osascript")
-    let script = if folder { "POSIX path of (choose folder with prompt \"Open a local folder\")" }
-        else { "POSIX path of (choose file with prompt \"Choose an SSH file\" with invisibles)" }
-    cmd.args = ["-e", script]
+    let cmd = std.sys.command(if std.os.linux() { "/usr/bin/zenity" } else { "/usr/bin/osascript" })
+    if std.os.linux() {
+        cmd.args = if folder { ["--file-selection", "--directory", "--title=Open a local folder"] }
+            else { ["--file-selection", "--title=Choose an SSH file"] }
+    } else {
+        let script = if folder { "POSIX path of (choose folder with prompt \"Open a local folder\")" }
+            else { "POSIX path of (choose file with prompt \"Choose an SSH file\" with invisibles)" }
+        cmd.args = ["-e", script]
+    }
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) { return "" }
     let path = result.stdout

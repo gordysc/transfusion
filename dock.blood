@@ -12,6 +12,7 @@ priv fn dock_icon(executable: str) -> str {
 }
 
 priv fn show_dock_icon(executable: str) needs { Dock } {
+    if std.os.target() is .Linux { return }
     let path = dock_icon(executable)
     if !path.is_empty() { Dock.set_icon(std.bytes.of_str(path).view_of()) }
 }

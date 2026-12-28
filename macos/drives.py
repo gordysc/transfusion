@@ -31,8 +31,8 @@ class Drive:
         self.backend = BACKENDS[scheme]
         if not re.fullmatch("[a-z0-9][a-z0-9_-]{0,62}", account):
             fail("Use a lowercase account label with letters, digits, - or _.")
-        self.directory = (Path.home() / "Library/Application Support/Transfusion/Drives"
-                          / scheme / account)
+        data = ".local/share/transfusion" if sys.platform.startswith("linux") else "Library/Application Support/Transfusion"
+        self.directory = Path.home() / data / "Drives" / scheme / account
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.config = self.directory / "account.conf"
         self.binary = next((str(p / "rclone") for p in (
@@ -48,7 +48,7 @@ class Drive:
             proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env,
                                   timeout=300 if config else None)
         except FileNotFoundError:
-            fail("Install rclone with brew install rclone.")
+            fail("Install rclone and make sure it is on PATH.")
         except subprocess.TimeoutExpired:
             fail("Sign-in timed out. Try Sign in again.")
         if proc.returncode:

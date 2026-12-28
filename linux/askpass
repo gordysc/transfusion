@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/zenity --entry --hide-text --no-markup --title=Transfusion --text="$1" --ok-label=Connect

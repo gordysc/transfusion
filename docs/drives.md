@@ -1,7 +1,7 @@
 # Cloud drives
 
-Install rclone with `brew install rclone`. Transfusion uses the Python 3
-provided by the Xcode Command Line Tools and a separate rclone configuration
+Install rclone with `sudo pacman -S rclone` on Omarchy or `brew install rclone`
+on macOS. Transfusion uses Python 3 and a separate rclone configuration
 for each drive. No global rclone remote is required.
 
 1. Select **Storage** and choose a drive under **Provider**.
@@ -37,14 +37,14 @@ A cancelled sign-in leaves the previous credentials in place.
 
 ## Signing out
 
-Disconnect, choose the provider and enter the account label. **Sign out on
-this Mac** removes the local OAuth configuration for that label. Saved
+Disconnect, choose the provider and enter the account label. **Sign out locally** removes the local OAuth configuration for that label. Saved
 locations remain and require a new sign-in. Removing a favorite alone keeps
 the sign-in. To revoke the app's grant, also remove rclone in the provider's
 account settings.
 
 The OAuth tokens live in owner-only files under
-`~/Library/Application Support/Transfusion/Drives`. These are local rclone
+`~/.local/share/transfusion/Drives` on Omarchy or
+`~/Library/Application Support/Transfusion/Drives` on macOS. These are local rclone
 configuration files, so protect them like passwords. Favorites contain
 location and provider information only.
 
