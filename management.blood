@@ -67,7 +67,7 @@ priv fn submit_management(mut s: Desktop) {
 }
 
 // Recheck the whole destination, including hidden entries, on the worker.
-priv fn check_destination(job: Request, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn check_destination(job: Request, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Invalid, TransferError, std.sys.IoError } {
     let parent = remote_parent(target)
     let name = std.path.file_name(target) ?? ""
     let listing = dispatch(Request { remote: parent, secret: job.secret.clone(), env_password: job.env_password.clone(), ca_file: job.ca_file.clone(), no_daemon: job.no_daemon, operation: .Browse, options: job.options.clone(), s3: job.s3.clone() })?

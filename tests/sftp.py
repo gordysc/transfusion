@@ -143,7 +143,7 @@ echo "mock \$ecret ' test"
         await run("-r", "get", url + "/backup", "restored")
         assert (root / "restored/sub/empty").read_bytes() == b""
 
-        # Key-auth ControlMaster reuse + stale socket recovery + multi-op batching.
+        # Key-auth persistent SFTP v3 daemon reuse + stale socket recovery + multi-op batching.
         mux_sock = root / "key-mux"
         mux_env = {"TF_WORKSPACE_SOCKET": str(mux_sock)}
         try:
@@ -155,8 +155,9 @@ echo "mock \$ecret ' test"
             await run("entries", url + "/incoming", extra_env=mux_env)
             assert len(ssh_connections) == before_conns + 1, len(ssh_connections) - before_conns
             assert mux_sock.exists()
+            assert (mux_sock.stat().st_mode & 0o777) == 0o600
 
-            # 2. Subsequent key-auth ops reuse the ControlMaster with zero new SSH handshakes.
+            # 2. Subsequent key-auth ops reuse the live SFTP v3 session with zero new SSH handshakes.
             await run("entries", url + "/incoming", extra_env=mux_env)
             await run("put-batch",
                 "two words.bin", url + "/incoming/batch one.bin",
@@ -194,14 +195,79 @@ echo "mock \$ecret ' test"
             assert not (remote / "incoming/-batch").exists()
             assert not (remote / "incoming/batch café").exists()
 
-            # All of the above operations reused the single key-auth ControlMaster!
+            # 5. Resumable offset read-range on SFTP + etag mismatch rejection + symlink rejection
+            mid_start, mid_end = 100000, 350000
+            await run("read-range", url + "/~/incoming/two words.bin", "slice.bin", f"{mid_start}-{mid_end}", ver["etag"], extra_env=mux_env)
+            assert (root / "slice.bin").read_bytes() == data[mid_start:mid_end + 1]
+            (root / "slice.bin").unlink()
+            await run("read-range", url + "/~/incoming/two words.bin", "bad-etag.bin", "0-100", "sftp:stale", expected=1, extra_env=mux_env)
+            assert not (root / "bad-etag.bin").exists()
+            os.symlink(remote / "incoming" / "two words.bin", remote / "incoming" / "sym.bin")
+            await run("version-of", url + "/~/incoming/sym.bin", expected=1, extra_env=mux_env)
+            await run("read-range", url + "/~/incoming/sym.bin", "sym-out.bin", "0-10", "", expected=1, extra_env=mux_env)
+            (remote / "incoming" / "sym.bin").unlink()
+
+            # 6. Server-side duplicate (clone-file) over persistent SFTP v3 session
+            await run("clone-file", url + "/~/incoming/two words.bin", url + "/~/incoming/dup.bin", extra_env=mux_env)
+            assert (remote / "incoming" / "dup.bin").read_bytes() == data
+            await run("remove-file", url + "/~/incoming/dup.bin", extra_env=mux_env)
+            assert not (remote / "incoming" / "dup.bin").exists()
+
+            # 7. Pipelined JSON sftp-batch over the same persistent SFTP v3 session
+            batch_dir = root / "batch-local"
+            batch_dir.mkdir()
+            (remote / "batch-remote").mkdir()
+            put_ops, mode_ops, get_ops, rm_ops = [], [], [], []
+            for idx in range(10):
+                payload = f"batch-file-{idx}-".encode() * 256
+                src = batch_dir / f"b_{idx}.bin"
+                src.write_bytes(payload)
+                dst_url = f"{url}/batch-remote/b_{idx}.bin"
+                put_ops.append(json.dumps({"op": "put", "local": str(src), "remote": dst_url}))
+                mode_ops.append(json.dumps({"op": "set-mode", "remote": dst_url, "mode": "640"}))
+                get_ops.append(json.dumps({"op": "get", "remote": dst_url, "local": str(batch_dir / f"got_{idx}.bin")}))
+                rm_ops.append(json.dumps({"op": "remove-file", "remote": dst_url}))
+
+            async def run_batch(lines):
+                proc = await asyncio.create_subprocess_exec(
+                    BINARY, "-i", identity, "--known-hosts", known, "sftp-batch", url,
+                    cwd=root, env=dict(os.environ, **mux_env),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                out, err = await asyncio.wait_for(proc.communicate(("\n".join(lines) + "\n").encode()), 15)
+                assert proc.returncode == 0, (out, err)
+                return json.loads(out)
+
+            assert await run_batch(put_ops) == [""] * 10
+            assert await run_batch(mode_ops) == [""] * 10
+            for idx in range(10):
+                assert ((remote / "batch-remote" / f"b_{idx}.bin").stat().st_mode & 0o777) == 0o640
+            assert await run_batch(get_ops) == [""] * 10
+            for idx in range(10):
+                assert (batch_dir / f"got_{idx}.bin").read_bytes() == (batch_dir / f"b_{idx}.bin").read_bytes()
+            assert await run_batch(rm_ops) == [""] * 10
+            for idx in range(10):
+                assert not (remote / "batch-remote" / f"b_{idx}.bin").exists()
+
+            # All of the above operations reused the single persistent SFTP v3 session!
             assert len(ssh_connections) == before_conns + 1, len(ssh_connections) - before_conns
+
+            # 8. Clean daemon shutdown via sftp-close removes socket cleanly
+            close_proc = await asyncio.create_subprocess_exec(BINARY, "sftp-close", str(mux_sock), cwd=root)
+            assert await close_proc.wait() == 0
+            assert not mux_sock.exists()
         finally:
             if mux_sock.exists():
+                subprocess.run([str(BINARY), "sftp-close", str(mux_sock)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
                 subprocess.run(
                     ["/usr/bin/ssh", "-F", "/dev/null", "-S", str(mux_sock), "-O", "exit", "localhost"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
                 )
+
+        # Legacy fallback via TF_SFTP_LEGACY=1 remains functional
+        leg_out, _ = await run("ls", url + "/incoming", extra_env={"TF_SFTP_LEGACY": "1"})
+        assert b"two words.bin" in leg_out
         print("SFTP integration passed")
 
 

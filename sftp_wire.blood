@@ -1,0 +1,740 @@
+namespace transfusion
+
+// SFTP v3 binary wire protocol (RFC draft-ietf-secsh-filexfer-02).
+priv const SFTP_VERSION: u32 = 3u32
+priv const SFTP_MAX_PACKET: u64 = 4_194_304u64
+priv const SFTP_CHUNK_SIZE: u32 = 131_072u32
+priv const SFTP_PIPELINE_DEPTH: u64 = 48u64
+priv const SFTP_READDIR_PIPELINE: u64 = 16u64
+
+priv const FXP_INIT: u8 = 1u8
+priv const FXP_VERSION: u8 = 2u8
+priv const FXP_OPEN: u8 = 3u8
+priv const FXP_CLOSE: u8 = 4u8
+priv const FXP_READ: u8 = 5u8
+priv const FXP_WRITE: u8 = 6u8
+priv const FXP_LSTAT: u8 = 7u8
+priv const FXP_FSTAT: u8 = 8u8
+priv const FXP_SETSTAT: u8 = 9u8
+priv const FXP_OPENDIR: u8 = 11u8
+priv const FXP_READDIR: u8 = 12u8
+priv const FXP_REMOVE: u8 = 13u8
+priv const FXP_MKDIR: u8 = 14u8
+priv const FXP_RMDIR: u8 = 15u8
+priv const FXP_REALPATH: u8 = 16u8
+priv const FXP_STAT: u8 = 17u8
+priv const FXP_RENAME: u8 = 18u8
+priv const FXP_STATUS: u8 = 101u8
+priv const FXP_HANDLE: u8 = 102u8
+priv const FXP_DATA: u8 = 103u8
+priv const FXP_NAME: u8 = 104u8
+priv const FXP_ATTRS: u8 = 105u8
+priv const FXP_EXTENDED: u8 = 200u8
+priv const FXP_EXTENDED_REPLY: u8 = 201u8
+
+priv const FXF_READ: u32 = 0x00000001u32
+priv const FXF_WRITE: u32 = 0x00000002u32
+priv const FXF_CREAT: u32 = 0x00000008u32
+priv const FXF_TRUNC: u32 = 0x00000010u32
+
+priv const ATTR_SIZE: u32 = 0x00000001u32
+priv const ATTR_UIDGID: u32 = 0x00000002u32
+priv const ATTR_PERMISSIONS: u32 = 0x00000004u32
+priv const ATTR_ACMODTIME: u32 = 0x00000008u32
+priv const ATTR_EXTENDED: u32 = 0x80000000u32
+
+priv const FX_OK: u32 = 0u32
+priv const FX_EOF: u32 = 1u32
+priv const FX_NO_SUCH_FILE: u32 = 2u32
+priv const FX_PERMISSION_DENIED: u32 = 3u32
+priv const FX_FAILURE: u32 = 4u32
+priv const FX_BAD_MESSAGE: u32 = 5u32
+priv const FX_NO_CONNECTION: u32 = 6u32
+priv const FX_CONNECTION_LOST: u32 = 7u32
+priv const FX_OP_UNSUPPORTED: u32 = 8u32
+
+priv const POSIX_IFMT: u32 = 0xF000u32
+priv const POSIX_IFDIR: u32 = 0x4000u32
+priv const POSIX_IFREG: u32 = 0x8000u32
+priv const POSIX_IFLNK: u32 = 0xA000u32
+priv const POSIX_SPECIAL_BITS: u32 = 0x0E00u32
+
+@derive(Copy)
+priv struct SftpVersionInfo {
+    version: u32 = 0u32,
+    posix_rename: bool = false,
+    copy_data: bool = false,
+    limits: bool = false,
+}
+
+@derive(Copy)
+priv struct SftpAttrs {
+    flags: u32 = 0u32,
+    size: u64 = 0u64,
+    permissions: u32 = 0u32,
+    atime: u32 = 0u32,
+    mtime: u32 = 0u32,
+}
+
+priv struct SftpStatus {
+    id: u32 = 0u32,
+    code: u32 = 0u32,
+    message: str = "",
+}
+
+priv struct SftpNameEntry {
+    filename: str = "",
+    longname: str = "",
+    attrs: SftpAttrs = SftpAttrs {},
+}
+
+priv struct SftpPacket {
+    kind: u8 = 0u8,
+    payload: Vec<u8> = [],
+}
+
+// --- Framing helpers ---
+
+priv fn wire_begin(mut out: std.bytes.Bytes, kind: u8) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_byte(kind)
+    at
+}
+
+priv fn wire_end(mut out: std.bytes.Bytes, at: u64) fails { TransferError } {
+    let payload_len = out.len() - at - 4u64
+    if payload_len == 0u64 || payload_len > SFTP_MAX_PACKET {
+        fail TransferError { message: "SFTP packet exceeds maximum frame size" }
+    }
+    out.put_u32_be(at, payload_len.to_u32())
+}
+
+priv fn wire_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn wire_push_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u32_be(b.len.to_u32())
+    out.push_bytes(b)
+}
+
+// --- Packet encoders ---
+
+priv fn encode_init(mut out: std.bytes.Bytes) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_INIT)
+    out.push_u32_be(SFTP_VERSION)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_realpath(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_REALPATH)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_lstat(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_LSTAT)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_stat(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_STAT)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_fstat(mut out: std.bytes.Bytes, id: u32, handle: [u8]) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_FSTAT)
+    out.push_u32_be(id)
+    wire_push_bytes(mut out, handle)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_opendir(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_OPENDIR)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_readdir(mut out: std.bytes.Bytes, id: u32, handle: [u8]) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_READDIR)
+    out.push_u32_be(id)
+    wire_push_bytes(mut out, handle)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_open(mut out: std.bytes.Bytes, id: u32, path: str, pflags: u32) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_OPEN)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    out.push_u32_be(pflags)
+    out.push_u32_be(0u32) // empty ATTRS
+    wire_end(mut out, at)?
+}
+
+priv fn encode_read(mut out: std.bytes.Bytes, id: u32, handle: [u8], offset: u64, len: u32) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_READ)
+    out.push_u32_be(id)
+    wire_push_bytes(mut out, handle)
+    out.push_u64_be(offset)
+    out.push_u32_be(len)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_write(mut out: std.bytes.Bytes, id: u32, handle: [u8], offset: u64, data: [u8]) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_WRITE)
+    out.push_u32_be(id)
+    wire_push_bytes(mut out, handle)
+    out.push_u64_be(offset)
+    wire_push_bytes(mut out, data)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_close(mut out: std.bytes.Bytes, id: u32, handle: [u8]) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_CLOSE)
+    out.push_u32_be(id)
+    wire_push_bytes(mut out, handle)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_setstat_mode(mut out: std.bytes.Bytes, id: u32, path: str, mode: u32) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_SETSTAT)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    out.push_u32_be(ATTR_PERMISSIONS)
+    out.push_u32_be(mode)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_remove(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_REMOVE)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_rmdir(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_RMDIR)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_mkdir(mut out: std.bytes.Bytes, id: u32, path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_MKDIR)
+    out.push_u32_be(id)
+    wire_push_str(mut out, path)
+    out.push_u32_be(0u32) // empty ATTRS
+    wire_end(mut out, at)?
+}
+
+priv fn encode_rename(mut out: std.bytes.Bytes, id: u32, old_path: str, new_path: str) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_RENAME)
+    out.push_u32_be(id)
+    wire_push_str(mut out, old_path)
+    wire_push_str(mut out, new_path)
+    wire_end(mut out, at)?
+}
+
+priv fn encode_copy_data(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    read_handle: [u8],
+    read_offset: u64,
+    data_len: u64,
+    write_handle: [u8],
+    write_offset: u64,
+) fails { TransferError } {
+    let at = wire_begin(mut out, FXP_EXTENDED)
+    out.push_u32_be(id)
+    wire_push_str(mut out, "copy-data")
+    wire_push_bytes(mut out, read_handle)
+    out.push_u64_be(read_offset)
+    out.push_u64_be(data_len)
+    wire_push_bytes(mut out, write_handle)
+    out.push_u64_be(write_offset)
+    wire_end(mut out, at)?
+}
+
+// --- Safe bounds-checked readers ---
+
+priv fn wire_need(data: [u8], pos: u64, n: u64) fails { TransferError } {
+    if pos > data.len || data.len - pos < n {
+        fail TransferError { message: "Malformed SFTP packet: unexpected end of frame" }
+    }
+}
+
+priv fn wire_u32(data: [u8], mut pos: u64) -> u32 fails { TransferError } {
+    wire_need(data, pos, 4u64)?
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32()
+    let b2 = data[pos + 2u64].to_u32()
+    let b3 = data[pos + 3u64].to_u32()
+    pos += 4u64
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn wire_u64(data: [u8], mut pos: u64) -> u64 fails { TransferError } {
+    let hi = wire_u32(data, mut pos)?.to_u64()
+    let lo = wire_u32(data, mut pos)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn wire_bytes(data: [u8], mut pos: u64) -> Vec<u8> fails { TransferError } {
+    let n = wire_u32(data, mut pos)?.to_u64()
+    if n > SFTP_MAX_PACKET {
+        fail TransferError { message: "Malformed SFTP packet: oversized field" }
+    }
+    wire_need(data, pos, n)?
+    let end = pos + n
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i = pos
+    while i < end {
+        out.push(data[i])
+        i += 1u64
+    }
+    pos = end
+    out
+}
+
+priv fn wire_span(data: [u8], mut pos: u64) -> (u64, u64) fails { TransferError } {
+    let n = wire_u32(data, mut pos)?.to_u64()
+    if n > SFTP_MAX_PACKET {
+        fail TransferError { message: "Malformed SFTP packet: oversized field" }
+    }
+    wire_need(data, pos, n)?
+    let start = pos
+    pos += n
+    (start, pos)
+}
+
+priv fn wire_str(data: [u8], mut pos: u64) -> str fails { TransferError } {
+    let (start, end) = wire_span(data, mut pos)?
+    std.text.from_utf8_slice(data[start..end]) catch {
+        std.Malformed { .. } => fail TransferError { message: "Malformed SFTP packet: invalid UTF-8 string" },
+    }
+}
+
+priv fn wire_skip_bytes(data: [u8], mut pos: u64) fails { TransferError } {
+    let _ = wire_span(data, mut pos)?
+}
+
+// --- Packet decoders ---
+
+priv fn decode_version(payload: [u8]) -> SftpVersionInfo fails { TransferError } {
+    let pos: u64 = 0u64
+    let version = wire_u32(payload, mut pos)?
+    let info = SftpVersionInfo { version }
+    while pos < payload.len {
+        let name = wire_str(payload, mut pos)?
+        let _data = wire_span(payload, mut pos)?
+        if name == "posix-rename@openssh.com" { info.posix_rename = true }
+        else if name == "copy-data" { info.copy_data = true }
+        else if name == "limits@openssh.com" { info.limits = true }
+    }
+    info
+}
+
+priv fn decode_attrs(data: [u8], mut pos: u64) -> SftpAttrs fails { TransferError } {
+    let flags = wire_u32(data, mut pos)?
+    let attrs = SftpAttrs { flags }
+    if (flags & ATTR_SIZE) != 0u32 {
+        attrs.size = wire_u64(data, mut pos)?
+    }
+    if (flags & ATTR_UIDGID) != 0u32 {
+        let _uid = wire_u32(data, mut pos)?
+        let _gid = wire_u32(data, mut pos)?
+    }
+    if (flags & ATTR_PERMISSIONS) != 0u32 {
+        attrs.permissions = wire_u32(data, mut pos)?
+    }
+    if (flags & ATTR_ACMODTIME) != 0u32 {
+        attrs.atime = wire_u32(data, mut pos)?
+        attrs.mtime = wire_u32(data, mut pos)?
+    }
+    if (flags & ATTR_EXTENDED) != 0u32 {
+        let count = wire_u32(data, mut pos)?
+        if count > 256u32 {
+            fail TransferError { message: "Malformed SFTP packet: too many extended attributes" }
+        }
+        let i: u32 = 0u32
+        while i < count {
+            wire_skip_bytes(data, mut pos)?
+            wire_skip_bytes(data, mut pos)?
+            i += 1u32
+        }
+    }
+    attrs
+}
+
+priv fn decode_status(payload: [u8]) -> SftpStatus fails { TransferError } {
+    let pos: u64 = 0u64
+    let id = wire_u32(payload, mut pos)?
+    let code = wire_u32(payload, mut pos)?
+    let message = ""
+    if pos < payload.len {
+        message = wire_str(payload, mut pos)?
+    }
+    if pos < payload.len {
+        wire_skip_bytes(payload, mut pos)?
+    }
+    SftpStatus { id, code, message }
+}
+
+priv fn decode_handle(payload: [u8]) -> (u32, Vec<u8>) fails { TransferError } {
+    let pos: u64 = 0u64
+    let id = wire_u32(payload, mut pos)?
+    let handle = wire_bytes(payload, mut pos)?
+    if handle.is_empty() || handle.len() > 256u64 {
+        fail TransferError { message: "Malformed SFTP handle" }
+    }
+    (id, move handle)
+}
+
+priv fn decode_data_span(payload: [u8]) -> (u32, u64, u64) fails { TransferError } {
+    let pos: u64 = 0u64
+    let id = wire_u32(payload, mut pos)?
+    let (start, end) = wire_span(payload, mut pos)?
+    (id, start, end)
+}
+
+priv fn decode_attrs_reply(payload: [u8]) -> (u32, SftpAttrs) fails { TransferError } {
+    let pos: u64 = 0u64
+    let id = wire_u32(payload, mut pos)?
+    let attrs = decode_attrs(payload, mut pos)?
+    (id, attrs)
+}
+
+priv fn decode_name_reply(payload: [u8]) -> (u32, Vec<SftpNameEntry>) fails { TransferError } {
+    let pos: u64 = 0u64
+    let id = wire_u32(payload, mut pos)?
+    let count = wire_u32(payload, mut pos)?
+    if count > 65536u32 {
+        fail TransferError { message: "Malformed SFTP name reply: count too large" }
+    }
+    let out: Vec<SftpNameEntry> = Vec.with_capacity(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        let filename = wire_str(payload, mut pos)?
+        let longname = wire_str(payload, mut pos)?
+        let attrs = decode_attrs(payload, mut pos)?
+        out.push(SftpNameEntry { filename, longname, attrs })
+        i += 1u32
+    }
+    (id, move out)
+}
+
+priv fn packet_request_id(packet: SftpPacket) -> u32 fails { TransferError } {
+    let pos: u64 = 0u64
+    wire_u32(packet.payload.view_of(), mut pos)?
+}
+
+// --- Status & metadata mapping ---
+
+priv fn sftp_status_error(status: SftpStatus) -> TransferError {
+    let detail = status.message.trim()
+    let message = match status.code {
+        2u32 => if detail.is_empty() { "No such file or directory" } else { detail },
+        3u32 => if detail.is_empty() || !detail.contains("Permission denied") { "Permission denied" } else { detail },
+        6u32 => "SSH connection not established",
+        7u32 => "SSH connection lost",
+        8u32 => if detail.is_empty() { "SFTP operation not supported by server" } else { detail },
+        _ => if detail.is_empty() { "SFTP error (code ${status.code})" } else { detail },
+    }
+    TransferError { message }
+}
+
+priv fn parse_octal_mode(value: str) -> u32 fails { Invalid } {
+    if !valid_mode(value) { fail Invalid { message: "Invalid permission mode." } }
+    let b: [u8] = value
+    let d0 = (b[0u64] - 48u8).to_u32()
+    let d1 = (b[1u64] - 48u8).to_u32()
+    let d2 = (b[2u64] - 48u8).to_u32()
+    (d0 << 6u32) | (d1 << 3u32) | d2
+}
+
+priv fn attrs_mode_digits(attrs: SftpAttrs, longname: str) -> str {
+    if (attrs.flags & ATTR_PERMISSIONS) != 0u32 {
+        let perm = attrs.permissions
+        if (perm & POSIX_SPECIAL_BITS) != 0u32 { return "" }
+        let d0 = (perm >> 6u32) & 7u32
+        let d1 = (perm >> 3u32) & 7u32
+        let d2 = perm & 7u32
+        return "$d0$d1$d2"
+    }
+    mode_digits(longname)
+}
+
+priv fn attrs_is_folder(attrs: SftpAttrs, longname: str) -> bool {
+    if (attrs.flags & ATTR_PERMISSIONS) != 0u32 && (attrs.permissions & POSIX_IFMT) != 0u32 {
+        return (attrs.permissions & POSIX_IFMT) == POSIX_IFDIR
+    }
+    longname.starts_with("d")
+}
+
+priv fn attrs_is_link(attrs: SftpAttrs, longname: str) -> bool {
+    if (attrs.flags & ATTR_PERMISSIONS) != 0u32 && (attrs.permissions & POSIX_IFMT) != 0u32 {
+        let kind = attrs.permissions & POSIX_IFMT
+        return kind != POSIX_IFDIR && kind != POSIX_IFREG
+    }
+    longname.starts_with("l")
+}
+
+priv fn attrs_is_regular(attrs: SftpAttrs, longname: str) -> bool {
+    if (attrs.flags & ATTR_PERMISSIONS) != 0u32 && (attrs.permissions & POSIX_IFMT) != 0u32 {
+        return (attrs.permissions & POSIX_IFMT) == POSIX_IFREG
+    }
+    longname.starts_with("-")
+}
+
+priv fn attrs_version_tag(attrs: SftpAttrs, longname: str) -> str {
+    let folder = attrs_is_folder(attrs, longname)
+    let link = attrs_is_link(attrs, longname)
+    if folder || link { return "" }
+    let mode = attrs_mode_digits(attrs, longname)
+    let size = if (attrs.flags & ATTR_SIZE) != 0u32 { attrs.size } else { 0u64 }
+    let mtime = if (attrs.flags & ATTR_ACMODTIME) != 0u32 { attrs.mtime } else { 0u32 }
+    "sftp:$size:$mode:$mtime"
+}
+
+priv fn name_entry_to_entry(item: SftpNameEntry) -> Option<Entry> fails { TransferError } {
+    if item.filename == "." || item.filename == ".." { return .None }
+    if item.filename.is_empty() || item.filename.contains("/") {
+        fail TransferError { message: "Unexpected SFTP filename" }
+    }
+    let folder = attrs_is_folder(item.attrs, item.longname)
+    let link = attrs_is_link(item.attrs, item.longname)
+    let regular = attrs_is_regular(item.attrs, item.longname)
+    if !folder && !link && !regular { return .None }
+    let mode = attrs_mode_digits(item.attrs, item.longname)
+    let size = if (item.attrs.flags & ATTR_SIZE) != 0u32 { "${item.attrs.size}" } else { "0" }
+    let version = if folder || link { "" } else { attrs_version_tag(item.attrs, item.longname) }
+    .Some(Entry { name: item.filename.clone(), folder, size, link, mode, version })
+}
+
+priv fn check_sftp_path(path: str) fails { Invalid } {
+    if path.is_empty() { fail Invalid { message: "Empty file path" } }
+    for c in path.chars() {
+        if c < 32 || c == 127 { fail Invalid { message: "Control characters in file path" } }
+    }
+}
+
+priv fn check_sftp_safe_modify(path: str) fails { Invalid } {
+    check_sftp_path(path)?
+    if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
+        fail Invalid { message: "Cannot safely modify this SFTP path." }
+    }
+}
+
+priv fn parse_byte_span(span: str) -> (u64, u64) fails { Invalid } {
+    let dash = span.find("-") catch { NotFound {} => fail Invalid { message: "Invalid byte range." } }
+    let start = std.num.parse_u64(span[0u64..dash]) catch {
+        std.Malformed {} | std.Overflow {} => fail Invalid { message: "Invalid byte range start." },
+    }
+    let end = std.num.parse_u64(span[dash + 1u64..span.len()]) catch {
+        std.Malformed {} | std.Overflow {} => fail Invalid { message: "Invalid byte range end." },
+    }
+    if end < start { fail Invalid { message: "Invalid byte range order." } }
+    (start, end)
+}
+
+// --- Unit tests for SFTP v3 binary wire protocol ---
+
+test "sftp wire packet encoding and decoding round trips" {
+    // INIT packet: 4B len (5) + 1B FXP_INIT (1) + 4B version (3)
+    let init_buf = std.bytes.Bytes.new()
+    encode_init(mut init_buf)?
+    let ib = init_buf.view_of()
+    assert ib.len == 9u64
+    assert ib[3u64] == 5u8 && ib[4u64] == FXP_INIT && ib[8u64] == 3u8
+
+    // VERSION with extensions
+    let ver_payload = std.bytes.Bytes.new()
+    ver_payload.push_u32_be(3u32)
+    wire_push_str(mut ver_payload, "posix-rename@openssh.com")
+    wire_push_str(mut ver_payload, "1")
+    wire_push_str(mut ver_payload, "copy-data")
+    wire_push_str(mut ver_payload, "1")
+    let ver = decode_version(ver_payload.view_of())?
+    assert ver.version == 3u32 && ver.posix_rename && ver.copy_data && !ver.limits
+
+    // STATUS packet
+    let st_payload = std.bytes.Bytes.new()
+    st_payload.push_u32_be(42u32)
+    st_payload.push_u32_be(FX_PERMISSION_DENIED)
+    wire_push_str(mut st_payload, "Access blocked")
+    wire_push_str(mut st_payload, "en")
+    let st = decode_status(st_payload.view_of())?
+    assert st.id == 42u32 && st.code == FX_PERMISSION_DENIED && st.message == "Access blocked"
+    assert sftp_status_error(st).message.contains("Permission denied")
+
+    // HANDLE packet
+    let h_payload = std.bytes.Bytes.new()
+    h_payload.push_u32_be(7u32)
+    wire_push_bytes(mut h_payload, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    let (hid, handle) = decode_handle(h_payload.view_of())?
+    assert hid == 7u32 && handle == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+
+    // DATA packet
+    let d_payload = std.bytes.Bytes.new()
+    d_payload.push_u32_be(99u32)
+    wire_push_str(mut d_payload, "hello sftp")
+    let (did, dstart, dend) = decode_data_span(d_payload.view_of())?
+    assert did == 99u32 && (dend - dstart) == 10u64
+    assert std.text.from_utf8_slice(d_payload.view_of()[dstart..dend])? == "hello sftp"
+
+    // NAME packet with regular file, folder, symlink, and special-bit file
+    let n_payload = std.bytes.Bytes.new()
+    n_payload.push_u32_be(11u32)
+    n_payload.push_u32_be(4u32)
+    // 1. regular file
+    wire_push_str(mut n_payload, "report.bin")
+    wire_push_str(mut n_payload, "-rw-r--r-- 1 1000 1000 4096 Jan 1 00:00 report.bin")
+    n_payload.push_u32_be(ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME)
+    n_payload.push_u64_be(4096u64)
+    n_payload.push_u32_be(POSIX_IFREG | 0x01A4u32) // 0644
+    n_payload.push_u32_be(1700000000u32)
+    n_payload.push_u32_be(1700000123u32)
+    // 2. directory
+    wire_push_str(mut n_payload, "docs")
+    wire_push_str(mut n_payload, "drwxr-xr-x 2 1000 1000 0 Jan 1 00:00 docs")
+    n_payload.push_u32_be(ATTR_PERMISSIONS)
+    n_payload.push_u32_be(POSIX_IFDIR | 0x01EDu32) // 0755
+    // 3. symlink
+    wire_push_str(mut n_payload, "shortcut")
+    wire_push_str(mut n_payload, "lrwxrwxrwx 1 1000 1000 5 Jan 1 00:00 shortcut -> docs")
+    n_payload.push_u32_be(ATTR_PERMISSIONS)
+    n_payload.push_u32_be(POSIX_IFLNK | 0x01FFu32) // 0777
+    // 4. setuid regular file (mode must be empty so GUI skips editing special bits)
+    wire_push_str(mut n_payload, "suid")
+    wire_push_str(mut n_payload, "-rwsr-xr-x 1 0 0 100 Jan 1 00:00 suid")
+    n_payload.push_u32_be(ATTR_SIZE | ATTR_PERMISSIONS | ATTR_ACMODTIME)
+    n_payload.push_u64_be(100u64)
+    n_payload.push_u32_be(POSIX_IFREG | 0x09EDu32) // 4755
+    n_payload.push_u32_be(10u32)
+    n_payload.push_u32_be(20u32)
+
+    let (nid, names) = decode_name_reply(n_payload.view_of())?
+    assert nid == 11u32 && names.len() == 4u64
+    let e0 = name_entry_to_entry(names[0u64])?
+    assert e0 is .Some(f0) && !f0.folder && !f0.link && f0.mode == "644" && f0.size == "4096" && f0.version == "sftp:4096:644:1700000123"
+    let e1 = name_entry_to_entry(names[1u64])?
+    assert e1 is .Some(f1) && f1.folder && !f1.link && f1.mode == "755" && f1.version.is_empty()
+    let e2 = name_entry_to_entry(names[2u64])?
+    assert e2 is .Some(f2) && !f2.folder && f2.link && f2.version.is_empty()
+    let e3 = name_entry_to_entry(names[3u64])?
+    assert e3 is .Some(f3) && !f3.folder && !f3.link && f3.mode.is_empty() && f3.version == "sftp:100::20"
+}
+
+test "sftp wire rejects malformed and truncated packets cleanly" {
+    // Truncated version
+    assert (try decode_version([0u8, 0u8])).is_err()
+    // Oversized string length in status
+    assert (try decode_status([0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 4u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])).is_err()
+    // Empty handle
+    assert (try decode_handle([0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8])).is_err()
+    // Truncated ATTRS
+    assert (try decode_attrs_reply([0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8])).is_err()
+    // Path traversal / slash in filename returned by server
+    let bad = SftpNameEntry { filename: "../escape", longname: "-rw-r--r-- 1 0 0 1 Jan 1 00:00 ../escape", attrs: SftpAttrs { flags: ATTR_PERMISSIONS, permissions: POSIX_IFREG | 0x01A4u32 } }
+    assert (try name_entry_to_entry(bad)).is_err()
+    // Octal mode & byte span validation
+    assert parse_octal_mode("640")? == 0x01A0u32
+    assert (try parse_octal_mode("999")).is_err()
+    let (s, e) = parse_byte_span("1024-2047")?
+    assert s == 1024u64 && e == 2047u64
+    assert (try parse_byte_span("2047-1024")).is_err()
+    assert (try parse_byte_span("bad")).is_err()
+    // Invalid UTF-8 in filename
+    assert (try decode_status([0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 2u8, 0xFFu8, 0xFEu8])).is_err()
+    // Oversized NAME entry count
+    assert (try decode_name_reply([0u8, 0u8, 0u8, 1u8, 0u8, 0x10u8, 0u8, 0u8])).is_err()
+    // Extended attrs count > 256 rejected
+    assert (try decode_attrs_reply([0u8, 0u8, 0u8, 1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x02u8, 0u8])).is_err()
+}
+
+test "sftp wire encodes all command packets and maps status errors" {
+    let buf = std.bytes.Bytes.new()
+    encode_realpath(mut buf, 1u32, ".")?
+    encode_lstat(mut buf, 2u32, "/a")?
+    encode_stat(mut buf, 3u32, "/a")?
+    encode_fstat(mut buf, 4u32, [1u8, 2u8])?
+    encode_opendir(mut buf, 5u32, "/dir")?
+    encode_readdir(mut buf, 6u32, [1u8, 2u8])?
+    encode_open(mut buf, 7u32, "/f", FXF_READ)?
+    encode_read(mut buf, 8u32, [1u8, 2u8], 4096u64, 131072u32)?
+    encode_write(mut buf, 9u32, [1u8, 2u8], 0u64, [65u8, 66u8])?
+    encode_close(mut buf, 10u32, [1u8, 2u8])?
+    encode_setstat_mode(mut buf, 11u32, "/f", 0x01A4u32)?
+    encode_remove(mut buf, 12u32, "/f")?
+    encode_rmdir(mut buf, 13u32, "/d")?
+    encode_mkdir(mut buf, 14u32, "/d")?
+    encode_rename(mut buf, 15u32, "/a", "/b")?
+    encode_copy_data(mut buf, 16u32, [1u8], 0u64, 100u64, [2u8], 0u64)?
+
+    // Parse back every single framed packet and verify sequential request IDs 1..16.
+    let view = buf.view_of()
+    let pos: u64 = 0u64
+    let expected_id: u32 = 1u32
+    while pos < view.len {
+        let frame_len = wire_u32(view, mut pos)?.to_u64()
+        assert frame_len >= 5u64
+        let _kind = view[pos]
+        let id_pos = pos + 1u64
+        let rid = wire_u32(view, mut id_pos)?
+        assert rid == expected_id
+        pos += frame_len
+        expected_id += 1u32
+    }
+    assert expected_id == 17u32 && pos == view.len
+
+    // Out-of-order pipelined reply ID matching.
+    let pending: Map<u32, str> = Map.new()
+    pending.insert(101u32, "first")
+    pending.insert(102u32, "second")
+    pending.insert(103u32, "third")
+    assert pending.remove(103u32) == .Some("third")
+    assert pending.remove(101u32) == .Some("first")
+    assert pending.remove(102u32) == .Some("second")
+    assert pending.is_empty()
+
+    // Status error mapping preserves expected user-facing substrings.
+    assert sftp_status_error(SftpStatus { id: 1u32, code: FX_NO_SUCH_FILE }).message.contains("No such file")
+    assert sftp_status_error(SftpStatus { id: 1u32, code: FX_PERMISSION_DENIED, message: "denied" }).message.contains("Permission denied")
+    assert sftp_status_error(SftpStatus { id: 1u32, code: FX_CONNECTION_LOST }).message.contains("lost")
+    assert sftp_status_error(SftpStatus { id: 1u32, code: FX_OP_UNSUPPORTED }).message.contains("not supported")
+    assert sftp_status_error(SftpStatus { id: 1u32, code: FX_FAILURE, message: "disk full" }).message == "disk full"
+}
+
+test "sftp daemon session key matching and batch host isolation" {
+    let start = DaemonStart {
+        socket: "/tmp/s", target: "alice@host", port: "2222",
+        password: false, identity: "/k", known_hosts: "/kh",
+    }
+    let ok_req = DaemonRequest {
+        kind: "op", target: "alice@host", port: "2222",
+        password: false, identity: "/k", known_hosts: "/kh",
+    }
+    assert daemon_matches_key(ok_req, start)
+    let wrong_host = ok_req.clone()
+    wrong_host.target = "bob@host"
+    assert !daemon_matches_key(wrong_host, start)
+    let wrong_port = ok_req.clone()
+    wrong_port.port = "22"
+    assert !daemon_matches_key(wrong_port, start)
+    let wrong_key = ok_req.clone()
+    wrong_key.identity = "/other"
+    assert !daemon_matches_key(wrong_key, start)
+
+    // Cross-host batch URL must be rejected.
+    assert resolve_batch_remote_path("sftp://alice@host:2222/~/file", "alice@host", "2222")? == "./file"
+    assert (try resolve_batch_remote_path("sftp://evil@other:2222/~/file", "alice@host", "2222")).is_err()
+    assert (try resolve_batch_remote_path("sftp://alice@host:22/~/file", "alice@host", "2222")).is_err()
+}

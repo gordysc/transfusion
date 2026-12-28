@@ -101,6 +101,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]
     let count = args.len() - i - 1
+    if count == 1 && !recursive && verb == "sftp-batch" {
+        return Request { drive_auth: "sftp-batch", remote: args[i + 1].clone(), operation: .List, options, s3 }
+    }
     if count == 1 && !recursive && (verb == "signin" || verb == "signout") {
         return Request { drive_auth: verb.clone(), remote: args[i+1].clone(), operation: .List, options, s3 }
     }
@@ -179,6 +182,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         try {
+            if args.len() == 1 && args[0] == "--sftp-daemon" {
+                return run_sftp_daemon()
+            }
+            if args.len() == 2 && args[0] == "sftp-close" {
+                let _ = shutdown_sftp_daemon(args[1])
+                return 0
+            }
             if args.is_empty() || (args.len() == 1 && (args[0] == "--docker" || args[0] == "--rustfs")) {
                 if std.os.macos() {
                     let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
@@ -207,6 +217,8 @@ pub fn main() -> u8 {
             let is_classic = classic_scheme(request.remote.split("://")[0])
             request.ca_file = std.sys.Env.var("TRANSFUSION_CA_FILE") ?? ""
             request.no_daemon = (std.sys.Env.var("TF_CLASSIC_NO_DAEMON") ?? "") == "1"
+            request.options.io_timeout_ns = sftp_configured_timeout_ns()
+            request.options.legacy = std.sys.Env.var("TF_SFTP_LEGACY") == .Some("1")
             if std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 if !socket.is_empty() {
                     if request.remote.starts_with("sftp://") {
@@ -236,6 +248,32 @@ pub fn main() -> u8 {
             }
             if !(request.operation is .Browse) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
+            }
+            if request.drive_auth == "sftp-batch" {
+                if !request.remote.starts_with("sftp://") {
+                    fail Invalid { message: "sftp-batch requires an sftp:// target." }
+                }
+                let server = endpoint(request.remote[7u64..request.remote.len()])?
+                let raw = std.sys.Stdio.read_all_bytes(16_777_216u64)?
+                let body = raw.to_str() catch {
+                    std.Malformed { .. } => fail Invalid { message: "Invalid UTF-8 in SFTP batch input." },
+                }
+                let ops: Vec<DaemonOp> = []
+                for line in body.lines() {
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() { continue }
+                    let op = std.json.decode<DaemonOp>(trimmed) catch {
+                        std.json.Bad { .. } => fail Invalid { message: "Invalid JSON line in SFTP batch input." },
+                    }
+                    ops.push(move op)
+                }
+                let results = daemon_execute_batch(server, request.options, ops)?
+                std.sys.Stdio.write_out(std.json.encode(results))?
+                let failed = false
+                for err in results {
+                    if !err.is_empty() { failed = true }
+                }
+                return if failed { 1 } else { 0 }
             }
             let output = dispatch(request)?
             match request.operation {
