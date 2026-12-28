@@ -97,6 +97,8 @@ def run_tests(tmp, server, mode):
         dest = tmp / str(uuid.uuid4())
         client(flags, "get", target, dest)
         assert dest.read_bytes() == source.read_bytes()
+        ver = json.loads(client(flags, "version-of", target))
+        assert ver["etag"] and ver["size"] == len(source.read_bytes()), ver
 
     Path(env["RCLONE_CONFIG"]).write_text(f"""[demo]
 type = swift

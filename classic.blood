@@ -66,7 +66,8 @@ priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { 
         let value = ""
         let action = match operation {
             .List | .Browse => "ls",
-            .Version | .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+            .Version => "version",
+            .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
             .RemoveEmpty => "rmdir",
             .MakeDirectory => "mkdir",
             .Upload { local, recursive } => { value = local.clone(); if recursive { "put-r" } else { "put" } },
@@ -96,6 +97,7 @@ priv layer OpenClassic(scheme: str, secret: str, prompt: bool): Storage needs { 
         if result.status != (std.sys.Exit.Code { code: 0 }) {
             fail TransferError { message: result.stderr.trim() }
         }
+        if action == "version" { return Response { text: result.stdout } }
         if action != "ls" { return Response {} }
         let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
             std.json.Bad { .. } => fail TransferError { message: "Invalid directory listing." },

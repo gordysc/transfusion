@@ -53,31 +53,33 @@ unmatched destination items** to mirror, inspect the list and confirm the
 deletions separately. Links are excluded from normal browsing and can
 block a recursive operation.
 
-SFTP comparisons read file contents through this Mac to compute hashes.
-S3 comparisons use object ETags or download the content for cross-provider
-comparisons. A preview can incur network and storage costs. Copies within
-one bucket or SFTP server prefer server-side copy. SFTP requires the
-copy-data extension for that operation. Other remote transfers stage data
-on the Mac. Keep enough disk space for two concurrent files.
+Comparisons and change checks use lightweight file metadata (size, timestamps,
+and ETags) rather than downloading remote files. Small cross-provider syncs
+still verify content hashes when sizes match. Moves and renames within one
+non-S3 server use server-side rename; copies within one bucket or SFTP server
+prefer server-side copy (SFTP requires the copy-data extension). Local uploads
+stream directly from the source file without copying to a temporary staging
+folder, and same-volume local copies use APFS clones. Remote downloads stream
+with live progress and stage on the destination volume when saving to another
+drive.
 
 ## Pause and recover
 
 Approved batches run in order with up to two independent copies in flight.
-Password-based SFTP commands serialize access to the login session. All tabs
-share the queue. Pause or cancel takes effect at a safe boundary, after
-in-flight provider commands finish. Cancel discards remaining work and
-staging files. It does not undo completed writes.
+Password prompts and initial SSH control-socket setup serialize without
+blocking active transfers or browsing. All tabs share the queue. Pause takes
+effect at a safe boundary; Cancel terminates active transfer commands and
+discards remaining work and staging files without undoing completed writes.
 
 Transfusion saves pending operations in
 `~/Library/Application Support/Transfusion/Transfers`. It stores connection
 metadata and paths, without passwords or access keys. Reopen Transfusion
-and click **Resume** to continue. Large S3 downloads and local source
-reads checkpoint every 8 MiB. Resume checks the partial file and source
-identity. SFTP reads, uploads and server-side copies restart at file
-boundaries. If a destination changed, cancel and preview the operation
-again. Leave temporary files in place until completion or cancellation.
-Checks reduce accidental replacement, but remote changes between a check
-and a write are still possible.
+and click **Resume** to continue. Resumed S3 downloads and cross-volume local
+copies verify saved progress and continue in 64 MiB chunks. Fresh S3 downloads
+stream in parallel through AWS CLI. If a destination changed, cancel and
+preview the operation again. Leave temporary files in place until completion or
+cancellation. Checks reduce accidental replacement, but remote changes between
+a check and a write are still possible.
 
 ## Edit a remote file
 

@@ -95,7 +95,7 @@ func smokeTest() throws {
     let copyDeadline = Date().addingTimeInterval(10)
     while copies.running, Date() < copyDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     guard !copies.running, !copies.paused,
-          try destination.child("nested").child("two").fingerprint() == second.child("two").fingerprint()
+          try digest(destination.child("nested").child("two").url) == digest(second.child("two").url)
     else { throw Problem("Folder copy did not finish") }
     try fm.removeItem(at: destination.child("a file").url)
     desk.submitCopy(try Plan.build(a, destination, items: a.list(), mode: "Copy"))
@@ -109,8 +109,11 @@ func smokeTest() throws {
     try execute(mirror.approved(mirror: true))
     precondition(!fm.fileExists(atPath: extra.path))
     let renamed = try Plan.build(a, a, items: a.list().filter(\.folder), mode: "Rename", name: "new")
+    precondition(renamed.changes.contains { $0.step == .move })
     try execute(renamed.approved(mirror: false))
     precondition(!fm.fileExists(atPath: second.path))
+    let renamedPath = try a.child("new").child("two").path
+    precondition(fm.fileExists(atPath: renamedPath))
     let stale = try Plan.build(a, b, items: a.list().filter { !$0.folder }, mode: "Copy")
     try Data("changed".utf8).write(to: first.url)
     do { try execute(stale.approved(mirror: false)); fatalError("stale preview accepted") } catch {}
@@ -126,19 +129,40 @@ func smokeTest() throws {
     // Add work while an earlier group is active, then verify both destination files.
     let groupDir = root.appendingPathComponent("groups")
     let scheduler = try QueueModel(groupDir)
-    let sourceHash = try first.fingerprint()
+    let sourceStamp = try first.fingerprint()
+    let sourceHash = try digest(first.url)
     let groupA = try b.child("group A"), groupB = try b.child("group B")
-    try scheduler.start([Change(step: .copy, target: groupA, source: first, original: sourceHash)])
+    try scheduler.start([Change(step: .copy, target: groupA, source: first, original: sourceStamp)])
     do {
-        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceHash)])
+        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceStamp)])
     } catch {
         while scheduler.running { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceHash)])
+        try scheduler.start([Change(step: .copy, target: groupB, source: first, original: sourceStamp)])
     }
     let deadline = Date().addingTimeInterval(10)
     while scheduler.running, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-    guard !scheduler.running, !scheduler.paused, try groupA.fingerprint() == sourceHash,
-          try groupB.fingerprint() == sourceHash else { throw Problem("Queue did not finish both groups") }
+    guard !scheduler.running, !scheduler.paused, try digest(groupA.url) == sourceHash,
+          try digest(groupB.url) == sourceHash else { throw Problem("Queue did not finish both groups") }
+    // Local copies use O(1) metadata stamps and APFS clones; delete plans carry version stamps from list().
+    let listed = try b.list()
+    let groupAItem = listed.first { $0.name == "group A" }
+    precondition(groupAItem?.version?.hasPrefix("local:") == true)
+    let deletePlan = try Plan.build(b, a, items: listed.filter { $0.name == "group A" }, mode: "Delete")
+    precondition(deletePlan.changes.count == 1 && deletePlan.changes[0].before == groupAItem?.version)
+    try execute(deletePlan.approved(mirror: false))
+    precondition(!fm.fileExists(atPath: groupA.path))
+    // Fresh large local copy succeeds without creating a staging partial file.
+    let freshLarge = try local.child("fresh-large"), freshTarget = try local.child("fresh-large-copy")
+    let freshPayload = Data(repeating: 7, count: chunk + 1024)
+    try freshPayload.write(to: freshLarge.url)
+    let freshPlan = try Plan.build(local, local, items: try local.list().filter { $0.name == "fresh-large" }, mode: "Copy", name: "fresh-large-copy")
+    try execute(freshPlan.approved(mirror: false))
+    let freshMatch = try filesEqual(freshLarge.url, freshTarget.url)
+    precondition(freshMatch)
+    // Verify legacy SHA-256 checkpoints remain backward compatible alongside fast metadata stamps.
+    let legacyMatch = try freshLarge.matches(digest(freshLarge.url))
+    let versionMatch = try freshLarge.matches(freshLarge.fingerprint(), size: freshPayload.count)
+    precondition(legacyMatch && versionMatch)
     // A recovered transfer shows saved bytes immediately, but only new bytes count toward speed.
     let large = try local.child("large"), output = try local.child("resumed")
     let payload = Data(repeating: 42, count: chunk + 512)
@@ -197,8 +221,25 @@ func smokeTest() throws {
     precondition(listing.first { $0.name == remote.leaf }?.mode == "640")
     let sshDuplicate = try Plan.build(ssh, ssh, items: ssh.list(), mode: "Duplicate", name: "duplicate")
     try execute(sshDuplicate.approved(mirror: false))
+    let sshRename = try Plan.build(ssh, ssh, items: ssh.list().filter { $0.name == "duplicate" }, mode: "Rename", name: "renamed")
+    precondition(sshRename.changes.count == 1 && sshRename.changes[0].step == .move)
+    try execute(sshRename.approved(mirror: false))
+    let sshDelete = try Plan.build(ssh, ssh, items: ssh.list().filter { $0.name == "renamed" }, mode: "Delete")
+    precondition(sshDelete.changes.count == 1 && sshDelete.changes[0].before?.hasPrefix("sftp:") == true)
+    try execute(sshDelete.approved(mirror: false))
     let relay = try Plan.build(ssh, s3, items: ssh.list(), mode: "Copy")
     try execute(relay.approved(mirror: false))
+    // Fresh large S3 download uses streaming aws s3 cp instead of per-chunk range calls.
+    let freshS3Target = try local.child("fresh-s3-large")
+    let bigData = Data(repeating: 66, count: chunk + 1024)
+    try bigData.write(to: first.url)
+    let bigFresh = try s3.child("large-fresh")
+    try bigFresh.write(from: first.url)
+    let s3FreshPlan = try Plan.build(s3, local, items: s3.list().filter { $0.name == "large-fresh" }, mode: "Copy", name: "fresh-s3-large")
+    precondition(s3FreshPlan.changes.count == 1 && !(s3FreshPlan.changes[0].original?.isEmpty ?? true))
+    try execute(s3FreshPlan.approved(mirror: false))
+    let freshS3Data = try Data(contentsOf: freshS3Target.url)
+    precondition(freshS3Data == bigData)
     let cloud = try s3.child("a file")
     let copy = try Plan.build(
         s3,

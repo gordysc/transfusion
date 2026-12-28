@@ -49,20 +49,26 @@ priv fn ensure_session(options: SftpOptions, server: Endpoint, args: Vec<str>) n
     if std.sys.Process.run_status(check)?.status == (std.sys.Exit.Code { code: 0 }) { return }
 
     let login = std.sys.command("/usr/bin/ssh")
-    let env = options.prompt_env.clone()
-    env.push("PATH=/usr/bin:/bin")
-    env.push("SSH_ASKPASS=${options.askpass}")
-    env.push("SSH_ASKPASS_REQUIRE=force")
-    login.env = .Some(move env)
+    if options.password {
+        let env = options.prompt_env.clone()
+        env.push("PATH=/usr/bin:/bin")
+        env.push("SSH_ASKPASS=${options.askpass}")
+        env.push("SSH_ASKPASS_REQUIRE=force")
+        login.env = .Some(move env)
+    }
     login.args = args.clone()
-    for flag in ["-MNf", "-oBatchMode=no", "-oControlPersist=300", "-oClearAllForwardings=yes",
+    let batch_flag = if options.password { "-oBatchMode=no" } else { "-oBatchMode=yes" }
+    let persist = if options.password { "-oControlPersist=300" } else { "-oControlPersist=120" }
+    for flag in ["-MNf", batch_flag, persist, "-oClearAllForwardings=yes",
                  "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"] {
         login.args.push(flag.clone())
     }
     login.args.push(server.target.clone())
     let result = std.sys.Process.run_status(login)?
     if result.status != (std.sys.Exit.Code { code: 0 }) {
+        if std.sys.Process.run_status(check)?.status == (std.sys.Exit.Code { code: 0 }) { return }
         let reason = result.stderr.trim()
-        fail TransferError { message: if reason.is_empty() { "Password sign-in cancelled" } else { reason } }
+        let fallback = if options.password { "Password sign-in cancelled" } else { "SSH connection failed" }
+        fail TransferError { message: if reason.is_empty() { fallback } else { reason } }
     }
 }

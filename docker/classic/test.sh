@@ -38,9 +38,11 @@ for server in ftp://dev@127.0.0.1:2121 ftps://dev@127.0.0.1:2121 ftpsi://dev@127
     if client get "$base/missing" "$tmp/copy"; then exit 1; fi
     cmp "$tmp/source/nested folder/$name" "$tmp/copy"
     client clone-file "$base/$name" "$base/duplicate"
-    client get "$base/duplicate" "$tmp/duplicate"
+    client version-of "$base/duplicate" | python3 -c 'import json, sys; v = json.load(sys.stdin); assert v["etag"] and v["size"] == 131 * 1024, v'
+    client move-file "$base/duplicate" "$base/moved"
+    client get "$base/moved" "$tmp/duplicate"
     cmp "$tmp/source/nested folder/$name" "$tmp/duplicate"
-    client remove-file "$base/duplicate"
+    client remove-file "$base/moved"
     client -r put "$tmp/source" "$base/tree"
     client -r get "$base/tree" "$tmp/$scheme"
     diff -r "$tmp/source" "$tmp/$scheme"

@@ -115,6 +115,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if count == 2 && verb == "clone-file" {
         return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Duplicate, value: args[i+2].clone() }, options, s3 }
     }
+    if count == 2 && verb == "move-file" {
+        return Request { remote: args[i+1].clone(), operation: .Manage { kind: .Move, value: args[i+2].clone() }, options, s3 }
+    }
     if count == 2 && (verb == "put" || verb == "get") {
         let upload = verb == "put"
         let local = args[if upload { i + 1 } else { i + 2 }].clone()
@@ -152,12 +155,16 @@ pub fn main() -> u8 {
             let request = parse(args)?
             request.s3.home = std.sys.Env.var("HOME") ?? ""
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
-            if request.options.password && std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
-                request.options.socket = socket
-                request.options.askpass = askpass_path()?
-                request.options.prompt_env = prompt_environment()
-                if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
-                    request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+            if std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
+                if request.options.password {
+                    request.options.socket = socket
+                    request.options.askpass = askpass_path()?
+                    request.options.prompt_env = prompt_environment()
+                    if std.sys.Env.var("TF_SAVED_SERVER") is .Some(account) {
+                        request.options.prompt_env.push("TF_SAVED_SERVER=$account")
+                    }
+                } else if request.remote.starts_with("sftp://") {
+                    request.options.socket = socket
                 }
             }
             if request.options.password && classic_scheme(request.remote.split("://")[0]) && std.sys.Env.var("TF_CLASSIC_STDIN").is_some() {

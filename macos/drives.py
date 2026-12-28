@@ -85,7 +85,7 @@ class Drive:
             candidate.replace(self.config)
 
     def children(self, folder, flags):
-        data = self.run("lsjson", "--no-mimetype", "--no-modtime", *flags, "account:" + folder)
+        data = self.run("lsjson", "--no-mimetype", *flags, "account:" + folder)
         rows = json.loads(data)
         counts = collections.Counter(row["Name"] for row in rows)
         entries = {}
@@ -114,10 +114,17 @@ class Drive:
             flags.append(f"--{self.backend}-root-folder-id=" + row["ID"])
         return "", flags
 
+    @staticmethod
+    def item_version(row):
+        if row["IsDir"]:
+            return ""
+        return f"drive:{row.get('Size', '')}:{row.get('ModTime', '')}:{row.get('ID', '')}"
+
     def execute(self, parts, action, value):
         if action == "ls":
             rows = self.children(*self.folder(parts))
-            print(json.dumps([dict(name=k, folder=v["IsDir"], size=str(v["Size"]) if not v["IsDir"] else "")
+            print(json.dumps([dict(name=k, folder=v["IsDir"], size=str(v["Size"]) if not v["IsDir"] else "",
+                                   version=self.item_version(v))
                               for k, v in rows.items()], ensure_ascii=False))
             return
         if action == "get-r":
@@ -136,13 +143,19 @@ class Drive:
         target = "account:" + (folder + "/" if folder else "") + name
         local = str(Path(value).absolute())
         row = None
-        if self.scheme == "gdrive":
+        if self.scheme == "gdrive" or action == "version":
             rows = self.children(folder, flags)
             row = rows.get(name)
-            if not row and (TAG in name or any(item["Name"] == name for item in rows.values())):
-                fail("Ambiguous or stale Google Drive name. Refresh and select an ID.")
-            if row and TAG in name and action != "get":
-                fail("Rename duplicate items in Google Drive before modifying them.")
+            if self.scheme == "gdrive":
+                if not row and (TAG in name or any(item["Name"] == name for item in rows.values())):
+                    fail("Ambiguous or stale Google Drive name. Refresh and select an ID.")
+                if row and TAG in name and action not in ("get", "version"):
+                    fail("Rename duplicate items in Google Drive before modifying them.")
+        if action == "version":
+            if not row or row["IsDir"]:
+                fail("Remote file not found.")
+            print(json.dumps(dict(etag=self.item_version(row), size=int(row.get("Size") or 0)), ensure_ascii=False))
+            return
         if action == "get":
             if self.scheme == "gdrive":
                 if not row or row["IsDir"] or not row.get("ID"):

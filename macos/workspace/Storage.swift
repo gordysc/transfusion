@@ -5,7 +5,8 @@ let fm = FileManager.default
 let binary = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("transfusion")
 let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Transfusion")
 let chunk = 8 * 1024 * 1024
-/// Serialize password prompts so two workers cannot establish the same master.
+let resumeChunk = 64 * 1024 * 1024
+/// Serialize password prompts and initial ControlMaster setup without blocking active transfers.
 private let loginLock = NSLock()
 // Access only under loginLock. Only cache classic credentials for the current session.
 private var passwords = [UUID: Data]()
@@ -49,12 +50,54 @@ func digest(_ url: URL) throws -> String {
     try Data(hasher(url).finalize()).base64EncodedString()
 }
 
+func localVersion(_ path: String) throws -> Version {
+    var st = stat()
+    guard Darwin.lstat(path, &st) == 0 else { throw Problem("Cannot read " + path) }
+    guard (st.st_mode & S_IFMT) == S_IFREG else { throw Problem("Expected a regular file: " + path) }
+    let tag = "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)"
+    return Version(etag: tag, size: Int(st.st_size))
+}
+
+func filesEqual(_ a: URL, _ b: URL) throws -> Bool {
+    let fa = try FileHandle(forReadingFrom: a), fb = try FileHandle(forReadingFrom: b)
+    defer { try? fa.close(); try? fb.close() }
+    let block = 1024 * 1024
+    while true {
+        let da = try fa.read(upToCount: block) ?? Data()
+        let db = try fb.read(upToCount: block) ?? Data()
+        if da != db { return false }
+        if da.isEmpty { return true }
+    }
+}
+
+func sameVolume(_ a: URL, _ b: URL) -> Bool {
+    guard let va = (try? a.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject,
+          let vb = (try? b.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+    else { return true }
+    return va.isEqual(vb)
+}
+
+func cloneLocal(_ source: URL, to dest: URL) -> Bool {
+    let parent = dest.deletingLastPathComponent()
+    let tmp = parent.appendingPathComponent(".transfusion-clone-" + UUID().uuidString)
+    guard Darwin.clonefile(source.path, tmp.path, 0) == 0 else { return false }
+    do {
+        if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: tmp) }
+        else { try fm.moveItem(at: tmp, to: dest) }
+        return true
+    } catch {
+        try? fm.removeItem(at: tmp)
+        return false
+    }
+}
+
 struct Item: Codable, Hashable, Identifiable {
     let name: String
     let folder: Bool
     let size: String
     var mode: String?
     var link = false
+    var version: String?
     var id: String { (folder ? "D" : "F") + name }
 }
 
@@ -128,10 +171,29 @@ struct Place: Codable, Hashable {
         return Place(root: String(raw[..<end]), path: path, flags: options)
     }
 
-    @discardableResult func run(_ args: [String]) throws -> Data {
+    private static func isMetadataTag(_ value: String) -> Bool {
+        value.hasPrefix("local:") || value.hasPrefix("sftp:") || value.hasPrefix("ftp:") ||
+            value.hasPrefix("dav:") || value.hasPrefix("cloud:") || value.hasPrefix("drive:")
+    }
+
+    @discardableResult func run(_ args: [String], register: ((Process) -> Void)? = nil) throws -> Data {
         let password = flags.contains("--password")
-        if password { loginLock.lock() }
-        defer { if password { loginLock.unlock() } }
+        let sftp = root.hasPrefix("sftp://")
+        let bulk = args.first == "put" || args.first == "get"
+        var sftpLocked = false
+        var secret: Data?
+        if password && !sftp {
+            secret = try loginLock.withLock {
+                try passwords[session] ?? prompt(root, account: passwordAccount)
+            }
+        } else if sftp && (password || !bulk) {
+            // Only serialize while the master socket does not exist yet so active transfers never block browsing.
+            if !fm.fileExists(atPath: socket) {
+                loginLock.lock()
+                sftpLocked = true
+            }
+        }
+        defer { if sftpLocked { loginLock.unlock() } }
         let process = Process(), pipe = Pipe()
         process.executableURL = binary
         process.arguments = flags + args
@@ -139,30 +201,31 @@ struct Place: Codable, Hashable {
         process.standardOutput = pipe
         process.standardError = pipe
         var input: Pipe?
-        var secret: Data?
-        if password && !root.hasPrefix("sftp://") {
-            secret = try passwords[session] ?? prompt(root, account: passwordAccount)
+        if secret != nil {
             input = Pipe()
             process.standardInput = input
             var env = ProcessInfo.processInfo.environment
             env["TF_CLASSIC_STDIN"] = "1"
             process.environment = env
-        } else if password {
+        } else if sftp && (password || !bulk) {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
             try privateFolder(dir)
             var env = ProcessInfo.processInfo.environment
-            env["TF_SAVED_SERVER"] = passwordAccount
+            if password { env["TF_SAVED_SERVER"] = passwordAccount }
             env["TF_WORKSPACE_SOCKET"] = socket
             process.environment = env
         }
         try process.run()
+        register?(process)
         if let input, let secret {
             try input.fileHandleForWriting.write(contentsOf: secret)
             try input.fileHandleForWriting.close()
         }
         let result = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        if let secret { passwords[session] = process.terminationStatus == 0 ? secret : nil }
+        if secret != nil {
+            loginLock.withLock { passwords[session] = process.terminationStatus == 0 ? secret : nil }
+        }
         guard process.terminationStatus == 0
         else {
             throw Problem(String(decoding: result, as: UTF8.self)
@@ -174,13 +237,19 @@ struct Place: Codable, Hashable {
     func list() throws -> [Item] {
         if !local { return try JSONDecoder().decode([Item].self, from: run(["entries", address])) }
         return try fm.contentsOfDirectory(atPath: path).map { name in
-            let attr = try fm.attributesOfItem(atPath: child(name).path)
-            let type = attr[.type] as? FileAttributeType
+            let itemPath = try child(name).path
+            var st = stat()
+            guard Darwin.lstat(itemPath, &st) == 0 else { throw Problem("Cannot read " + itemPath) }
+            let kind = st.st_mode & S_IFMT
+            let folder = kind == S_IFDIR
+            let regular = kind == S_IFREG
+            let ver = regular ? "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)" : nil
             return Item(
                 name: name,
-                folder: type == .typeDirectory,
-                size: String((attr[.size] as? NSNumber)?.intValue ?? 0),
-                link: type != .typeDirectory && type != .typeRegular
+                folder: folder,
+                size: regular ? String(st.st_size) : "0",
+                link: !folder && !regular,
+                version: ver
             )
         }
         .sorted {
@@ -188,8 +257,9 @@ struct Place: Codable, Hashable {
         }
     }
 
-    func version() throws -> Version { try JSONDecoder()
-        .decode(Version.self, from: run(["version-of", address]))
+    func version() throws -> Version {
+        if local { return try localVersion(path) }
+        return try JSONDecoder().decode(Version.self, from: run(["version-of", address]))
     }
 
     func makeFolder() throws {
@@ -205,47 +275,53 @@ struct Place: Codable, Hashable {
         } else { try run([folder ? "remove-empty" : "remove-file", address]) }
     }
 
-    func read(to file: URL) throws {
+    func read(to file: URL, register: ((Process) -> Void)? = nil) throws {
         if local { try fm.copyItem(at: url, to: file) }
-        else { try run(["get", address, file.path]) }
+        else { try run(["get", address, file.path], register: register) }
     }
 
-    func write(from file: URL) throws {
+    func write(from file: URL, register: ((Process) -> Void)? = nil) throws {
         if local {
             if fm.fileExists(atPath: path) { _ = try fm.replaceItemAt(url, withItemAt: file) }
             else { try fm.moveItem(at: file, to: url) }
-        } else { try run(["put", file.path, address]) }
+        } else { try run(["put", file.path, address], register: register) }
     }
 
     func fingerprint() throws -> String {
-        if local {
+        try version().etag
+    }
+
+    func matches(_ expected: String, size: Int? = nil) throws -> Bool {
+        if local && !Self.isMetadataTag(expected) {
             guard try fm.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeRegular
-            else { throw Problem("Expected a regular file: " + path) }
-            return try digest(url)
+            else { return false }
+            return try digest(url) == expected
         }
-        if s3 { return try version().etag }
-        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: tmp) }
-        try read(to: tmp)
-        return try digest(tmp)
+        let current = try version()
+        if let size, size > 0, current.size != size { return false }
+        return current.etag == expected
     }
 
     func check(_ expected: String?) throws {
         if local && parent.url.resolvingSymlinksInPath().path != parent.url.standardizedFileURL.path {
             throw Problem("Destination contains a symbolic link. Open the real folder instead.")
         }
-        let entries = try parent.list().filter { $0.name == leaf }
-        if entries.isEmpty, expected == nil {
-            if local,
-               fm
-                   .fileExists(atPath: path)
-            {
+        if let expected {
+            let ok = (try? matches(expected)) ?? false
+            guard ok else { throw Problem("Destination changed. Preview again: " + address) }
+            return
+        }
+        if local {
+            var st = stat()
+            if Darwin.lstat(path, &st) == 0 {
+                throw Problem("Destination changed. Preview again: " + address)
+            }
+            if fm.fileExists(atPath: path) {
                 throw Problem("A case-insensitive name collision prevents this copy.")
             }
             return
         }
-        guard let expected, entries.count == 1, !entries[0].link, !entries[0].folder,
-              try fingerprint() == expected
-        else { throw Problem("Destination changed. Preview again: " + address) }
+        let entries = try parent.list().filter { $0.name == leaf }
+        guard entries.isEmpty else { throw Problem("Destination changed. Preview again: " + address) }
     }
 }
