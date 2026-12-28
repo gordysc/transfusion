@@ -14,8 +14,9 @@ private let loginLock = NSLock()
 // Access only under loginLock. Only cache classic credentials for the current session.
 private var passwords = [UUID: Data]()
 private var classicSessionDirs = Set<URL>()
+private var s3SessionDirs = Set<URL>()
 
-private func sendClassicShutdown(_ socketPath: String) {
+private func sendUnixShutdown(_ socketPath: String, payload: String) {
     var addr = sockaddr_un()
     let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
     let bytes = Array(socketPath.utf8)
@@ -39,13 +40,21 @@ private func sendClassicShutdown(_ socketPath: String) {
         }
     }
     guard connected == 0 else { return }
-    let body = Array("{\"op\":\"shutdown\"}".utf8)
+    let body = Array(payload.utf8)
     var n = UInt32(body.count).bigEndian
     var frame = withUnsafeBytes(of: &n) { Array($0) }
     frame.append(contentsOf: body)
     _ = frame.withUnsafeBytes { raw in Darwin.send(fd, raw.baseAddress!, raw.count, 0) }
     var reply = [UInt8](repeating: 0, count: 64)
     _ = Darwin.recv(fd, &reply, reply.count, 0)
+}
+
+private func sendClassicShutdown(_ socketPath: String) {
+    sendUnixShutdown(socketPath, payload: "{\"op\":\"shutdown\"}")
+}
+
+private func sendS3Shutdown(_ socketPath: String) {
+    sendUnixShutdown(socketPath, payload: "{\"kind\":\"shutdown\"}")
 }
 
 func closeClassicSessionDir(_ dir: URL) {
@@ -63,6 +72,21 @@ func closeClassicSessionDir(_ dir: URL) {
     _ = Darwin.rmdir(dir.path)
 }
 
+func closeS3SessionDir(_ dir: URL) {
+    if let names = try? fm.contentsOfDirectory(atPath: dir.path) {
+        for name in names where name.hasPrefix("s3-") {
+            let path = dir.appendingPathComponent(name).path
+            if name.hasSuffix(".sock") {
+                sendS3Shutdown(path)
+                Darwin.unlink(path)
+            } else if name.hasSuffix(".sock.lock") {
+                Darwin.unlink(path)
+            }
+        }
+    }
+    _ = Darwin.rmdir(dir.path)
+}
+
 func closeAllClassicSessions() {
     let dirs = loginLock.withLock { () -> [URL] in
         passwords.removeAll()
@@ -71,6 +95,15 @@ func closeAllClassicSessions() {
         return all
     }
     for dir in dirs { closeClassicSessionDir(dir) }
+}
+
+func closeAllS3Sessions() {
+    let dirs = loginLock.withLock { () -> [URL] in
+        let all = Array(s3SessionDirs)
+        s3SessionDirs.removeAll()
+        return all
+    }
+    for dir in dirs { closeS3SessionDir(dir) }
 }
 
 private func prompt(_ server: String, account: String?) throws -> Data {
@@ -497,6 +530,13 @@ struct BatchVersion: Codable, Equatable {
     let error: String
 }
 
+struct S3BatchItemResult: Codable, Equatable {
+    let ok: Bool
+    let etag: String
+    let size: Int
+    let error: String
+}
+
 struct Place: Codable, Hashable {
     var root = ""
     var path = "/"
@@ -586,12 +626,15 @@ struct Place: Codable, Hashable {
 
     func closeSession() {
         let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
-        let shouldClose = loginLock.withLock { () -> Bool in
+        let (shouldCloseClassic, shouldCloseS3) = loginLock.withLock { () -> (Bool, Bool) in
             passwords[session] = nil
-            return classicSessionDirs.remove(dir) != nil
+            return (classicSessionDirs.remove(dir) != nil, s3SessionDirs.remove(dir) != nil)
         }
-        if shouldClose || classic {
+        if shouldCloseClassic || classic {
             closeClassicSessionDir(dir)
+        }
+        if shouldCloseS3 || s3 {
+            closeS3SessionDir(dir)
         }
     }
 
@@ -664,13 +707,14 @@ struct Place: Codable, Hashable {
                 env["TF_WORKSPACE_SOCKET"] = socket
             }
             process.environment = env
-        } else if sftp || isClassic {
+        } else if sftp || isClassic || s3 {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
             if holdingLoginLock { try privateFolder(dir) }
             else {
                 try loginLock.withLock {
                     try privateFolder(dir)
                     if isClassic { classicSessionDirs.insert(dir) }
+                    if s3 { s3SessionDirs.insert(dir) }
                 }
             }
             var env = ProcessInfo.processInfo.environment
@@ -967,6 +1011,49 @@ struct Place: Codable, Hashable {
         let msg = String(decoding: errData.isEmpty ? outData : errData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         throw Problem(msg.isEmpty ? "SFTP batch operation failed" : msg)
+    }
+
+    func runS3Batch(_ ops: [[String: Any]], register: ((Process) -> Void)? = nil) throws -> [S3BatchItemResult] {
+        guard s3, !ops.isEmpty else { return [] }
+        let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
+        try loginLock.withLock {
+            try privateFolder(dir)
+            s3SessionDirs.insert(dir)
+        }
+        var payload = Data()
+        for op in ops {
+            payload.append(try JSONSerialization.data(withJSONObject: op))
+            payload.append(0x0A)
+        }
+        let process = Process(), outPipe = Pipe(), errPipe = Pipe(), inPipe = Pipe()
+        process.executableURL = binary
+        process.arguments = flags + ["s3-batch", root]
+        var env = ProcessInfo.processInfo.environment
+        env["TF_WORKSPACE_SOCKET"] = socket
+        process.environment = env
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        try process.run()
+        register?(process)
+        try inPipe.fileHandleForWriting.write(contentsOf: payload)
+        try inPipe.fileHandleForWriting.close()
+        var errData = Data()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        errGroup.wait()
+        process.waitUntilExit()
+        if let decoded = try? JSONDecoder().decode([S3BatchItemResult].self, from: outData), decoded.count == ops.count {
+            return decoded
+        }
+        let msg = String(decoding: errData.isEmpty ? outData : errData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        throw Problem(msg.isEmpty ? "S3 batch operation failed" : msg)
     }
 
     func version() throws -> Version {

@@ -172,6 +172,31 @@ static size_t s3_read_cb(char *buffer, size_t size, size_t nitems, void *userdat
     return take;
 }
 
+static int s3_seek_cb(void *userdata, curl_off_t offset, int origin) {
+    S3ReadCtx *ctx = (S3ReadCtx *)userdata;
+    if (ctx->fp != NULL) {
+        if (fseeko(ctx->fp, (off_t)offset, origin) != 0) return CURL_SEEKFUNC_FAIL;
+        clearerr(ctx->fp);
+        return CURL_SEEKFUNC_OK;
+    }
+    size_t target = 0;
+    if (origin == SEEK_SET) {
+        if (offset < 0 || (size_t)offset > ctx->len) return CURL_SEEKFUNC_FAIL;
+        target = (size_t)offset;
+    } else if (origin == SEEK_CUR) {
+        if (offset < 0 && (size_t)(-offset) > ctx->pos) return CURL_SEEKFUNC_FAIL;
+        if (offset > 0 && ctx->pos + (size_t)offset > ctx->len) return CURL_SEEKFUNC_FAIL;
+        target = (size_t)((int64_t)ctx->pos + (int64_t)offset);
+    } else if (origin == SEEK_END) {
+        if (offset > 0 || (size_t)(-offset) > ctx->len) return CURL_SEEKFUNC_FAIL;
+        target = ctx->len - (size_t)(-offset);
+    } else {
+        return CURL_SEEKFUNC_FAIL;
+    }
+    ctx->pos = target;
+    return CURL_SEEKFUNC_OK;
+}
+
 static char *s3_cstr_dup(const uint8_t *ptr, size_t len) {
     char *out = (char *)malloc(len + 1);
     if (!out) return NULL;
@@ -307,6 +332,8 @@ int32_t transfusion_s3_https_request(
         curl_easy_setopt(c->curl, CURLOPT_UPLOAD, 1L);
         curl_easy_setopt(c->curl, CURLOPT_READFUNCTION, s3_read_cb);
         curl_easy_setopt(c->curl, CURLOPT_READDATA, &rctx);
+        curl_easy_setopt(c->curl, CURLOPT_SEEKFUNCTION, s3_seek_cb);
+        curl_easy_setopt(c->curl, CURLOPT_SEEKDATA, &rctx);
         if (upload_path != NULL) {
             struct stat st;
             if (lstat(upload_path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -337,6 +364,43 @@ int32_t transfusion_s3_https_request(
 
     if (rc == 0) {
         CURLcode res = curl_easy_perform(c->curl);
+        // Seamlessly retry once on a fresh TCP+TLS connection if a cached keep-alive
+        // socket was closed or reset by the server between requests.
+        if (res != CURLE_OK && !wctx.download_failed && !rctx.read_failed && !wctx.body_overflow &&
+            (res == CURLE_GOT_NOTHING || res == CURLE_RECV_ERROR || res == CURLE_SEND_ERROR ||
+             res == CURLE_SEND_FAIL_REWIND || res == CURLE_PARTIAL_FILE)) {
+            long num_connects = 0;
+            curl_easy_getinfo(c->curl, CURLINFO_NUM_CONNECTS, &num_connects);
+            if (num_connects == 0) {
+                int can_retry = 1;
+                if (rctx.fp != NULL) {
+                    if (fseeko(rctx.fp, 0, SEEK_SET) != 0) can_retry = 0;
+                    else clearerr(rctx.fp);
+                } else {
+                    rctx.pos = 0;
+                }
+                if (wctx.download_fp != NULL) {
+                    fclose(wctx.download_fp);
+                    wctx.download_fp = NULL;
+                    if (download_path) unlink(download_path);
+                    wctx.download_opened = 0;
+                }
+                if (can_retry) {
+                    c->body_len = 0;
+                    c->etag_len = 0;
+                    c->etag[0] = '\0';
+                    c->content_length = -1;
+                    c->bucket_region_len = 0;
+                    c->bucket_region[0] = '\0';
+                    c->error_len = 0;
+                    c->error_msg[0] = '\0';
+                    curl_err[0] = '\0';
+                    curl_easy_setopt(c->curl, CURLOPT_FRESH_CONNECT, 1L);
+                    res = curl_easy_perform(c->curl);
+                    curl_easy_setopt(c->curl, CURLOPT_FRESH_CONNECT, 0L);
+                }
+            }
+        }
         if (rctx.fp) {
             fclose(rctx.fp);
             rctx.fp = NULL;

@@ -5,7 +5,12 @@ priv const S3_MAX_SINGLE_PUT_BYTES: u64 = 5368709120
 priv const S3_HASH_STREAM_THRESHOLD: u64 = 16777216
 priv const S3_MAX_MEM_BODY: u64 = 33554432
 priv const S3_IO_CHUNK: u64 = 262144
-priv const S3_PARALLEL_WORKERS: u64 = 8
+priv const S3_PARALLEL_WORKERS: u64 = 16
+
+priv fn s3_batch_worker_count(job_count: u64) -> u64 needs { std.tasks.Tasks } {
+    let cap = std.num.clamp(std.tasks.Tasks.width(), 8u64, S3_PARALLEL_WORKERS)
+    if job_count < cap { job_count } else { cap }
+}
 
 priv shareable extern service S3Https {
     fn new() -> u64 = "transfusion_s3_https_new"
@@ -41,6 +46,7 @@ priv struct S3DirectConfig {
     addressing_style: str = "",
     ca_bundle: str = "",
     rustfs: bool = false,
+    expires_at_ns: i64 = 0,
 }
 
 priv struct S3Endpoint {
@@ -77,6 +83,7 @@ priv struct S3ProfileEntry {
     access_key: str = "",
     secret_key: str = "",
     session_token: str = "",
+    session_expiration: str = "",
     aws_region: str = "",
     endpoint_url: str = "",
     addressing_style: str = "",
@@ -335,6 +342,7 @@ priv fn parse_aws_ini_profile(content: str, profile: str, is_config: bool) -> S3
         if key == "aws_access_key_id" { entry.access_key = val }
         else if key == "aws_secret_access_key" { entry.secret_key = val }
         else if key == "aws_session_token" { entry.session_token = val }
+        else if key == "aws_session_expiration" || key == "x_security_token_expires" { entry.session_expiration = val }
         else if key == "region" { entry.aws_region = val }
         else if key == "endpoint_url" { entry.endpoint_url = val }
         else if key == "ca_bundle" { entry.ca_bundle = val }
@@ -344,6 +352,9 @@ priv fn parse_aws_ini_profile(content: str, profile: str, is_config: bool) -> S3
 
 priv struct S3Env {
     force_cli: str = "",
+    no_daemon: str = "",
+    idle_secs: str = "",
+    docker_binary: str = "",
     profile: str = "",
     default_profile: str = "",
     config_file: str = "",
@@ -351,6 +362,7 @@ priv struct S3Env {
     access_key: str = "",
     secret_key: str = "",
     session_token: str = "",
+    session_expiration: str = "",
     endpoint_url_s3: str = "",
     endpoint_url: str = "",
     aws_region: str = "",
@@ -370,6 +382,9 @@ priv fn s3_env_snapshot() -> S3Env needs { std.sys.Env } {
     if proxy.is_empty() { proxy = env_nonempty("http_proxy") }
     S3Env {
         force_cli: env_nonempty("TRANSFUSION_S3_CLI"),
+        no_daemon: env_nonempty("TF_S3_NO_DAEMON"),
+        idle_secs: env_nonempty("TF_S3_IDLE_SECONDS"),
+        docker_binary: env_nonempty("TRANSFUSION_DOCKER_BINARY"),
         profile: env_nonempty("AWS_PROFILE"),
         default_profile: env_nonempty("AWS_DEFAULT_PROFILE"),
         config_file: env_nonempty("AWS_CONFIG_FILE"),
@@ -377,6 +392,7 @@ priv fn s3_env_snapshot() -> S3Env needs { std.sys.Env } {
         access_key: env_nonempty("AWS_ACCESS_KEY_ID"),
         secret_key: env_nonempty("AWS_SECRET_ACCESS_KEY"),
         session_token: env_nonempty("AWS_SESSION_TOKEN"),
+        session_expiration: env_nonempty("AWS_CREDENTIAL_EXPIRATION"),
         endpoint_url_s3: env_nonempty("AWS_ENDPOINT_URL_S3"),
         endpoint_url: env_nonempty("AWS_ENDPOINT_URL"),
         aws_region: env_nonempty("AWS_REGION"),
@@ -388,6 +404,21 @@ priv fn s3_env_snapshot() -> S3Env needs { std.sys.Env } {
     }
 }
 
+priv fn parse_s3_expiration_ns(raw: str) -> i64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0 }
+    if (try std.time.parse_rfc3339(trimmed)) is .Ok(ts) {
+        return ts.ns
+    }
+    0
+}
+
+priv fn s3_creds_expired(expires_at_ns: i64) -> bool needs { std.sys.Clock } {
+    if expires_at_ns <= 0 { return false }
+    let now_ns = std.sys.Clock.wall().ns
+    now_ns + 30_000_000_000 >= expires_at_ns
+}
+
 priv fn read_file_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     if path.is_empty() || path == "/dev/null" { return .None }
     try { .Some(std.sys.Fs.read_text(path)?) } catch {
@@ -396,7 +427,7 @@ priv fn read_file_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std.sys.Fs } fails { Invalid } {
+priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
     let env = opts.env
     let force_cli = ascii_lower_str(env.force_cli)
     if force_cli == "1" || force_cli == "true" { return .None }
@@ -438,25 +469,34 @@ priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std
     let access_key = ""
     let secret_key = ""
     let session_token = ""
+    let session_expiration = ""
 
     if !explicit_profile && !env.access_key.is_empty() && !env.secret_key.is_empty() {
         access_key = env.access_key.clone()
         secret_key = env.secret_key.clone()
         session_token = env.session_token.clone()
+        session_expiration = env.session_expiration.clone()
     } else {
         if cfg_entry.dynamic_auth || cred_entry.dynamic_auth { return .None }
         if !cred_entry.access_key.is_empty() && !cred_entry.secret_key.is_empty() {
             access_key = cred_entry.access_key.clone()
             secret_key = cred_entry.secret_key.clone()
             session_token = cred_entry.session_token.clone()
+            session_expiration = cred_entry.session_expiration.clone()
         } else if !cfg_entry.access_key.is_empty() && !cfg_entry.secret_key.is_empty() {
             access_key = cfg_entry.access_key.clone()
             secret_key = cfg_entry.secret_key.clone()
             session_token = cfg_entry.session_token.clone()
+            session_expiration = cfg_entry.session_expiration.clone()
         } else {
             // No static credentials found: fall back to aws CLI (IMDS, ECS, SSO, or exact error message).
             return .None
         }
+    }
+
+    let expires_at_ns = parse_s3_expiration_ns(session_expiration)
+    if s3_creds_expired(expires_at_ns) {
+        return .None
     }
 
     if endpoint.is_empty() {
@@ -503,6 +543,7 @@ priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std
         addressing_style: cfg_entry.addressing_style.clone(),
         ca_bundle,
         rustfs: false,
+        expires_at_ns,
     })
 }
 
@@ -1921,12 +1962,12 @@ priv fn s3_direct_batch_delete(
     Response { completed, failures }
 }
 
-priv fn s3_direct_put_file(
+priv fn s3_direct_put_file_result(
     mut client: S3Client,
     bucket: str,
     key: str,
     local: str,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
     let st = std.sys.Fs.lstat(local) catch {
         std.sys.IoError { .. } => fail TransferError { message: "Cannot read local file: $local" },
     }
@@ -1941,6 +1982,16 @@ priv fn s3_direct_put_file(
     let empty_body: [u8; 0] = []
     let resp = s3_do_request(mut client, "PUT", bucket, key, [], [], local, st.len, empty_body, "")?
     s3_check_status(resp, false)?
+    S3BatchItemResult { ok: true, etag: resp.etag, size: st.len }
+}
+
+priv fn s3_direct_put_file(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let _ = s3_direct_put_file_result(mut client, bucket, key, local)?
 }
 
 priv fn s3_direct_put_marker(
@@ -1953,15 +2004,49 @@ priv fn s3_direct_put_marker(
     s3_check_status(resp, false)?
 }
 
+priv fn s3_direct_get_file_result(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "GET", bucket, key, [], [], "", 0, empty_body, local)?
+    s3_check_status(resp, false)?
+    let size: u64 = if resp.content_length >= 0 {
+        resp.content_length.to_u64()
+    } else {
+        match try std.sys.Fs.lstat(local) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+    }
+    S3BatchItemResult { ok: true, etag: resp.etag, size }
+}
+
 priv fn s3_direct_get_file(
     mut client: S3Client,
     bucket: str,
     key: str,
     local: str,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
-    let empty_body: [u8; 0] = []
-    let resp = s3_do_request(mut client, "GET", bucket, key, [], [], "", 0, empty_body, local)?
-    s3_check_status(resp, false)?
+    let _ = s3_direct_get_file_result(mut client, bucket, key, local)?
+}
+
+priv fn s3_direct_version_result(
+    mut client: S3Client,
+    path: ObjectPath,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { S3Fallback } {
+    let raw = try { s3_direct_version(mut client, path)? } catch {
+        S3Fallback {} => fail S3Fallback {},
+        Invalid { message } => return S3BatchItemResult { ok: false, error: message },
+        TransferError { message } => return S3BatchItemResult { ok: false, error: message },
+        std.sys.IoError { kind, path: p } => return S3BatchItemResult { ok: false, error: "I/O error $kind ($p)" },
+    }
+    let decoded = std.json.decode<FileVersion>(raw) catch {
+        std.json.Bad { .. } => return S3BatchItemResult { ok: false, error: "Invalid S3 version response." },
+    }
+    S3BatchItemResult { ok: true, etag: decoded.etag, size: decoded.size }
 }
 
 priv struct S3TransferJob {
@@ -1992,44 +2077,23 @@ priv fn collect_upload_jobs(
     }
 }
 
-priv fn run_worker_batch(
-    cfg: S3DirectConfig,
-    ep: S3Endpoint,
-    bucket: str,
-    upload: bool,
-    job_ch: std.sync.Channel<S3TransferJob>,
-    err_ch: std.sync.Channel<str>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } {
-    let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
-    defer s3_client_close(move client)
-    loop {
-        let job = job_ch.recv() catch { std.sync.ChannelClosed {} => return }
-        let failed_msg = ""
-        try {
-            if upload {
-                if job.is_marker {
-                    s3_direct_put_marker(mut client, bucket, job.key)?
-                } else {
-                    s3_direct_put_file(mut client, bucket, job.key, job.local)?
-                }
-            } else {
-                s3_direct_get_file(mut client, bucket, job.key, job.local)?
-            }
-        } catch {
-            Invalid { message } => { failed_msg = message },
-            TransferError { message } => { failed_msg = message },
-            std.sys.IoError { kind, path } => { failed_msg = "I/O error $kind ($path)" },
-            S3Fallback {} => { failed_msg = "__FALLBACK__" },
-        }
-        if !failed_msg.is_empty() {
-            let _ = err_ch.try_send(failed_msg)
-            job_ch.close()
-            return
-        }
+priv fn s3_pool_checkout(pool: std.sync.Channel<S3Client>, cfg: S3DirectConfig, ep: S3Endpoint) -> S3Client {
+    match pool.try_recv() {
+        .Ok(client) => move client,
+        .Err(_) => S3Client { cfg: cfg.clone(), ep: ep.clone() },
     }
 }
 
-priv fn s3_run_parallel_jobs(
+priv fn s3_pool_checkin(pool: std.sync.Channel<S3Client>, move client: S3Client) needs { std.sys.Net, S3Https } {
+    match pool.try_send(move client) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => s3_client_close(move item),
+        .Err(std.sync.SendError.Closed { item }) => s3_client_close(move item),
+    }
+}
+
+priv fn s3_run_pooled_jobs(
+    pool: std.sync.Channel<S3Client>,
     cfg: S3DirectConfig,
     ep: S3Endpoint,
     bucket: str,
@@ -2037,10 +2101,10 @@ priv fn s3_run_parallel_jobs(
     move jobs: Vec<S3TransferJob>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { TransferError, S3Fallback } {
     if jobs.is_empty() { return }
-    let workers = if jobs.len() < S3_PARALLEL_WORKERS { jobs.len() } else { S3_PARALLEL_WORKERS }
+    let workers = s3_batch_worker_count(jobs.len())
     if workers <= 1 {
-        let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
-        defer s3_client_close(move client)
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
         let job = jobs[0]
         try {
             if upload {
@@ -2069,7 +2133,32 @@ priv fn s3_run_parallel_jobs(
         let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         let w: u64 = 0
         while w < workers {
-            handles.push(fork { run_worker_batch(cfg, ep, bucket, upload, job_ch, err_ch) })
+            handles.push(fork {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                loop {
+                    let job = job_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    let failed_msg = ""
+                    try {
+                        if upload {
+                            if job.is_marker { s3_direct_put_marker(mut client, bucket, job.key)? }
+                            else { s3_direct_put_file(mut client, bucket, job.key, job.local)? }
+                        } else {
+                            s3_direct_get_file(mut client, bucket, job.key, job.local)?
+                        }
+                    } catch {
+                        Invalid { message } => { failed_msg = message },
+                        TransferError { message } => { failed_msg = message },
+                        std.sys.IoError { kind, path } => { failed_msg = "I/O error $kind ($path)" },
+                        S3Fallback {} => { failed_msg = "__FALLBACK__" },
+                    }
+                    if !failed_msg.is_empty() {
+                        let _ = err_ch.try_send(failed_msg)
+                        job_ch.close()
+                        break
+                    }
+                }
+            })
             w += 1
         }
         for h in move handles { h.join_ok() }
@@ -2080,15 +2169,269 @@ priv fn s3_run_parallel_jobs(
     }
 }
 
-priv fn execute_s3_direct(
+priv struct S3IndexedBatchJob {
+    index: u64,
+    op: S3DaemonOp,
+}
+
+priv struct S3IndexedBatchOut {
+    index: u64,
+    res: S3BatchItemResult,
+    fallback: bool = false,
+}
+
+priv fn s3_run_pooled_batch_ops(
+    pool: std.sync.Channel<S3Client>,
     cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    bucket: str,
+    ops: Vec<S3DaemonOp>,
+) -> Vec<S3BatchItemResult> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, S3Fallback } {
+    let n = ops.len()
+    if n == 0u64 { return [] }
+    // Pre-validate all keys/locals before running workers.
+    let clean_ops: Vec<S3DaemonOp> = Vec.with_capacity(n)
+    for op in ops {
+        let key = s3_daemon_resolve_key(bucket, op.key, op.remote)?
+        if key.is_empty() || key.ends_with("/") {
+            fail Invalid { message: "Include a file name in the S3 key." }
+        }
+        if op.op == "put" || op.op == "get" {
+            let local = local_operand(op.local)?
+            clean_ops.push(S3DaemonOp { op: op.op.clone(), key, local })
+        } else if op.op == "version-of" {
+            clean_ops.push(S3DaemonOp { op: "version-of", key })
+        } else {
+            fail Invalid { message: "Unsupported S3 batch operation: ${op.op}" }
+        }
+    }
+
+    let results: Vec<S3BatchItemResult> = Vec.filled(n, S3BatchItemResult {})
+    let workers = s3_batch_worker_count(n)
+    if workers <= 1u64 {
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
+        let item = clean_ops[0u64]
+        results[0u64] = s3_exec_single_batch_item(mut client, bucket, item)?
+        return results
+    }
+
+    let job_ch = std.sync.Channel.unbounded<S3IndexedBatchJob>()
+    let out_ch = std.sync.Channel.unbounded<S3IndexedBatchOut>()
+    defer job_ch.release()
+    defer out_ch.release()
+    for i in 0u64..n {
+        let _ = job_ch.try_send(S3IndexedBatchJob { index: i, op: clean_ops[i].clone() })
+    }
+    job_ch.close()
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0u64
+        while w < workers {
+            handles.push(fork {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                loop {
+                    let job = job_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    let fb = false
+                    let res = try {
+                        s3_exec_single_batch_item(mut client, bucket, job.op)?
+                    } catch {
+                        S3Fallback {} => { fb = true; S3BatchItemResult {} },
+                    }
+                    let _ = out_ch.try_send(S3IndexedBatchOut { index: job.index, res, fallback: fb })
+                    if fb {
+                        job_ch.close()
+                        break
+                    }
+                }
+            })
+            w += 1u64
+        }
+        for h in move handles { h.join_ok() }
+    }
+    out_ch.close()
+    let had_fallback = false
+    loop {
+        let item = out_ch.recv() catch { std.sync.ChannelClosed {} => break }
+        if item.fallback {
+            had_fallback = true
+        } else if item.index < n {
+            results[item.index] = item.res
+        }
+    }
+    if had_fallback { fail S3Fallback {} }
+    results
+}
+
+priv fn s3_exec_single_batch_item(
+    mut client: S3Client,
+    bucket: str,
+    op: S3DaemonOp,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { S3Fallback } {
+    if op.op == "version-of" {
+        return s3_direct_version_result(mut client, ObjectPath { bucket: bucket.clone(), key: op.key.clone() })?
+    }
+    try {
+        if op.op == "put" {
+            s3_direct_put_file_result(mut client, bucket, op.key, op.local)?
+        } else {
+            s3_direct_get_file_result(mut client, bucket, op.key, op.local)?
+        }
+    } catch {
+        S3Fallback {} => fail S3Fallback {},
+        Invalid { message } => S3BatchItemResult { ok: false, error: message },
+        TransferError { message } => S3BatchItemResult { ok: false, error: message },
+        std.sys.IoError { kind, path } => S3BatchItemResult { ok: false, error: "I/O error $kind ($path)" },
+    }
+}
+
+priv fn s3_batch_steps_to_ops(bucket: str, steps: Vec<BatchStep>) -> Vec<S3DaemonOp> fails { Invalid } {
+    let ops: Vec<S3DaemonOp> = Vec.with_capacity(steps.len())
+    for step in steps {
+        if !step.remote.starts_with("s3://") { fail Invalid { message: "Expected an S3 path." } }
+        let target = object_path(step.remote[5..step.remote.len()])?
+        if target.bucket != bucket { fail Invalid { message: "All batched S3 operations must target the same bucket." } }
+        if target.key.is_empty() || target.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+        match step.op {
+            .Upload { local, recursive } => {
+                if recursive { fail Invalid { message: "Batched S3 uploads do not support recursive folders." } }
+                ops.push(S3DaemonOp { op: "put", key: target.key, local: local.clone() })
+            },
+            .Download { local, recursive } => {
+                if recursive { fail Invalid { message: "Batched S3 downloads do not support recursive folders." } }
+                ops.push(S3DaemonOp { op: "get", key: target.key, local: local.clone() })
+            },
+            .Version => ops.push(S3DaemonOp { op: "version-of", key: target.key }),
+            .Delete => ops.push(S3DaemonOp { op: "remove-file", key: target.key }),
+            .Permissions { .. } => fail Invalid { message: "S3 does not support POSIX permissions." },
+        }
+    }
+    ops
+}
+
+priv fn s3_batch_results_to_response(results: Vec<S3BatchItemResult>, stop_on_error: bool) -> Response {
+    let completed: u64 = 0u64
+    let failures: Vec<StepError> = []
+    let saw_error = false
+    for i in 0u64..results.len() {
+        if results[i].ok {
+            if !stop_on_error || !saw_error {
+                completed += 1u64
+            }
+        } else {
+            saw_error = true
+            failures.push(StepError {
+                index: i,
+                message: if results[i].error.is_empty() { "S3 operation failed." } else { results[i].error.clone() },
+            })
+            if stop_on_error { break }
+        }
+    }
+    Response { completed, failures }
+}
+
+priv fn execute_s3_direct_on_pool(
+    pool: std.sync.Channel<S3Client>,
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
     path: ObjectPath,
     operation: Operation,
 ) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
-        let ep = resolve_s3_endpoint(cfg, path.bucket)?
-        let client = S3Client { cfg: cfg.clone(), ep: ep.clone() }
-        defer s3_client_close(move client)
         let empty_body: [u8; 0] = []
+
+        if operation is .Batch { steps, stop_on_error } {
+            if steps.is_empty() { return Response {} }
+            if steps[0].op is .Delete {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                return s3_direct_batch_delete(mut client, path.bucket, steps, stop_on_error)?
+            }
+            if steps[0].op is .Version {
+                let ops = s3_batch_steps_to_ops(path.bucket, steps)?
+                let results = s3_run_pooled_batch_ops(pool, cfg, ep, path.bucket, ops)?
+                return Response { text: std.json.encode(results), completed: results.len() }
+            }
+            let ops = s3_batch_steps_to_ops(path.bucket, steps)?
+            let results = s3_run_pooled_batch_ops(pool, cfg, ep, path.bucket, ops)?
+            return s3_batch_results_to_response(results, stop_on_error)
+        }
+
+        if operation is .Upload { local, recursive } {
+            let file = local_operand(local)?
+            if recursive {
+                let jobs: Vec<S3TransferJob> = []
+                collect_upload_jobs(file, prefix(path.key), mut jobs)?
+                for j in jobs {
+                    if !j.is_marker {
+                        let st = std.sys.Fs.lstat(j.local)?
+                        if st.kind == .File && st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
+                    }
+                }
+                s3_run_pooled_jobs(pool, cfg, ep, path.bucket, true, move jobs)?
+                return Response {}
+            }
+            if path.key.is_empty() || path.key.ends_with("/") {
+                fail Invalid { message: "Include a file name in the S3 key." }
+            }
+            let client = s3_pool_checkout(pool, cfg, ep)
+            defer s3_pool_checkin(pool, move client)
+            s3_direct_put_file(mut client, path.bucket, path.key, file)?
+            return Response {}
+        }
+
+        if operation is .Download { local, recursive } {
+            let file = local_operand(local)?
+            if recursive {
+                let base = prefix(path.key)
+                let objects = {
+                    let client = s3_pool_checkout(pool, cfg, ep)
+                    defer s3_pool_checkin(pool, move client)
+                    s3_direct_list(mut client, path.bucket, base, true, 0)?
+                }
+                if objects.files.is_empty() {
+                    fail TransferError { message: "No objects found under this prefix." }
+                }
+                let names: Vec<str> = []
+                let jobs: Vec<S3TransferJob> = []
+                for row in objects.files {
+                    if row.len() < 2 || row.len() > 4 { fail Invalid { message: "Invalid S3 object entry." } }
+                    let rel = relative_key(row[0], base)?
+                    names.push(rel.clone())
+                    if !rel.is_empty() && !rel.ends_with("/") {
+                        jobs.push(S3TransferJob { local: child_path(file, rel), key: row[0].clone(), is_marker: false })
+                    }
+                }
+                std.sys.Fs.create_dir(file)?
+                for name in names {
+                    if name.is_empty() { continue }
+                    let dest = child_path(file, name)
+                    if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
+                    std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
+                    if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
+                }
+                let seen: std.Set<str> = std.Set.new()
+                for name in names {
+                    if name.is_empty() || name.ends_with("/") { continue }
+                    let k = if std.os.macos() { fold_case(name) } else { name.clone() }
+                    if seen.contains(k) { fail TransferError { message: "Conflicting local path: $name" } }
+                    let _ = seen.insert(k)
+                }
+                s3_run_pooled_jobs(pool, cfg, ep, path.bucket, false, move jobs)?
+                return Response {}
+            }
+            if path.key.is_empty() || path.key.ends_with("/") {
+                fail Invalid { message: "Include a file name in the S3 key." }
+            }
+            let client = s3_pool_checkout(pool, cfg, ep)
+            defer s3_pool_checkin(pool, move client)
+            s3_direct_get_file(mut client, path.bucket, path.key, file)?
+            return Response {}
+        }
+
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
 
         match operation {
             .List | .Browse => {
@@ -2111,7 +2454,6 @@ priv fn execute_s3_direct(
                 let resp = s3_do_request(mut client, "GET", path.bucket, path.key, [], hdrs, "", 0, empty_body, dest)?
                 s3_check_status(resp, true)?
             },
-            .Batch { steps, stop_on_error } => return s3_direct_batch_delete(mut client, path.bucket, steps, stop_on_error)?,
             .MakeDirectory => {
                 if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
                 s3_direct_put_marker(mut client, path.bucket, prefix(path.key))?
@@ -2161,67 +2503,18 @@ priv fn execute_s3_direct(
                     }
                 }
             },
-            .Upload { local, recursive } => {
-                let file = local_operand(local)?
-                if recursive {
-                    let jobs: Vec<S3TransferJob> = []
-                    collect_upload_jobs(file, prefix(path.key), mut jobs)?
-                    // Pre-check that no single file exceeds the 5 GiB single-PUT limit before starting parallel uploads.
-                    for j in jobs {
-                        if !j.is_marker {
-                            let st = std.sys.Fs.lstat(j.local)?
-                            if st.kind == .File && st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
-                        }
-                    }
-                    s3_run_parallel_jobs(cfg, ep, path.bucket, true, move jobs)?
-                } else {
-                    if path.key.is_empty() || path.key.ends_with("/") {
-                        fail Invalid { message: "Include a file name in the S3 key." }
-                    }
-                    s3_direct_put_file(mut client, path.bucket, path.key, file)?
-                }
-            },
-            .Download { local, recursive } => {
-                let file = local_operand(local)?
-                if recursive {
-                    let base = prefix(path.key)
-                    let objects = s3_direct_list(mut client, path.bucket, base, true, 0)?
-                    if objects.files.is_empty() {
-                        fail TransferError { message: "No objects found under this prefix." }
-                    }
-                    let names: Vec<str> = []
-                    let jobs: Vec<S3TransferJob> = []
-                    for row in objects.files {
-                        if row.len() < 2 || row.len() > 4 { fail Invalid { message: "Invalid S3 object entry." } }
-                        let rel = relative_key(row[0], base)?
-                        names.push(rel.clone())
-                        if !rel.is_empty() && !rel.ends_with("/") {
-                            jobs.push(S3TransferJob { local: child_path(file, rel), key: row[0].clone(), is_marker: false })
-                        }
-                    }
-                    std.sys.Fs.create_dir(file)?
-                    for name in names {
-                        if name.is_empty() { continue }
-                        let dest = child_path(file, name)
-                        if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
-                        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
-                        if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
-                    }
-                    let seen: std.Set<str> = std.Set.new()
-                    for name in names {
-                        if name.is_empty() || name.ends_with("/") { continue }
-                        let k = if std.os.macos() { fold_case(name) } else { name.clone() }
-                        if seen.contains(k) { fail TransferError { message: "Conflicting local path: $name" } }
-                        let _ = seen.insert(k)
-                    }
-                    s3_run_parallel_jobs(cfg, ep, path.bucket, false, move jobs)?
-                } else {
-                    if path.key.is_empty() || path.key.ends_with("/") {
-                        fail Invalid { message: "Include a file name in the S3 key." }
-                    }
-                    s3_direct_get_file(mut client, path.bucket, path.key, file)?
-                }
-            },
+            .Upload { .. } | .Download { .. } | .Batch { .. } => (),
         }
         Response {}
+}
+
+priv fn execute_s3_direct(
+    cfg: S3DirectConfig,
+    path: ObjectPath,
+    operation: Operation,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let ep = resolve_s3_endpoint(cfg, path.bucket)?
+    let pool = std.sync.Channel.new<S3Client>(S3_PARALLEL_WORKERS)
+    defer std.sync.Channel.close_drain(move pool) { move c => s3_client_close(move c) }
+    execute_s3_direct_on_pool(pool, cfg, ep, path, operation)?
 }

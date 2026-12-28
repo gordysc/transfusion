@@ -181,7 +181,10 @@ test "O(1) check_destination eligibility and error classification" {
     // Batch version-of CLI parsing and SFTP batch section splitting
     let batch_ver = parse(["version-of", "sftp://box/dir/a", "sftp://box/dir/b"])?
     assert batch_ver.operation is .Batch { .. }
-    assert (try parse(["version-of", "s3://bucket/a", "s3://bucket/b"])).is_err()
+    let s3_batch_ver = parse(["version-of", "s3://bucket/a", "s3://bucket/b"])?
+    assert s3_batch_ver.operation is .Batch { .. }
+    assert (try parse(["version-of", "ftp://box/a", "ftp://box/b"])).is_err()
+    assert (try parse(["version-of", "s3://bucket/a", "sftp://box/b"])).is_err()
     let sections = parse_sftp_batch_sections(
         "sftp> -ls -lan \"/dir/a\"\n-rw-r--r-- 1 1000 1000 5 Jan 2 08:30 /dir/a\nsftp> -ls -lan \"/dir/missing\"\nsftp> -ls -lan \"/dir/sub\"\ndrwxr-xr-x 2 1000 1000 0 Jan 2 08:30 /dir/sub/.\n"
     )

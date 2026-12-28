@@ -101,8 +101,8 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]
     let count = args.len() - i - 1
-    if count == 1 && !recursive && verb == "sftp-batch" {
-        return Request { drive_auth: "sftp-batch", remote: args[i + 1].clone(), operation: .List, options, s3 }
+    if count == 1 && !recursive && (verb == "sftp-batch" || verb == "s3-batch") {
+        return Request { drive_auth: verb.clone(), remote: args[i + 1].clone(), operation: .List, options, s3 }
     }
     if count == 1 && !recursive && (verb == "signin" || verb == "signout") {
         return Request { drive_auth: verb.clone(), remote: args[i+1].clone(), operation: .List, options, s3 }
@@ -126,13 +126,17 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
         return Request { remote: first.clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
     }
     if count >= 2 && verb == "version-of" {
+        let first = args[i + 1]
+        let scheme = if first.starts_with("sftp://") { "sftp://" }
+            else if first.starts_with("s3://") { "s3://" }
+            else { fail Invalid { message: "Batch version-of requires sftp:// or s3:// paths." } }
         let steps: Vec<BatchStep> = []
         for k in 0..count {
             let target = args[i + 1 + k].clone()
-            if !target.starts_with("sftp://") { fail Invalid { message: "Batch version-of requires sftp:// paths." } }
+            if !target.starts_with(scheme) { fail Invalid { message: "Batch version-of requires matching sftp:// or s3:// paths." } }
             steps.push(BatchStep { remote: target, op: .Version })
         }
-        return Request { remote: args[i + 1].clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
+        return Request { remote: first.clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
     }
     if count == 4 && verb == "read-range" {
         return Request { remote: args[i+1].clone(), operation: .Range { local: args[i+2].clone(), span: args[i+3].clone(), etag: args[i+4].clone() }, options, s3 }
@@ -156,19 +160,22 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     }
     if count >= 2 && count % 2 == 0 && (verb == "put-batch" || verb == "get-batch") {
         let upload = verb == "put-batch"
+        let first_remote = args[if upload { i + 2 } else { i + 1 }].clone()
+        let scheme = if first_remote.starts_with("sftp://") { "sftp://" }
+            else if first_remote.starts_with("s3://") { "s3://" }
+            else { fail Invalid { message: "Batch transfers require sftp:// or s3:// paths." } }
         let steps: Vec<BatchStep> = []
         let k: u64 = 0
         while k < count {
             let local = args[if upload { i + 1 + k } else { i + 2 + k }].clone()
             let remote = args[if upload { i + 2 + k } else { i + 1 + k }].clone()
-            if !remote.starts_with("sftp://") {
-                fail Invalid { message: "Batch transfers require sftp:// paths." }
+            if !remote.starts_with(scheme) {
+                fail Invalid { message: "Batch transfers require matching sftp:// or s3:// paths." }
             }
             let op: BatchOp = if upload { .Upload { local, recursive } } else { .Download { local, recursive } }
             steps.push(BatchStep { remote, op })
             k += 2
         }
-        let first_remote = steps[0].remote.clone()
         return Request { remote: first_remote, operation: .Batch { steps, stop_on_error: true }, options, s3 }
     }
     if count == 2 && verb == "clone-file" {
@@ -202,6 +209,13 @@ pub fn main() -> u8 {
                 let _ = shutdown_sftp_daemon(args[1])
                 return 0
             }
+            if args.len() == 1 && args[0] == "--s3-daemon" {
+                return run_s3_daemon()
+            }
+            if args.len() == 2 && args[0] == "s3-close" {
+                let _ = shutdown_s3_daemon(args[1])
+                return 0
+            }
             if args.is_empty() || (args.len() == 1 && (args[0] == "--docker" || args[0] == "--rustfs")) {
                 if std.os.macos() {
                     let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
@@ -227,6 +241,7 @@ pub fn main() -> u8 {
             request.s3.rcd_idle_secs = rcd_idle_seconds()
             request.s3.rclone_extra_env = cloud_has_extra_rclone_env()
             request.s3.env = s3_env_snapshot()
+            request.s3.no_daemon = (std.sys.Env.var("TF_S3_NO_DAEMON") ?? "") == "1"
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
             let is_classic = classic_scheme(request.remote.split("://")[0])
             request.ca_file = std.sys.Env.var("TRANSFUSION_CA_FILE") ?? ""
@@ -244,6 +259,8 @@ pub fn main() -> u8 {
                                 request.options.prompt_env.push("TF_SAVED_SERVER=$account")
                             }
                         }
+                    } else if request.remote.starts_with("s3://") {
+                        request.s3.socket = socket
                     } else if is_classic {
                         request.options.socket = socket
                     }
@@ -261,6 +278,7 @@ pub fn main() -> u8 {
                 }
             }
             let machine_output = request.drive_auth == "sftp-batch" ||
+                request.drive_auth == "s3-batch" ||
                 request.operation is .Browse ||
                 request.operation is .BrowseTree ||
                 request.operation is .Version ||
@@ -291,6 +309,36 @@ pub fn main() -> u8 {
                 let failed = false
                 for err in results {
                     if !err.is_empty() { failed = true }
+                }
+                return if failed { 1 } else { 0 }
+            }
+            if request.drive_auth == "s3-batch" {
+                if !request.remote.starts_with("s3://") {
+                    fail Invalid { message: "s3-batch requires an s3:// target." }
+                }
+                if request.options.password || !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() {
+                    fail Invalid { message: "SSH options cannot be used with S3." }
+                }
+                let target = object_path(request.remote[5u64..request.remote.len()])?
+                let resolved = resolve_s3(request.s3)?
+                let raw = std.sys.Stdio.read_all_bytes(16_777_216u64)?
+                let body = raw.to_str() catch {
+                    std.Malformed { .. } => fail Invalid { message: "Invalid UTF-8 in S3 batch input." },
+                }
+                let ops: Vec<S3DaemonOp> = []
+                for line in body.lines() {
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() { continue }
+                    let op = std.json.decode<S3DaemonOp>(trimmed) catch {
+                        std.json.Bad { .. } => fail Invalid { message: "Invalid JSON line in S3 batch input." },
+                    }
+                    ops.push(move op)
+                }
+                let results = s3_execute_batch_items(resolved, target.bucket, ops)?
+                std.sys.Stdio.write_out(std.json.encode(results))?
+                let failed = false
+                for item in results {
+                    if !item.ok { failed = true }
                 }
                 return if failed { 1 } else { 0 }
             }
@@ -358,10 +406,12 @@ test "bad command lines" {
     assert (try parse(["unknown", "sftp://box"])).is_err()
     assert (try parse(["set-mode", "sftp://box/a", "640", "sftp://box/b"])).is_err()
     assert (try parse(["remove-file", "sftp://box/a", "s3://bucket/b"])).is_err()
-    assert (try parse(["put-batch", "local", "s3://bucket/b"])).is_err()
+    assert (try parse(["put-batch", "local", "ftp://box/b"])).is_err()
+    assert (try parse(["put-batch", "a", "s3://bucket/a", "b", "sftp://box/b"])).is_err()
+    assert (try parse(["version-of", "s3://bucket/a", "sftp://box/b"])).is_err()
 }
 
-test "parse multi-op SFTP batch commands" {
+test "parse multi-op SFTP and S3 batch commands" {
     let modes = parse(["set-mode", "sftp://box/a", "640", "sftp://box/b", "755"])?
     assert modes.operation is .Batch { .. }
     let rms = parse(["remove-file", "sftp://box/a", "sftp://box/b"])?
@@ -370,4 +420,12 @@ test "parse multi-op SFTP batch commands" {
     assert puts.operation is .Batch { .. }
     let gets = parse(["get-batch", "sftp://box/a", "a", "sftp://box/b", "b"])?
     assert gets.operation is .Batch { .. }
+    let s3_puts = parse(["put-batch", "a", "s3://bucket/a", "b", "s3://bucket/b"])?
+    assert s3_puts.operation is .Batch { .. }
+    let s3_gets = parse(["get-batch", "s3://bucket/a", "a", "s3://bucket/b", "b"])?
+    assert s3_gets.operation is .Batch { .. }
+    let s3_vers = parse(["version-of", "s3://bucket/a", "s3://bucket/b"])?
+    assert s3_vers.operation is .Batch { .. }
+    let s3_batch = parse(["s3-batch", "s3://bucket/"])?
+    assert s3_batch.drive_auth == "s3-batch" && s3_batch.remote == "s3://bucket/"
 }

@@ -12,6 +12,9 @@ priv struct S3Options {
     aws_region: str = "",
     endpoint_url: str = "",
     rustfs: bool = false,
+    socket: str = "",
+    no_daemon: bool = false,
+    daemon_idle_secs: u64 = 300u64,
     env: S3Env = S3Env {},
 }
 
@@ -519,16 +522,76 @@ priv fn s3_batch_delete(opts: S3Options, bucket: str, steps: Vec<BatchStep>, sto
     Response { completed, failures }
 }
 
-priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, S3Https, std.tasks.Tasks } {
+priv fn s3_cli_batch_other(
+    opts: S3Options,
+    bucket: str,
+    steps: Vec<BatchStep>,
+    stop_on_error: bool,
+) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid } {
+    if steps.is_empty() { return Response {} }
+    let ops = s3_batch_steps_to_ops(bucket, steps)?
+    if steps[0].op is .Version {
+        let out: Vec<S3BatchItemResult> = Vec.with_capacity(ops.len())
+        for item in ops {
+            let res = try {
+                let raw = s3_version_check(opts, ObjectPath { bucket: bucket.clone(), key: item.key.clone() })?
+                let v = std.json.decode<FileVersion>(raw) catch {
+                    std.json.Bad { .. } => fail TransferError { message: "Invalid S3 version response from AWS CLI." },
+                }
+                S3BatchItemResult { ok: true, etag: v.etag, size: v.size }
+            } catch {
+                Invalid { message } => S3BatchItemResult { ok: false, error: message },
+                TransferError { message } => S3BatchItemResult { ok: false, error: message },
+            }
+            out.push(move res)
+        }
+        return Response { text: std.json.encode(out), completed: out.len() }
+    }
+    let completed: u64 = 0u64
+    let failures: Vec<StepError> = []
+    for i in 0u64..ops.len() {
+        let item = ops[i]
+        let uri = "s3://$bucket/${item.key}"
+        let err_msg = ""
+        try {
+            let local = local_operand(item.local)?
+            let args: Vec<str> = if item.op == "put" {
+                ["s3", "cp", local, uri, "--no-follow-symlinks", "--only-show-errors"]
+            } else {
+                ["s3", "cp", uri, local, "--only-show-errors"]
+            }
+            let _ = aws(opts, move args)?
+        } catch {
+            Invalid { message } => { err_msg = message },
+            TransferError { message } => { err_msg = message },
+        }
+        if err_msg.is_empty() {
+            completed += 1u64
+        } else {
+            failures.push(StepError { index: i, message: err_msg })
+            if stop_on_error { break }
+        }
+    }
+    Response { completed, failures }
+}
+
+priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, S3Https, std.tasks.Tasks } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let path = object_path(address)?
         if resolve_s3_direct(opts)? is .Some(cfg) {
             let fallback = false
-            let resp = try { execute_s3_direct(cfg, path, operation)? } catch {
-                S3Fallback {} => { fallback = true; Response {} },
+            let daemon_resp = try { s3_daemon_execute(opts, cfg, path, operation)? } catch {
+                S3Fallback {} => { fallback = true; .None },
                 _ => ?,
             }
-            if !fallback { return resp }
+            if daemon_resp is .Some(resp) { return resp }
+            if !fallback {
+                let resp = try { execute_s3_direct(cfg, path, operation)? } catch {
+                    S3Fallback {} => { fallback = true; Response {} },
+                    _ => ?,
+                }
+                if !fallback { return resp }
+            }
         }
         let uri = "s3://${path.bucket}/${path.key}"
         match operation {
@@ -558,7 +621,12 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs,
             .Range { local, span, etag } => {
                 let _ = aws(opts, ["s3api", "get-object", "--bucket=${path.bucket}", "--key=${path.key}", "--range=bytes=$span", "--if-match=$etag", local_operand(local)?])?
             },
-            .Batch { steps, stop_on_error } => return s3_batch_delete(opts, path.bucket, steps, stop_on_error)?,
+            .Batch { steps, stop_on_error } => {
+                if !steps.is_empty() && !(steps[0].op is .Delete) {
+                    return s3_cli_batch_other(opts, path.bucket, steps, stop_on_error)?
+                }
+                return s3_batch_delete(opts, path.bucket, steps, stop_on_error)?
+            },
             .RemoveEmpty => {
                 if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
                 let objects = list_objects_limited(opts, path, false, 2)?

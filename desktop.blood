@@ -363,6 +363,9 @@ priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> R
         s3.rcd_idle_secs = s.rcd_idle_secs
         s3.rclone_extra_env = s.rclone_extra_env
         s3.env = s.s3_env.clone()
+        if !s.session_dir.is_empty() && remote.starts_with("s3://") {
+            s3.socket = "${s.session_dir}/s3"
+        }
         return Request { remote: remote.clone(), operation, options: SftpOptions {}, s3 }
     }
     if !s.scheme.is_empty() {
@@ -965,6 +968,8 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                                 let stripped = if label.starts_with(prefix) { label[prefix.len()..label.len()].clone() } else { label.clone() }
                                 let acct = stripped.split("/")[0].clone()
                                 if drive_valid_account(acct) { rcd_shutdown(drive_directory(s.home, s.aws_options.provider, acct)) }
+                            } else {
+                                close_s3_sessions_in_dir(s.session_dir)
                             }
                         }
                         act(mut s, event)?

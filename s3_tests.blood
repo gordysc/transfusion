@@ -581,3 +581,162 @@ test "Direct S3 DeleteObjects MD5 Content-MD5, XML builder and response parser" 
     assert (try parse_delete_objects_xml("<!DOCTYPE x><DeleteResult/>")).is_err()
     assert (try parse_delete_objects_xml("<Error><Code>AccessDenied</Code></Error>")).is_err()
 }
+
+test "S3 daemon socket scoping, credential expiry, config flags and op conversion" {
+    provide { std.sys.Host } {
+        let base_opts = S3Options {
+            provider: "r2",
+            account: "0123456789abcdef0123456789abcdef",
+            profile: "work",
+            aws_region: "auto",
+            endpoint_url: "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+        }
+        let base_cfg = S3DirectConfig {
+            access_key: "AK1",
+            secret_key: "SK1",
+            session_token: "TOK1",
+            aws_region: "auto",
+            endpoint_url: "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+            ca_bundle: "/tmp/ca.pem",
+        }
+        let sock_a = s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, base_cfg, "bucket-a")
+        assert sock_a.starts_with("/tmp/tf-abc123/s3-") && sock_a.ends_with(".sock")
+        assert sock_a.len() < 100
+        assert sock_a == s3_daemon_socket_path("/tmp/tf-abc123/other", base_opts, base_cfg, "bucket-a")
+        // Different bucket, profile, account, region, endpoint, credential, or CA bundle must produce distinct sockets.
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, base_cfg, "bucket-b")
+        let diff_profile = base_opts.clone()
+        diff_profile.profile = "personal"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", diff_profile, base_cfg, "bucket-a")
+        let diff_account = base_opts.clone()
+        diff_account.account = "fedcba9876543210fedcba9876543210"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", diff_account, base_cfg, "bucket-a")
+        let diff_tok = base_cfg.clone()
+        diff_tok.session_token = "TOK2"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, diff_tok, "bucket-a")
+        let diff_key = base_cfg.clone()
+        diff_key.access_key = "AK2"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, diff_key, "bucket-a")
+        let diff_region = base_cfg.clone()
+        diff_region.aws_region = "us-east-1"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, diff_region, "bucket-a")
+        let diff_ep = base_cfg.clone()
+        diff_ep.endpoint_url = "https://other.example.org"
+        assert sock_a != s3_daemon_socket_path("/tmp/tf-abc123/base", base_opts, diff_ep, "bucket-a")
+        // Overly long socket directory is safely rejected.
+        assert s3_daemon_socket_path("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x", base_opts, base_cfg, "bucket-a").is_empty()
+
+        // Daemon disable & idle configuration
+        assert !s3_daemon_disabled(S3Options {})
+        assert s3_daemon_disabled(S3Options { no_daemon: true })
+        assert s3_daemon_disabled(S3Options { env: S3Env { no_daemon: "1" } })
+        assert s3_daemon_idle_seconds(S3Options {}) == 300u64
+        assert s3_daemon_idle_seconds(S3Options { env: S3Env { idle_secs: "5" } }) == 5u64
+        assert s3_daemon_idle_seconds(S3Options { env: S3Env { idle_secs: "bad" } }) == 300u64
+
+        // Session token expiry enforcement
+        let expired_ns = parse_s3_expiration_ns("2020-01-01T00:00:00Z")
+        assert expired_ns > 0 && s3_creds_expired(expired_ns)
+        let future_ns = parse_s3_expiration_ns("2099-01-01T00:00:00Z")
+        assert future_ns > 0 && !s3_creds_expired(future_ns)
+        assert !s3_creds_expired(0)
+
+        let expired_env = S3Env {
+            access_key: "AK_TMP",
+            secret_key: "SK_TMP",
+            session_token: "TOK_EXP",
+            session_expiration: "2020-01-01T00:00:00Z",
+            aws_region: "us-east-1",
+            endpoint_url: "https://storage.example.org",
+        }
+        assert resolve_s3_direct(S3Options { env: expired_env })?.is_none()
+        let valid_env = S3Env {
+            access_key: "AK_TMP",
+            secret_key: "SK_TMP",
+            session_token: "TOK_OK",
+            session_expiration: "2099-01-01T00:00:00Z",
+            aws_region: "us-east-1",
+            endpoint_url: "https://storage.example.org",
+        }
+        let .Some(valid_cfg) = resolve_s3_direct(S3Options { env: valid_env })? else { assert false; return }
+        assert valid_cfg.expires_at_ns == future_ns
+
+        // Operation <-> DaemonOp round-trip coverage
+        let p = ObjectPath { bucket: "demo", key: "dir/file.txt" }
+        let ops: Vec<Operation> = [
+            .Browse,
+            .BrowseTree,
+            .List,
+            .Version,
+            .MakeDirectory,
+            .RemoveEmpty,
+            .Upload { local: "/tmp/a", recursive: false },
+            .Download { local: "/tmp/b", recursive: false },
+            .Range { local: "/tmp/r", span: "0-9", etag: "\"e1\"" },
+            .Manage { kind: .Delete, value: "" },
+            .Manage { kind: .Duplicate, value: "s3://demo/dir/copy.txt" },
+            .Manage { kind: .Move, value: "s3://demo/dir/moved.txt" },
+            .Manage { kind: .Rename, value: "s3://demo/dir/renamed.txt" },
+        ]
+        for op in ops {
+            let dop = s3_operation_to_daemon_op(p, op)?
+            let round = s3_daemon_op_to_operation("demo", dop)?
+            let _ = round
+        }
+
+        // Batch step validation & result attribution
+        let steps: Vec<BatchStep> = [
+            BatchStep { remote: "s3://demo/a.txt", op: .Upload { local: "/tmp/a", recursive: false } },
+            BatchStep { remote: "s3://demo/b.txt", op: .Upload { local: "/tmp/b", recursive: false } },
+        ]
+        let bops = s3_batch_steps_to_ops("demo", steps)?
+        assert bops.len() == 2 && bops[0].op == "put" && bops[0].key == "a.txt"
+        assert (try s3_batch_steps_to_ops("demo", [BatchStep { remote: "s3://other/a.txt", op: .Version }])).is_err()
+        assert (try s3_batch_steps_to_ops("demo", [BatchStep { remote: "s3://demo/dir/", op: .Version }])).is_err()
+        assert (try s3_batch_steps_to_ops("demo", [BatchStep { remote: "s3://demo/a.txt", op: .Upload { local: "/tmp/a", recursive: true } }])).is_err()
+
+        let mixed: Vec<S3BatchItemResult> = [
+            S3BatchItemResult { ok: true, etag: "\"e0\"", size: 10 },
+            S3BatchItemResult { ok: false, error: "denied" },
+            S3BatchItemResult { ok: true, etag: "\"e2\"", size: 20 },
+        ]
+        let resp_all = s3_batch_results_to_response(mixed, false)
+        assert resp_all.completed == 2 && resp_all.failures.len() == 1 && resp_all.failures[0].index == 1
+        let resp_stop = s3_batch_results_to_response(mixed, true)
+        assert resp_stop.completed == 1 && resp_stop.failures.len() == 1 && resp_stop.failures[0].index == 1
+    }
+}
+
+test "Desktop S3 multi-file transfers batch non-conflicting files and attach session socket" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-s3-batch-ui")?
+        defer tmp.close_quiet()
+        std.sys.Fs.write_atomic("${tmp.path()}/a.txt", "one")?
+        std.sys.Fs.write_atomic("${tmp.path()}/b.txt", "two")?
+        std.sys.Fs.write_atomic("${tmp.path()}/exists.txt", "three")?
+        let s = Desktop {
+            use_s3: true,
+            shortcut: true,
+            rustfs: "http://127.0.0.1:9000",
+            session_dir: tmp.path().clone(),
+            local: Pane {
+                path: tmp.path().clone(),
+                items: [
+                    Entry { name: "a.txt", folder: false, size: "3" },
+                    Entry { name: "b.txt", folder: false, size: "3" },
+                    Entry { name: "exists.txt", folder: false, size: "5" },
+                ],
+                selected: [0, 1, 2],
+            },
+            remote: Pane {
+                path: "s3://transfusion/sub",
+                items: [Entry { name: "exists.txt", folder: false, size: "5" }],
+            },
+        }
+        begin_batch(mut s, true)?
+        let .Some(req) = s.pending else { assert false; return }
+        assert req.s3.socket == "${tmp.path()}/s3"
+        assert req.operation is .Batch { steps, stop_on_error } && stop_on_error && steps.len() == 2
+        // First 2 non-conflicting files are batched together; existing file waits for confirmation prompt.
+    }
+}
