@@ -46,6 +46,10 @@ priv fn literal(path: str) -> str fails { Invalid } {
 
 priv struct SftpFile { parent: str, leaf: str }
 
+priv fn has_sftp_glob(path: str) -> bool {
+    path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
+}
+
 priv fn split_sftp_file(path: str) -> SftpFile fails { Invalid } {
     if path.is_empty() || path == "/" || path == "." || path.ends_with("/") {
         fail Invalid { message: "Choose a file." }
@@ -83,7 +87,8 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
         .Browse => "cd $remote\n@ls -lan",
         .Version => {
             let target = split_sftp_file(path)?
-            "cd ${literal(target.parent)?}\n@ls -lan"
+            if has_sftp_glob(path) { "cd ${literal(target.parent)?}\n@ls -lan" }
+            else { "ls -lan $remote" }
         },
         .Range { .. } => fail Invalid { message: "Range reads require S3" },
         .RemoveEmpty => {
@@ -191,6 +196,9 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
         if operation is .Browse {
             Response { items: listing(result.stdout)? }
         } else if operation is .Version {
+            if !has_sftp_glob(server.path) {
+                return Response { text: std.json.encode(sftp_version(result.stdout)?) }
+            }
             let target = split_sftp_file(server.path)?
             for item in listing(result.stdout)? {
                 if item.name == target.leaf {
@@ -239,8 +247,8 @@ test "batch operands are literal single-line paths" {
     assert (try literal("bad\rpath")).is_err()
 }
 
-test "sftp version batch splits parent and leaf and listing captures version metadata" {
-    assert batch(.Version, "/dir/two words.bin")? == "@cd \"/dir\"\n@ls -lan\n"
+test "sftp version batch uses single-file ls for plain paths and parent fallback for globs" {
+    assert batch(.Version, "/dir/two words.bin")? == "@ls -lan \"/dir/two words.bin\"\n"
     assert batch(.Version, "./file[1]*?")? == "@cd \".\"\n@ls -lan\n"
     assert (try batch(.Version, "/")).is_err()
     assert (try batch(.Version, ".")).is_err()
@@ -249,8 +257,44 @@ test "sftp version batch splits parent and leaf and listing captures version met
     assert files[0].folder && files[0].version.is_empty()
     assert files[1].name == "movie.mkv" && files[1].size == "21474836480"
     assert files[1].version == "sftp:21474836480:644:Jan-2-08:30"
+    let single = sftp_version("-rw-r--r--    1 1000 1000 21474836480 Jan  2 08:30 /dir/movie.mkv\n")?
+    assert single.etag == files[1].version && single.size == 21474836480
+    assert (try sftp_version("drwxr-xr-x 2 1000 1000 0 Feb 20 2026 /dir/.\n")).is_err()
+    assert (try sftp_version("lrwxr-xr-x 1 1000 1000 5 Feb 20 2026 /dir/link\n")).is_err()
+    assert (try sftp_version("")).is_err()
     let move_req = parse(["move-file", "sftp://box/a", "sftp://box/b"])?
     assert batch(move_req.operation, "/a")? == "@rename \"/a\" \"/b\"\n"
+}
+
+priv fn sftp_version(text: str) -> FileVersion fails { TransferError } {
+    let matched = false
+    let size_str = ""
+    let mode = ""
+    let c5 = ""
+    let c6 = ""
+    let c7 = ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if !line.starts_with("-") || matched { fail TransferError { message: "Not a regular file" } }
+        let i: u64 = 0
+        for col in 0..8 {
+            while i < line.len() && line.byte(i) == 32 { i += 1 }
+            let start = i
+            while i < line.len() && line.byte(i) != 32 { i += 1 }
+            if i == line.len() { fail TransferError { message: "Unexpected SFTP listing format" } }
+            if col == 4 { size_str = line[start..i].clone() }
+            else if col == 5 { c5 = line[start..i].clone() }
+            else if col == 6 { c6 = line[start..i].clone() }
+            else if col == 7 { c7 = line[start..i].clone() }
+        }
+        mode = mode_digits(line)
+        matched = true
+    }
+    if !matched { fail TransferError { message: "Not a regular file" } }
+    let size = std.num.parse_u64(size_str) catch {
+        _ => fail TransferError { message: "Unexpected SFTP file size" },
+    }
+    FileVersion { etag: "sftp:$size_str:$mode:$c5-$c6-$c7", size }
 }
 
 // OpenSSH formats numeric long listings locally. Keep links for destination conflict checks.

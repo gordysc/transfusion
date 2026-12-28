@@ -77,6 +77,118 @@ func digest(_ url: URL) throws -> String {
     try Data(hasher(url).finalize()).base64EncodedString()
 }
 
+func md5ETag(_ url: URL) throws -> String {
+    let f = try FileHandle(forReadingFrom: url)
+    defer { try? f.close() }
+    var hash = Insecure.MD5()
+    while true {
+        let done = try autoreleasepool { () -> Bool in
+            guard let data = try f.read(upToCount: chunk), !data.isEmpty else { return true }
+            hash.update(data: data)
+            return false
+        }
+        if done { break }
+    }
+    let hex = hash.finalize().map { String(format: "%02x", $0) }.joined()
+    return "\"\(hex)\""
+}
+
+func isSinglePartETag(_ etag: String) -> Bool {
+    guard etag.count == 34, etag.first == "\"", etag.last == "\"" else { return false }
+    return etag.dropFirst().dropLast().allSatisfy(\.isHexDigit)
+}
+
+struct StampDate {
+    let date: Date
+    let tolerance: TimeInterval
+}
+
+func itemDate(_ item: Item, place: Place) -> StampDate? {
+    if place.local {
+        if let m = item.modified { return StampDate(date: m, tolerance: 1) }
+        if let m = (try? fm.attributesOfItem(atPath: place.path)[.modificationDate]) as? Date {
+            return StampDate(date: m, tolerance: 1)
+        }
+        return nil
+    }
+    guard let token = item.versionToken else { return nil }
+    if token.hasPrefix("sftp:") || token.hasPrefix("ftp:") {
+        let raw: String
+        if token.hasPrefix("sftp:") {
+            let p4 = token.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+            if p4.count == 4, p4[2].isEmpty || (p4[2].count == 3 && p4[2].allSatisfy(\.isNumber)) {
+                raw = String(p4[3])
+            } else {
+                let p3 = token.split(separator: ":", maxSplits: 2)
+                guard p3.count == 3 else { return nil }
+                raw = String(p3[2])
+            }
+        } else {
+            let p3 = token.split(separator: ":", maxSplits: 2)
+            guard p3.count == 3 else { return nil }
+            raw = String(p3[2])
+        }
+        if raw.count >= 14, raw.prefix(14).allSatisfy(\.isNumber) {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone(secondsFromGMT: 0)
+            f.dateFormat = "yyyyMMddHHmmss"
+            if let d = f.date(from: String(raw.prefix(14))) { return StampDate(date: d, tolerance: 2) }
+        }
+        let tokens = raw.split(whereSeparator: { $0 == " " || $0 == "-" })
+        if tokens.count == 3 {
+            let joined = tokens.joined(separator: " ")
+            let now = Date()
+            let year = Calendar(identifier: .gregorian).component(.year, from: now)
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone.current
+            if tokens[2].contains(":") {
+                f.dateFormat = "yyyy MMM d HH:mm"
+                if var d = f.date(from: "\(year) \(joined)") {
+                    if d.timeIntervalSince(now) > 48 * 3600 {
+                        d = f.date(from: "\(year - 1) \(joined)") ?? d
+                    }
+                    return StampDate(date: d, tolerance: 60)
+                }
+            } else {
+                f.dateFormat = "MMM d yyyy"
+                if let d = f.date(from: joined) { return StampDate(date: d, tolerance: 86400) }
+            }
+        }
+        return nil
+    }
+    if token.hasPrefix("cloud:") || token.hasPrefix("drive:") {
+        let parts = token.split(separator: ":", maxSplits: 2)
+        guard parts.count == 3 else { return nil }
+        let rest = String(parts[2])
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: rest) { return StampDate(date: d, tolerance: 2) }
+        iso.formatOptions = [.withInternetDateTime]
+        if let d = iso.date(from: rest) { return StampDate(date: d, tolerance: 2) }
+        if let z = rest.firstIndex(of: "Z") {
+            let prefix = String(rest[...z])
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = iso.date(from: prefix) { return StampDate(date: d, tolerance: 2) }
+            iso.formatOptions = [.withInternetDateTime]
+            if let d = iso.date(from: prefix) { return StampDate(date: d, tolerance: 2) }
+        }
+        return nil
+    }
+    if token.hasPrefix("dav:") {
+        let parts = token.split(separator: ":", maxSplits: 2)
+        guard parts.count == 3 else { return nil }
+        let raw = String(parts[2].split(separator: "|", maxSplits: 1).first ?? parts[2])
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let d = f.date(from: raw) { return StampDate(date: d, tolerance: 2) }
+    }
+    return nil
+}
+
 func localVersion(_ path: String) throws -> Version {
     var st = stat()
     guard Darwin.lstat(path, &st) == 0 else { throw Problem("Cannot read " + path) }
@@ -128,7 +240,12 @@ struct Item: Codable, Hashable, Identifiable {
     var mode: String?
     var link = false
     var version: String?
+    var modified: Date?
     var id: String { (folder ? "D" : "F") + name }
+    var versionToken: String? {
+        guard let version, !version.isEmpty else { return nil }
+        return version
+    }
 }
 
 struct Version: Codable, Equatable { let etag: String; let size: Int }
@@ -149,6 +266,10 @@ struct Place: Codable, Hashable {
     var local: Bool { root.isEmpty }
     var virtualFolders: Bool { root.hasPrefix("swift://") || root.hasPrefix("rackspace://") }
     var s3: Bool { root.hasPrefix("s3://") }
+    var sftp: Bool { root.hasPrefix("sftp://") }
+    private var hasSftpGlob: Bool {
+        path == "/" || path == "/~" || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
+    }
     var address: String { root + path }
     var url: URL { URL(fileURLWithPath: path) }
     var leaf: String { (path as NSString).lastPathComponent }
@@ -270,12 +391,14 @@ struct Place: Codable, Hashable {
         let folder = kind == S_IFDIR
         let regular = kind == S_IFREG
         let ver = regular ? "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)" : nil
+        let mod: Date? = regular ? Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9) : nil
         return Item(
             name: name,
             folder: folder,
             size: regular ? String(st.st_size) : "0",
             link: !folder && !regular,
-            version: ver
+            version: ver,
+            modified: mod
         )
     }
 
@@ -319,12 +442,14 @@ struct Place: Codable, Hashable {
             let folder = kind == S_IFDIR
             let regular = kind == S_IFREG
             let ver = regular ? "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)" : nil
+            let mod: Date? = regular ? Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9) : nil
             items.append(Item(
                 name: name,
                 folder: folder,
                 size: regular ? String(st.st_size) : "0",
                 link: !folder && !regular,
-                version: ver
+                version: ver,
+                modified: mod
             ))
         }
         if sorted {
@@ -411,6 +536,19 @@ struct Place: Codable, Hashable {
             let ok = (try? matches(expected)) ?? false
             guard ok else { throw Problem("Destination changed. Preview again: " + address) }
             return
+        }
+        if !local && sftp && !hasSftpGlob {
+            do {
+                _ = try version()
+                throw Problem("Destination changed. Preview again: " + address)
+            } catch let problem as Problem {
+                let msg = problem.localizedDescription
+                if msg.contains("not found") || msg.contains("No such file") { return }
+                if msg.contains("Not a regular file") || msg.contains("Expected a regular remote file") {
+                    throw Problem("Destination changed. Preview again: " + address)
+                }
+                throw problem
+            }
         }
         let entries = try parent.list(sorted: false).filter { $0.name == leaf }
         if entries.isEmpty {

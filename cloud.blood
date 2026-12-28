@@ -4,7 +4,13 @@ namespace transfusion
 priv struct CloudRemote { name: str, r#type: str }
 
 @derive(std.Json)
-priv struct CloudItem { Name: str, Size: i64, IsDir: bool, ModTime: str = "" }
+priv struct CloudItem { Name: str, Size: i64, IsDir: bool, ModTime: str = "", ID: str = "" }
+
+priv fn cloud_version(row: CloudItem) -> str {
+    if !row.ModTime.is_empty() { "cloud:${row.Size}:${row.ModTime}" }
+    else if !row.ID.is_empty() { "cloud:${row.Size}:${row.ID}" }
+    else { "" }
+}
 
 priv fn cloud_path(address: str) -> ObjectPath fails { Invalid } {
     let slash = address.find("/") ?? address.len()
@@ -141,7 +147,7 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                     if row.Name.is_empty() || row.Name.contains("/") { fail Invalid { message: "Invalid object name." } }
                     check_key(row.Name)?
                     if row.IsDir { items.push(Entry { name: row.Name.clone(), folder: true }) }
-                    else { items.push(Entry { name: row.Name.clone(), size: "${row.Size}", folder: false, version: "cloud:${row.Size}:${row.ModTime}" }) }
+                    else { items.push(Entry { name: row.Name.clone(), size: "${row.Size}", folder: false, version: cloud_version(row) }) }
                 }
                 order(mut items)
                 let text = ""
@@ -165,7 +171,7 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                 }
                 if row.IsDir || row.Size < 0 { fail TransferError { message: "Expected a regular remote object." } }
                 let size = row.Size.to_u64()
-                return Response { text: std.json.encode(FileVersion { etag: "cloud:${row.Size}:${row.ModTime}", size }) }
+                return Response { text: std.json.encode(FileVersion { etag: cloud_version(row), size }) }
             },
             .Upload { local, recursive } | .Download { local, recursive } => {
                 let upload = operation is .Upload { .. }
