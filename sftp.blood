@@ -1,0 +1,129 @@
+namespace transfusion
+
+priv struct Endpoint { target: str, port: str, path: str }
+
+priv fn endpoint(address: str) -> Endpoint fails { Invalid } {
+    let slash = address.find("/") ?? address.len()
+    let parts = address[0..slash].clone().split(":")
+    let target = parts[0]
+    let names = target.split("@")
+    if names.len() > 2 || parts.len() > 2 {
+        fail Invalid { message: "Expected [user@]host[:port] without a password" }
+    }
+    for name in names {
+        if name.is_empty() || name.starts_with("-") {
+            fail Invalid { message: "Missing or invalid user or host" }
+        }
+        for c in name.chars() {
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+                fail Invalid { message: "Invalid user or host. Use an SSH alias for complex addresses" }
+            }
+        }
+    }
+    let port = ""
+    if parts.len() == 2 {
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        if n == 0 || n > 65535 { fail Invalid { message: "Port must be between 1 and 65535" } }
+        port = "$n"
+    }
+    let path = address[slash..address.len()].clone()
+    if path.is_empty() || path == "/~" { path = "." }
+    if path.starts_with("/~/") { path = ".${path[2..path.len()]}" }
+    Endpoint { target: target.clone(), port, path }
+}
+
+priv fn literal(path: str) -> str fails { Invalid } {
+    if path.is_empty() { fail Invalid { message: "Empty file path" } }
+    for c in path.chars() {
+        if c < 32 || c == 127 { fail Invalid { message: "Control characters in file path" } }
+    }
+    let prefix = if path.starts_with("-") || path.starts_with("~") { "./" } else { "" }
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$prefix$escaped\""
+}
+
+priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
+    let remote = literal(path)?
+    let line = match operation {
+        .Upload { local, recursive } => {
+            let flags = if recursive { " -R" } else { "" }
+            let file = literal(local)?
+            "put$flags $file $remote"
+        },
+        .Download { local, recursive } => {
+            let flags = if recursive { " -R" } else { "" }
+            let file = literal(local)?
+            "get$flags $remote $file"
+        },
+        .List => "ls -la $remote",
+        .MakeDirectory => "mkdir $remote",
+    }
+    if line.len() > 2000 { fail Invalid { message: "SFTP command too long" } }
+    "@$line\n"
+}
+
+priv struct SftpOptions {
+    identity: str = "",
+    known_hosts: str = "",
+}
+
+priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
+    fn execute(address: str, operation: Operation) fails { Invalid, TransferError, std.sys.IoError } {
+        let server = endpoint(address)?
+        let input = batch(operation, server.path)?
+        let cmd = std.sys.command("/usr/bin/sftp")
+        cmd.args = ["-b", "-", "-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-oConnectTimeout=15"]
+        if !server.port.is_empty() {
+            cmd.args.push("-P")
+            cmd.args.push(server.port.clone())
+        }
+        if !options.identity.is_empty() {
+            cmd.args.push("-i")
+            cmd.args.push(options.identity.clone())
+            cmd.args.push("-oIdentitiesOnly=yes")
+        }
+        if !options.known_hosts.is_empty() {
+            let database = literal(options.known_hosts)?
+            cmd.args.push("-oUserKnownHostsFile=$database")
+        }
+        cmd.args.push(server.target.clone())
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        try { child.write_all(input)? } catch {
+            std.sys.IoError { .. } => {
+                child.abort()
+                fail TransferError { message: "Could not send command to OpenSSH" }
+            },
+        }
+        child.close_stdin()
+        let status = child.wait()?
+        if status != (std.sys.Exit.Code { code: 0 }) {
+            fail TransferError { message: "SFTP operation failed" }
+        }
+    }
+}
+
+test "login directory and absolute paths" {
+    let s = endpoint("me@my-box:2222/~/files/a b")?
+    assert s.target == "me@my-box"
+    assert s.port == "2222"
+    assert s.path == "./files/a b"
+    assert endpoint("box")?.path == "."
+    assert endpoint("box/")?.path == "/"
+    assert endpoint("box/dir")?.path == "/dir"
+}
+
+test "reject invalid hosts and ports" {
+    for address in ["", "@box", "user@", "-oProxyCommand", "a@b@c", "x:0", "x:65536", "x:no", "a:b@box", "bad host"] {
+        assert (try endpoint(address)).is_err()
+    }
+}
+
+test "batch operands are literal single-line paths" {
+    assert literal("-r")? == "\"./-r\""
+    assert literal("a\"b")? == "\"a\\\"b\""
+    assert (try literal("")).is_err()
+    assert (try literal("bad\nmkdir test")).is_err()
+    assert (try literal("bad\rpath")).is_err()
+}

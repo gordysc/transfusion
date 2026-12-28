@@ -1,0 +1,26 @@
+namespace transfusion
+
+priv enum Operation {
+    Upload { local: str, recursive: bool },
+    Download { local: str, recursive: bool },
+    List,
+    MakeDirectory,
+}
+
+priv struct TransferError { message: str }
+
+/// The adapter owns address parsing, authentication and file streaming.
+priv service Storage {
+    fn execute(address: str, operation: Operation) from {} fails { Invalid, TransferError, std.sys.IoError }
+}
+
+priv fn dispatch(request: Request) needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+    let split = request.remote.find("://") ?? 0
+    if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
+    let scheme = request.remote[0..split]
+    let address = request.remote[split + 3..request.remote.len()].clone()
+    match scheme {
+        "sftp" => provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? },
+        _ => fail Invalid { message: "Unsupported storage provider. Available provider is sftp" },
+    }
+}
