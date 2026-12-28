@@ -44,6 +44,9 @@ test "render window" {
         let kind = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, kind, true)
         assert sh.screenshot("${tmp.path()}/transfusion-connected.png")
+        let remote_filter = panes.child("Remote server").child("filter")
+        assert scene.rect_of(remote_filter.child("search")).is_some()
+        assert scene.rect_of(remote_filter.child("hidden")) is .None
         let entry = panes.child("This Mac").child("files-/Users/test-").child("file-1").child("entry")
         let .Some(row) = scene.rect_of(entry) else { assert false; return }
         let x = row.x + 10.0

@@ -128,7 +128,9 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
         breadcrumbs(p, remote, s.home, mut v)
         v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
-            hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
+            if !remote {
+                hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
+            }
             if !remote && p.query.is_empty() { action(mut v, "finder", "Finder", .Reveal) }
             if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
             action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
