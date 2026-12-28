@@ -26,5 +26,5 @@ If you have a fix in mind, describe it in the issue instead of sending code.
 ## Forks
 
 The [MIT license](LICENSE) lets you fork and change Transfusion for your own
-use. The [development section](README.md#development) of the README covers
-building and testing.
+use. The [development guide](docs/development.md) covers building and
+testing.

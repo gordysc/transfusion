@@ -1,0 +1,95 @@
+# Using the app
+
+## SSH setup
+
+Use a server you already trust. For a new server, obtain its SSH host key
+fingerprint from the administrator and verify it during your first connection
+with `sftp user@host`. Exit that session with `bye`. Transfusion requires a
+known host key for both sign-in methods. Load passphrase-protected keys
+into your SSH agent before using **SSH key**.
+
+**Password** requires a server that supports SSH password authentication.
+The masked dialog sends the password directly to OpenSSH. Transfusion does
+not save it. The GUI reuses a private SSH connection until you disconnect,
+quit, or leave it idle for five minutes. After an idle timeout, the next
+operation prompts again. Keyboard-interactive challenges and MFA are unsupported.
+
+## Connect to S3
+
+1. Install AWS CLI v2 with `brew install awscli` if needed. For a real AWS
+   account, configure a profile with `aws configure --profile work` or use
+   your existing AWS sign-in. Refresh an SSO session with
+   `aws sso login --profile work` before connecting.
+2. Click **S3**. Enter a bucket name or an address like
+   `s3://my-bucket/reports`. Enter your profile and region, or leave them
+   blank for the AWS CLI defaults. For another compatible service, expand
+   **Custom S3 endpoint** and enter its HTTPS URL.
+3. Click **Connect**. The bucket must already exist. Browsing requires
+   permission to list the chosen prefix. Downloads and uploads also require
+   read and write permissions respectively. **Save server** remembers the
+   bucket, profile name, region and endpoint. AWS credentials stay with the
+   AWS CLI.
+
+The S3 pane shows prefixes as folders. **New folder** creates a zero-byte
+object ending in `/`. The house icon returns to the bucket root. Recursive
+downloads require a new local folder and check the keys before writing.
+Transfusion rejects ambiguous paths such as `a/../b` or `a//b` and keys
+containing control characters or backslashes. Uploads skip symbolic links.
+
+## Transfer files
+
+1. For SFTP, click **Local Docker server** or enter your server and
+   username. For an SSH alias you can leave the username empty. Choose
+   **SSH key** or **Password** and click **Connect**. Password mode opens a
+   masked macOS dialog. Use **SSH options** to browse for custom key files.
+2. Open the destination folder. Click a folder name to enter it. Use the
+   house icon, **Back**, **Up**, or click the path to type a location
+   beginning with `/` or `~`. Press **⌘O** to choose a local folder in Finder.
+3. Drag a file or folder onto the opposite pane. Release when the destination
+   lights up. To copy several items, check them and drag any checked item,
+   or click **Upload** or **Download**. Narrow windows use tabs and the
+   transfer buttons. **Select all** applies to visible search results.
+4. For existing files, choose **Replace**, **Skip**, or **Stop**. During a
+   batch, **Stop after this file** lets the current item finish. Open
+   **Transfers** for the queue and the last 100 results in this window.
+5. After a stop or failure, **Retry** restarts unfinished items from the
+   beginning of each file. It appears when both original folders are open.
+   Disconnecting or starting another batch discards the retry list.
+
+Click **Name** or **Size** to sort, then click again to reverse. Refreshing
+keeps your search and selected names. **New folder** works on either side.
+
+## Transfer behavior
+
+Folder transfers include their contents recursively, including hidden files.
+The GUI hides symbolic links and blocks folder name conflicts. A remote
+listing can become stale, so refresh it before transferring to a shared
+folder. Transfers write directly to the target and an interruption can
+leave partial data.
+
+## Manage files
+
+Select one remote file to reveal **Rename**, **Move**, **Duplicate** and
+**Delete**. Enter a folder path for Move, such as `/reports` or `~/archive`.
+Use a name without slashes for Rename or Duplicate. Delete requires a
+separate confirmation. Escape cancels the prompt.
+
+The app checks for an existing destination before writing. Another client
+could still create a file between the check and the write. S3 moves and
+renames copy the object within its bucket and then delete the source.
+SFTP duplication requires server support for OpenSSH's copy-data extension.
+SFTP **Permissions** (shown as **Mode** in compact windows) accepts three
+octal digits such as `644`. Special permission bits are not preserved.
+
+Click **Finder** or press **⇧⌘R** to reveal selected local items. With no
+selection this opens the current local folder.
+
+See the [roadmap](../ROADMAP.md) for upcoming work.
+
+## Save a connection
+
+After connecting to a non-local profile, click **Save server**. Click the saved entry on the
+connection screen to reconnect or **Remove** to forget it. Transfusion saves
+connection details, including SSH file paths or AWS profile names, in
+`~/Library/Application Support/Transfusion/servers.json`. Passwords and
+private key contents stay out of this file. Docker has its own shortcut.
