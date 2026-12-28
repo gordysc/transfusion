@@ -70,6 +70,16 @@ priv fn split_sftp_file(path: str) -> SftpFile fails { Invalid } {
     SftpFile { parent, leaf }
 }
 
+priv fn check_modifiable_path(path: str, message: str) fails { Invalid } {
+    if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
+        fail Invalid { message: message.clone() }
+    }
+}
+
+priv fn check_line_length(line: str) fails { Invalid } {
+    if line.len() > 2000 { fail Invalid { message: "SFTP command too long" } }
+}
+
 priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
     let remote = literal(path)?
     let line = match operation {
@@ -91,17 +101,14 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
             else { "ls -lan $remote" }
         },
         .Range { .. } => fail Invalid { message: "Range reads require S3" },
+        .Batch { .. } => fail Invalid { message: "Use batch execution for multi-step operations" },
         .RemoveEmpty => {
-            if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
-                fail Invalid { message: "Unsafe directory path" }
-            }
+            check_modifiable_path(path, "Unsafe directory path")?
             "rmdir $remote"
         },
         .MakeDirectory => "mkdir $remote",
         .Manage { kind, value } => {
-            if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
-                fail Invalid { message: "Cannot safely modify this SFTP path." }
-            }
+            check_modifiable_path(path, "Cannot safely modify this SFTP path.")?
             match kind {
                 .Delete => "rm $remote",
                 .Permissions => {
@@ -117,8 +124,48 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
             }
         },
     }
-    if line.len() > 2000 { fail Invalid { message: "SFTP command too long" } }
+    check_line_length(line)?
     "@$line\n"
+}
+
+priv fn batch_step_line(server: Endpoint, step: BatchStep) -> str fails { Invalid } {
+    if !step.remote.starts_with("sftp://") { fail Invalid { message: "Expected an SFTP path." } }
+    let target = endpoint(step.remote[7..step.remote.len()])?
+    if target.target != server.target || target.port != server.port {
+        fail Invalid { message: "All batched SFTP operations must target the same server." }
+    }
+    let remote = literal(target.path)?
+    let line = match step.op {
+        .Upload { local, recursive } => {
+            let flags = if recursive { " -R" } else { "" }
+            let file = literal(local)?
+            "put$flags $file $remote"
+        },
+        .Download { local, recursive } => {
+            let flags = if recursive { " -R" } else { "" }
+            let file = literal(local)?
+            "get$flags $remote $file"
+        },
+        .Delete => {
+            check_modifiable_path(target.path, "Cannot safely modify this SFTP path.")?
+            "rm $remote"
+        },
+        .Permissions { mode } => {
+            check_modifiable_path(target.path, "Cannot safely modify this SFTP path.")?
+            if !valid_mode(mode) { fail Invalid { message: "Invalid permission mode." } }
+            "chmod $mode $remote"
+        },
+    }
+    check_line_length(line)?
+    "$line\n"
+}
+
+priv fn count_sftp_prompts(stdout: str) -> u64 {
+    let count: u64 = 0
+    for line in stdout.lines() {
+        if line.starts_with("sftp> ") { count += 1 }
+    }
+    count
 }
 
 priv struct SftpOptions {
@@ -131,46 +178,76 @@ priv struct SftpOptions {
     known_hosts: str = "",
 }
 
-priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
-    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
-        let server = endpoint(address)?
-        let input = batch(operation, server.path)?
-        let cmd = std.sys.command("/usr/bin/sftp")
-        let checking = if server.loopback { "accept-new" } else { "yes" }
-        cmd.args = ["-oStrictHostKeyChecking=$checking", "-oConnectTimeout=15"]
-        if !server.port.is_empty() { cmd.args.push("-oPort=${server.port}") }
-        if !options.known_hosts.is_empty() {
-            let database = literal(options.known_hosts)?
-            cmd.args.push("-oUserKnownHostsFile=$database")
-        }
-        if options.password {
-            cmd.args.push("-oPreferredAuthentications=password")
-            cmd.args.push("-oPasswordAuthentication=yes")
-            cmd.args.push("-oNumberOfPasswordPrompts=1")
-            if options.askpass.is_empty() {
-                // OpenSSH uses the first BatchMode setting. Set it before -b.
-                cmd.args.push("-oBatchMode=no")
-                cmd.args.push("-oControlPath=none")
-            } else {
-                cmd.args.push("-oControlPath=${options.socket}")
-                ensure_session(options, server, cmd.args)?
-                // Fail closed if the master exits between check and use.
-                cmd.args.push("-oProxyCommand=/usr/bin/false")
-            }
+priv fn uses_mux(options: SftpOptions) -> bool {
+    if options.socket.is_empty() { return false }
+    if options.password { !options.askpass.is_empty() } else { true }
+}
+
+priv fn stale_mux_error(stderr: str) -> bool {
+    if stderr.contains("mux_client_request_session") { return false }
+    stderr.contains("Control socket connect") || stderr.contains("Connection closed by UNKNOWN")
+}
+
+priv fn base_sftp_args(options: SftpOptions, server: Endpoint) -> Vec<str> fails { Invalid } {
+    let checking = if server.loopback { "accept-new" } else { "yes" }
+    let args: Vec<str> = [
+        "-oStrictHostKeyChecking=$checking",
+        "-oConnectTimeout=15",
+        "-oServerAliveInterval=10",
+        "-oServerAliveCountMax=3",
+        "-oTCPKeepAlive=yes",
+    ]
+    if !server.port.is_empty() { args.push("-oPort=${server.port}") }
+    if !options.known_hosts.is_empty() {
+        let database = literal(options.known_hosts)?
+        args.push("-oUserKnownHostsFile=$database")
+    }
+    if options.password {
+        args.push("-oPreferredAuthentications=password")
+        args.push("-oPasswordAuthentication=yes")
+        args.push("-oNumberOfPasswordPrompts=1")
+        if options.askpass.is_empty() || options.socket.is_empty() {
+            // OpenSSH uses the first BatchMode setting. Set it before -b.
+            args.push("-oBatchMode=no")
+            args.push("-oControlPath=none")
         } else {
-            if !options.identity.is_empty() {
-                cmd.args.push("-i")
-                cmd.args.push(options.identity.clone())
-                cmd.args.push("-oIdentitiesOnly=yes")
-            }
-            let bulk = operation is .Upload { .. } || operation is .Download { .. }
-            if !bulk && !options.socket.is_empty() {
-                cmd.args.push("-oControlPath=${options.socket}")
-                ensure_session(options, server, cmd.args)?
-                cmd.args.push("-oProxyCommand=/usr/bin/false")
-            }
+            args.push("-oControlPath=${options.socket}")
         }
-        if operation is .Upload { .. } || operation is .Download { .. } {
+    } else {
+        if !options.identity.is_empty() {
+            args.push("-i")
+            args.push(options.identity.clone())
+            args.push("-oIdentitiesOnly=yes")
+        }
+        if !options.socket.is_empty() {
+            args.push("-oControlPath=${options.socket}")
+        }
+    }
+    args
+}
+
+priv fn run_sftp(
+    options: SftpOptions,
+    server: Endpoint,
+    base_args: Vec<str>,
+    tuned_window: bool,
+    input: str,
+) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let mux = uses_mux(options)
+    let ensured = false
+    if mux && !(std.sys.Fs.exists(options.socket) ?? false) {
+        ensure_session(options, server, base_args)?
+        ensured = true
+    }
+    loop {
+        let cmd = std.sys.command("/usr/bin/sftp")
+        cmd.args = base_args.clone()
+        if mux {
+            // Fail closed if the master exits or is stale; never fall back to an unauthenticated connection.
+            cmd.args.push("-oProxyCommand=/usr/bin/false")
+        }
+        if tuned_window {
+            // 128 KB buffer and 128 outstanding requests stay safely under AsyncSSH's 256 KB packet cap.
             cmd.args.push("-B")
             cmd.args.push("131072")
             cmd.args.push("-R")
@@ -189,6 +266,74 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
             },
         }
         let result = child.close()?
+        if result.status == (std.sys.Exit.Code { code: 0 }) {
+            return result
+        }
+        if mux && !ensured && result.stdout.is_empty() && stale_mux_error(result.stderr) {
+            let _ = remove_stale_socket(options.socket)
+            ensure_session(options, server, base_args)?
+            ensured = true
+            continue
+        }
+        return result
+    }
+}
+
+priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process, std.sys.Fs } {
+    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
+        let server = endpoint(address)?
+        let base_args = base_sftp_args(options, server)?
+        if operation is .Batch { steps, stop_on_error } {
+            let lines: Vec<str> = []
+            let tuned_window = false
+            for step in steps {
+                if step.op is .Upload { .. } || step.op is .Download { .. } { tuned_window = true }
+                lines.push(batch_step_line(server, step)?)
+            }
+            if lines.is_empty() { return Response {} }
+            let cursor: u64 = 0
+            let completed: u64 = 0
+            let failures: Vec<StepError> = []
+            while cursor < lines.len() {
+                let start = cursor
+                let end = start
+                let chunk_input = ""
+                // Bound each chunk well below the OS pipe buffer to prevent stdin/stdout deadlock.
+                while end < lines.len() && (end - start) < 64 {
+                    if !chunk_input.is_empty() && chunk_input.len() + lines[end].len() > 4096 { break }
+                    chunk_input.push(lines[end])
+                    end += 1
+                }
+                let result = run_sftp(options, server, base_args, tuned_window, chunk_input)?
+                if result.status == (std.sys.Exit.Code { code: 0 }) {
+                    completed += end - start
+                    cursor = end
+                    continue
+                }
+                let reason = result.stderr.trim()
+                if reason.is_empty() { reason = "SFTP operation failed" }
+                let ran = count_sftp_prompts(result.stdout)
+                if ran == 0 {
+                    if completed == 0 && failures.is_empty() {
+                        fail TransferError { message: reason }
+                    }
+                    failures.push(StepError { index: start, message: reason })
+                    break
+                }
+                let chunk_len = end - start
+                if ran > chunk_len { ran = chunk_len }
+                let ok_count = ran - 1
+                completed += ok_count
+                let failed_index = start + ok_count
+                failures.push(StepError { index: failed_index, message: reason })
+                cursor = failed_index + 1
+                if stop_on_error { break }
+            }
+            return Response { completed, failures }
+        }
+        let input = batch(operation, server.path)?
+        let tuned_window = operation is .Upload { .. } || operation is .Download { .. }
+        let result = run_sftp(options, server, base_args, tuned_window, input)?
         if result.status != (std.sys.Exit.Code { code: 0 }) {
             let reason = result.stderr.trim()
             fail TransferError { message: if reason.is_empty() { "SFTP operation failed" } else { reason } }
@@ -295,6 +440,71 @@ priv fn sftp_version(text: str) -> FileVersion fails { TransferError } {
         _ => fail TransferError { message: "Unexpected SFTP file size" },
     }
     FileVersion { etag: "sftp:$size_str:$mode:$c5-$c6-$c7", size }
+}
+
+test "SFTP args include keepalives and key-auth ControlMaster" {
+    let remote = endpoint("alice@example.com:2222/work")?
+    let key_opts = SftpOptions { identity: "/keys/id", known_hosts: "/tmp/my hosts", socket: "/tmp/tf/s-1" }
+    let args = base_sftp_args(key_opts, remote)?
+    assert uses_mux(key_opts)
+    assert args.contains("-oStrictHostKeyChecking=yes")
+    assert args.contains("-oConnectTimeout=15")
+    assert args.contains("-oServerAliveInterval=10")
+    assert args.contains("-oServerAliveCountMax=3")
+    assert args.contains("-oTCPKeepAlive=yes")
+    assert args.contains("-oPort=2222")
+    assert args.contains("-oUserKnownHostsFile=\"/tmp/my hosts\"")
+    assert args.contains("-i") && args.contains("/keys/id") && args.contains("-oIdentitiesOnly=yes")
+    assert args.contains("-oControlPath=/tmp/tf/s-1")
+
+    let pw_cli = SftpOptions { password: true, socket: "/tmp/tf/s-2" }
+    assert !uses_mux(pw_cli)
+    let pw_args = base_sftp_args(pw_cli, remote)?
+    assert pw_args.contains("-oControlPath=none")
+    assert pw_args.contains("-oServerAliveInterval=10")
+
+    let pw_gui = SftpOptions { password: true, askpass: "/bin/askpass", socket: "/tmp/tf/s-3" }
+    assert uses_mux(pw_gui)
+    let pw_gui_args = base_sftp_args(pw_gui, remote)?
+    assert pw_gui_args.contains("-oControlPath=/tmp/tf/s-3")
+}
+
+test "stale mux detection and prompt counting" {
+    assert stale_mux_error("Control socket connect(/tmp/s): Connection refused\nConnection closed by UNKNOWN port 65535\n")
+    assert stale_mux_error("Connection closed by UNKNOWN port 65535\nConnection closed\n")
+    assert !stale_mux_error("Couldn't stat remote file: No such file or directory")
+    assert !stale_mux_error("mux_client_request_session: read from master failed: Broken pipe\r\nConnection closed by UNKNOWN port 65535\r\nConnection closed\r\n")
+    assert count_sftp_prompts("sftp> chmod 640 \"/a\"\nChanging mode on /a\nsftp> chmod 640 \"/b\"\n") == 2
+}
+
+test "batch steps validate per line and reject cross-server targets" {
+    let server = endpoint("alice@box:2222/work")?
+    let total_len: u64 = 0
+    for i in 0..40 {
+        let step = BatchStep { remote: "sftp://alice@box:2222/work/long_directory_name_for_batch_test/file_$i.txt", op: .Permissions { mode: "640" } }
+        let line = batch_step_line(server, step)?
+        assert line.starts_with("chmod 640 ")
+        total_len += line.len()
+    }
+    assert total_len > 2000
+    assert (try batch_step_line(server, BatchStep { remote: "sftp://bob@box:2222/work/a", op: .Delete })).is_err()
+    assert (try batch_step_line(server, BatchStep { remote: "sftp://alice@box:2223/work/a", op: .Delete })).is_err()
+    assert (try batch_step_line(server, BatchStep { remote: "sftp://alice@box:2222/work/*", op: .Delete })).is_err()
+    assert (try batch_step_line(server, BatchStep { remote: "sftp://alice@box:2222/work/a", op: .Permissions { mode: "999" } })).is_err()
+}
+
+test "session sockets isolate targets, ports, auth modes and identities" {
+    let dir = "/tmp/transfusion.abcdefghij"
+    let base = SftpOptions { identity: "/k/a", known_hosts: "/kh/a" }
+    let s1 = session_socket(dir, "alice@box", "22", base)
+    let s2 = session_socket(dir, "bob@box", "22", base)
+    let s3 = session_socket(dir, "alice@box", "2222", base)
+    let s4 = session_socket(dir, "alice@box", "22", SftpOptions { identity: "/k/b", known_hosts: "/kh/a" })
+    let s5 = session_socket(dir, "alice@box", "22", SftpOptions { password: true, known_hosts: "/kh/a" })
+    let s6 = session_socket(dir, "alice@box", "22", SftpOptions { identity: "/k/a", known_hosts: "/kh/b" })
+    assert s1 == session_socket(dir, "alice@box", "22", base)
+    assert s1.len() < 80
+    assert s1 != s2 && s1 != s3 && s1 != s4 && s1 != s5 && s1 != s6
 }
 
 // OpenSSH formats numeric long listings locally. Keep links for destination conflict checks.

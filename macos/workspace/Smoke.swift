@@ -64,7 +64,13 @@ func smokeTest() throws {
         other = login
         other.root = root
         precondition(other.passwordAccount != account)
+        precondition(other.socket != login.socket)
     }
+    let childSocket = try login.child("sub").socket
+    precondition(childSocket == login.socket && login.socket.count < 104)
+    var keyAlt = login
+    keyAlt.flags = ["-i", "/tmp/other-key"]
+    precondition(keyAlt.socket != login.socket)
     let root = fm.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("workspace-" + UUID().uuidString)
     try privateFolder(root)

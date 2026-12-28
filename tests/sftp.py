@@ -5,6 +5,8 @@
 """Run with make test/integration."""
 import asyncio
 import os
+import socket
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,8 +25,12 @@ async def exercise(root):
     remote.mkdir()
 
     password_logins = []
+    ssh_connections = []
 
     class Server(asyncssh.SSHServer):
+        def connection_made(self, conn):
+            ssh_connections.append(conn)
+
         def password_auth_supported(self):
             return True
 
@@ -46,9 +52,10 @@ async def exercise(root):
         url = f"sftp://tester@127.0.0.1:{port}"
         known = root / "known hosts"
 
-        async def run(*args, expected=0):
+        async def run(*args, expected=0, extra_env=None):
+            env = dict(os.environ, **extra_env) if extra_env else None
             proc = await asyncio.create_subprocess_exec(
-                BINARY, "-i", identity, "--known-hosts", known, *args, cwd=root,
+                BINARY, "-i", identity, "--known-hosts", known, *args, cwd=root, env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             try:
@@ -135,6 +142,66 @@ echo "mock \$ecret ' test"
         await run("-r", "put", "tree", url + "/backup")
         await run("-r", "get", url + "/backup", "restored")
         assert (root / "restored/sub/empty").read_bytes() == b""
+
+        # Key-auth ControlMaster reuse + stale socket recovery + multi-op batching.
+        mux_sock = root / "key-mux"
+        mux_env = {"TF_WORKSPACE_SOCKET": str(mux_sock)}
+        try:
+            # 1. Stale Unix socket on disk is cleaned up and replaced cleanly.
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(mux_sock))
+            stale.close()
+            before_conns = len(ssh_connections)
+            await run("entries", url + "/incoming", extra_env=mux_env)
+            assert len(ssh_connections) == before_conns + 1, len(ssh_connections) - before_conns
+            assert mux_sock.exists()
+
+            # 2. Subsequent key-auth ops reuse the ControlMaster with zero new SSH handshakes.
+            await run("entries", url + "/incoming", extra_env=mux_env)
+            await run("put-batch",
+                "two words.bin", url + "/incoming/batch one.bin",
+                "-dash", url + "/incoming/-batch",
+                "café", url + "/incoming/batch café",
+                extra_env=mux_env)
+            assert (remote / "incoming/batch one.bin").read_bytes() == data
+            assert (remote / "incoming/-batch").read_bytes() == data
+            assert (remote / "incoming/batch café").read_bytes() == data
+
+            await run("get-batch",
+                url + "/incoming/batch one.bin", "got one",
+                url + "/incoming/batch café", "got cafe",
+                extra_env=mux_env)
+            assert (root / "got one").read_bytes() == data
+            assert (root / "got cafe").read_bytes() == data
+
+            # 3. Batched set-mode updates all valid files and reports partial failures accurately.
+            await run("set-mode",
+                url + "/incoming/batch one.bin", "640",
+                url + "/incoming/no-such-file", "640",
+                url + "/incoming/-batch", "600",
+                expected=1, extra_env=mux_env)
+            assert ((remote / "incoming/batch one.bin").stat().st_mode & 0o777) == 0o640
+            assert ((remote / "incoming/-batch").stat().st_mode & 0o777) == 0o600
+
+            # 4. Batched remove-file removes all valid files and reports partial failures accurately.
+            await run("remove-file",
+                url + "/incoming/batch one.bin",
+                url + "/incoming/no-such-file",
+                url + "/incoming/-batch",
+                url + "/incoming/batch café",
+                expected=1, extra_env=mux_env)
+            assert not (remote / "incoming/batch one.bin").exists()
+            assert not (remote / "incoming/-batch").exists()
+            assert not (remote / "incoming/batch café").exists()
+
+            # All of the above operations reused the single key-auth ControlMaster!
+            assert len(ssh_connections) == before_conns + 1, len(ssh_connections) - before_conns
+        finally:
+            if mux_sock.exists():
+                subprocess.run(
+                    ["/usr/bin/ssh", "-F", "/dev/null", "-S", str(mux_sock), "-O", "exit", "localhost"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                )
         print("SFTP integration passed")
 
 

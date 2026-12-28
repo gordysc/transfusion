@@ -205,6 +205,7 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                 args.push(remote)
             },
             .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
+            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
         }
         let _ = cloud_run(program, move args)?
         Response {}

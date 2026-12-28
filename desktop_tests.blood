@@ -90,18 +90,16 @@ test "desktop SFTP round trip" {
         finish(mut state, run_job(copy))?
         assert !state.error && state.status == "Download complete"
 
-        // Transfer two files in one batch over the same authenticated session.
+        // Transfer two files in one SFTP batch over the same authenticated session.
         state.local = Pane { path: root.clone(), items: [
             Entry { name: "café", folder: false }, Entry { name: "-dash", folder: false },
         ] }
         act(mut state, .All { remote: false })?
         act(mut state, .Transfer { upload: true })?
-        for _i in 0..2 {
-            let .Some(item) = state.pending.clone() else { assert false; return }
-            assert item.operation is .Upload
-            finish(mut state, run_job(item))?
-            assert !state.error
-        }
+        let .Some(item) = state.pending.clone() else { assert false; return }
+        assert item.operation is .Batch { .. }
+        finish(mut state, run_job(item))?
+        assert !state.error
         let .Some(reload) = state.pending.clone() else { assert false; return }
         assert reload.operation is .Browse
         finish(mut state, run_job(reload))?
@@ -276,8 +274,9 @@ test "drag selected files, retry only the unfinished upload and check for partia
         }
         act(mut s, .Drop { remote: false, index: 1 })?
         assert s.batch.files.len() == 2
-        finish(mut s, Reply {})?
-        finish(mut s, Reply { error: "Network error" })?
+        let .Some(batch_job) = s.pending.clone() else { assert false; return }
+        assert batch_job.operation is .Batch { .. }
+        finish(mut s, Reply { data: Response { completed: 1, failures: [StepError { index: 1, message: "Network error" }] } })?
         assert s.receipts[0].outcome == "Uploaded" && s.receipts[1].outcome == "Failed"
         finish(mut s, Reply {})?
         assert can_resume(s)
