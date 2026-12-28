@@ -12,7 +12,7 @@ The first build fetches Blood’s pinned UI packages.
   command only. Keep `.dev/wgpu-29.0.1.1`, `linux/askpass` and the Python
   helpers in `macos/` beside the executable. The Swift workspace is macOS-only.
 - On macOS, `make app/open` builds `Transfusion.app`, signs it locally and launches it.
-  You can move a copy to Applications.
+  Use `make app/install` to build and copy it to Applications.
 - On macOS, `./transfusion` also opens the GUI after a build. Keep `macos/askpass`
   and `assets/icon.png` alongside the source when running it. The app bundle
   includes its own copies.
@@ -28,6 +28,7 @@ Run `make` for all targets or `make test/help` for one section.
 | --- | --- |
 | `make app/run` | Build and launch the desktop window |
 | `make app/bundle` | Build a locally signed macOS application |
+| `make app/install` | Install or update the macOS app in `/Applications` or `INSTALL_DIR` |
 | `make app/open` | Build and launch the optimized desktop app |
 | `make app/release` | Build an optimized binary |
 | `make check/all` | Check types, lint, run unit tests, build and test SFTP |
