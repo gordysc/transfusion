@@ -758,8 +758,14 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
     let path = cloud_path(address)?
     let value = ""
     let action = match job.operation {
-        .List | .Browse => if job.drive_auth.is_empty() { "ls" } else { job.drive_auth.clone() },
-        .BrowseTree => if job.drive_auth.is_empty() { "ls-tree" } else { fail Invalid { message: "Sign-in does not support tree listing." } },
+        .List | .Browse => match job.command {
+            .Run => "ls",
+            .SignIn => "signin",
+            .SignOut => "signout",
+            // The callers handle these before they dispatch a request.
+            .SftpBatch | .S3Batch | .SftpDisconnect => fail Invalid { message: "Unsupported cloud operation." },
+        },
+        .BrowseTree => if job.command == .Run { "ls-tree" } else { fail Invalid { message: "Sign-in does not support tree listing." } },
         .MakeDirectory => "mkdir",
         .RemoveEmpty => "rmdir",
         .Upload { local, recursive } => { value = local_operand(local)?; if recursive { "put-r" } else { "put" } },

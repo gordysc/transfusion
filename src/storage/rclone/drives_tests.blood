@@ -7,21 +7,21 @@ test "cloud sign-in, saved account and local sign-out use the same root" {
             act(mut app, .Preset { name: name.clone() })?
             assert app.bucket.is_empty()
             act(mut app, .Bucket { value: "work" })?
-            act(mut app, .DriveAuth { action: "signin" })?
+            act(mut app, .DriveAuth { action: .SignIn })?
             let .Some(login) = app.pending.clone() else { assert false; return }
-            assert login.remote == "$name://work/" && login.drive_auth == "signin"
+            assert login.remote == "$name://work/" && login.command == .SignIn
             finish(mut app, Reply {})?
             let .Some(list) = app.pending.clone() else { assert false; return }
-            assert list.remote == login.remote && list.operation is .Browse && list.drive_auth.is_empty()
+            assert list.remote == login.remote && list.operation is .Browse && list.command == .Run
             finish(mut app, Reply {})?
             let saved = std.json.encode(favorite(app))
             assert !saved.contains("PRIVATE")
             let next = Desktop { servers: [std.json.decode<Favorite>(saved)?] }
             act(mut next, .Reconnect { index: 0 })?
             let .Some(job) = next.pending.clone() else { assert false; return }
-            assert job.remote == login.remote && job.drive_auth.is_empty()
+            assert job.remote == login.remote && job.command == .Run
             act(mut app, .Disconnect)?
-            act(mut app, .DriveAuth { action: "signout" })?
+            act(mut app, .DriveAuth { action: .SignOut })?
             finish(mut app, Reply {})?
             assert app.pending.is_none() && app.remote.path.is_empty()
         }

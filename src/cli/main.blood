@@ -87,11 +87,17 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]
     let count = args.len() - i - 1
-    if count == 1 && !recursive && (verb == "sftp-batch" || verb == "s3-batch") {
-        return Request { drive_auth: verb.clone(), remote: args[i + 1].clone(), operation: .List, options, s3 }
-    }
-    if count == 1 && !recursive && (verb == "signin" || verb == "signout") {
-        return Request { drive_auth: verb.clone(), remote: args[i+1].clone(), operation: .List, options, s3 }
+    if count == 1 && !recursive {
+        let command: Command = match verb {
+            "sftp-batch" => .SftpBatch,
+            "s3-batch" => .S3Batch,
+            "signin" => .SignIn,
+            "signout" => .SignOut,
+            _ => .Run,
+        }
+        if command != .Run {
+            return Request { command, remote: args[i + 1].clone(), operation: .List, options, s3 }
+        }
     }
     if count == 1 && (verb == "entries" || verb == "entries-tree" || verb == "remove-file" || verb == "remove-empty" || verb == "version-of") {
         let operation: Operation = if verb == "entries" { .Browse } else if verb == "entries-tree" { .BrowseTree } else if verb == "version-of" { .Version }
@@ -263,8 +269,8 @@ pub fn main() -> u8 {
                     request.env_password = std.sys.Env.var("TRANSFUSION_PASSWORD")
                 }
             }
-            let machine_output = request.drive_auth == "sftp-batch" ||
-                request.drive_auth == "s3-batch" ||
+            let machine_output = request.command == .SftpBatch ||
+                request.command == .S3Batch ||
                 request.operation is .Browse ||
                 request.operation is .BrowseTree ||
                 request.operation is .Version ||
@@ -272,7 +278,7 @@ pub fn main() -> u8 {
             if !machine_output && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
             }
-            if request.drive_auth == "sftp-batch" {
+            if request.command == .SftpBatch {
                 if !request.remote.starts_with("sftp://") {
                     fail Invalid { message: "sftp-batch requires an sftp:// target." }
                 }
@@ -298,7 +304,7 @@ pub fn main() -> u8 {
                 }
                 return if failed { 1 } else { 0 }
             }
-            if request.drive_auth == "s3-batch" {
+            if request.command == .S3Batch {
                 if !request.remote.starts_with("s3://") {
                     fail Invalid { message: "s3-batch requires an s3:// target." }
                 }
@@ -413,5 +419,5 @@ test "parse multi-op SFTP and S3 batch commands" {
     let s3_vers = parse(["version-of", "s3://bucket/a", "s3://bucket/b"])?
     assert s3_vers.operation is .Batch { .. }
     let s3_batch = parse(["s3-batch", "s3://bucket/"])?
-    assert s3_batch.drive_auth == "s3-batch" && s3_batch.remote == "s3://bucket/"
+    assert s3_batch.command == .S3Batch && s3_batch.remote == "s3://bucket/"
 }

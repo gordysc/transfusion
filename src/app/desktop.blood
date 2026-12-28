@@ -5,7 +5,7 @@ priv enum Event {
     Manage { kind: FileAction }, FileValue { value: str }, TogglePermission { index: u64 }, ApplyFile, Reveal,
     Classic { scheme: str },
     Provider { s3: bool }, RustDev,
-    DriveAuth { action: str }, ShowProviders, Preset { name: str }, AccountId { value: str }, CloudProject { value: str },
+    DriveAuth { action: Command }, ShowProviders, Preset { name: str }, AccountId { value: str }, CloudProject { value: str },
     Bucket { value: str }, Profile { value: str }, Region { value: str }, EndpointUrl { value: str },
     Tab, Activity, ClearActivity, Retry, EndDrag,
     Dragging { remote: bool, index: u64, over: bool },
@@ -187,7 +187,7 @@ priv fn worker_dispatch(request: Request, mut sftp_slot: Option<SftpClient>) -> 
         if !request.s3.provider.is_empty() || !request.s3.account.is_empty() || !request.s3.project.is_empty() {
             fail Invalid { message: "The selected provider options do not match this URL." }
         }
-        if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
+        if request.command != .Run { fail Invalid { message: "Sign-in requires a cloud drive address." } }
         if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
             fail Invalid { message: "AWS options require an s3:// address." }
         }
@@ -223,7 +223,7 @@ priv fn check_destination_persistent(job: Request, target: str, mut sftp_slot: O
 }
 
 priv fn run_job_persistent(job: Request, mut sftp_slot: Option<SftpClient>) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, S3Https, std.tasks.Tasks } {
-    if job.drive_auth == "sftp-disconnect" {
+    if job.command == .SftpDisconnect {
         let old = std.mem.replace(mut sftp_slot, .None)
         close_opt_sftp_client(move old)
         return Reply {}
@@ -253,7 +253,7 @@ priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, 
         defer close_opt_sftp_client(move sftp_slot)
         loop {
             let job = input.recv() catch { std.sync.ChannelClosed {} => return }
-            if job.drive_auth == "sftp-disconnect" {
+            if job.command == .SftpDisconnect {
                 let old = std.mem.replace(mut sftp_slot, .None)
                 close_opt_sftp_client(move old)
                 continue
@@ -392,12 +392,12 @@ priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { s
         }
         return
     }
-    if job.drive_auth == "signin" {
+    if job.command == .SignIn {
         s.status = "Connecting…"
         browse(mut s, job.remote)
         return
     }
-    if job.drive_auth == "signout" {
+    if job.command == .SignOut {
         s.status = "Signed out locally"
         return
     }
@@ -493,9 +493,9 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
             let base = "$name://"
             let path = if label.starts_with(base) { label } else { "$base$label" }
             let job = storage_request(s, if remote_start(path) == path.len() { "$path/" } else { path }, .List)
-            job.drive_auth = action.clone()
+            job.command = action
             s.pending = .Some(job)
-            s.status = if action == "signin" { "Complete sign-in in your browser…" } else { "Signing out…" }
+            s.status = if action == .SignIn { "Complete sign-in in your browser…" } else { "Signing out…" }
         },
         .ShowProviders => s.choosing_provider = !s.choosing_provider,
         .Preset { name } => {
@@ -915,7 +915,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                                 if s.scheme.is_empty() {
                                     close_session(s.active_socket)
                                     s.active_socket = ""
-                                    let _ = input.try_send(Request { drive_auth: "sftp-disconnect", remote: "", operation: .List, options: SftpOptions {} })
+                                    let _ = input.try_send(Request { command: .SftpDisconnect, remote: "", operation: .List, options: SftpOptions {} })
                                 } else {
                                     close_classic_sessions_in_dir(s.session_dir)
                                 }
