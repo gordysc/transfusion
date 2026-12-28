@@ -78,6 +78,7 @@ run through the Blood executable in the same bundle.
 
 Run `make docker/workspace-test` to check both local servers, including
 server-side copies, a cross-provider transfer, a partial S3 download,
-edit conflicts, synchronization and queue recovery. For local-only checks
-build with `make app/build` and run
-`Workspace.app/Contents/MacOS/workspace --test-workspace`.
+edit conflicts, synchronization and queue recovery.
+
+Run `make test/workspace` for the local-only checks. These also run as part of
+`make check/all` without Docker or AWS credentials.
