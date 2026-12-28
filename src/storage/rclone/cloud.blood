@@ -203,7 +203,7 @@ priv fn cloud_rcd_fs(scheme: str, opts: S3Options) -> Option<str> {
 
 priv fn cloud_rcd_session_dir(home: str, config_path: str) -> str {
     let data = if std.os.linux() { ".local/share/transfusion" } else { "Library/Application Support/Transfusion" }
-    "$home/$data/Cloud/${rcd_hash_hex(config_path)}"
+    "$home/$data/Cloud/${hash_hex(config_path)}"
 }
 
 priv enum CloudRcdOutcome {

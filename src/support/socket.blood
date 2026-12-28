@@ -1,0 +1,90 @@
+namespace transfusion
+
+priv fn self_effective_uid() -> Option<u32> needs { std.sys.Unix, std.sys.Net } {
+    let pair = try std.sys.Unix.pair()
+    match move pair {
+        .Ok((a, b)) => {
+            let uid = match try std.sys.Unix.peer(a) {
+                .Ok(p) => .Some(p.uid()),
+                .Err(_) => .None,
+            }
+            std.sys.Net.close_quiet(move a)
+            std.sys.Net.close_quiet(move b)
+            uid
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn socket_write_frame(fd: std.os.Fd, json: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    hdr.push_u32_be(json.len().to_u32())
+    std.sys.Net.send(fd, hdr.view_of())?
+    let payload: [u8] = json
+    if payload.len > 0u64 {
+        std.sys.Net.send(fd, payload)?
+    }
+}
+
+priv fn socket_write_frame_quiet(fd: std.os.Fd, json: str) -> bool needs { std.sys.Net } {
+    try { socket_write_frame(fd, json)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn socket_read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, need: u64, provider: str) needs { std.sys.Net } fails { std.sys.IoError, TransferError } {
+    buf.clear()
+    while buf.len() < need {
+        let want = std.num.min(need - buf.len(), 65536u64)
+        let got = std.sys.Net.recv_upto(fd, mut buf, want)?
+        if got == 0u64 { fail TransferError { message: "$provider session closed unexpectedly" } }
+    }
+}
+
+// `provider` names the session in error messages.
+priv fn socket_read_frame(fd: std.os.Fd, max_frame: u64, provider: str) -> str needs { std.sys.Net } fails { std.sys.IoError, TransferError } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    socket_read_exact(fd, mut hdr, 4u64, provider)?
+    let len = std.bytes.load_u32_be(hdr.view_of(), 0u64).to_u64()
+    if len == 0u64 || len > max_frame {
+        fail TransferError { message: "Invalid $provider session IPC frame size" }
+    }
+    let body = std.bytes.Bytes.with_capacity(len)
+    socket_read_exact(fd, mut body, len, provider)?
+    body.to_str() catch {
+        std.Malformed { .. } => fail TransferError { message: "Invalid UTF-8 in $provider session IPC frame" },
+    }
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn open_wake_pipe() -> (Option<std.os.Fd>, Option<std.os.Fd>, i32) needs { std.sys.Unix } {
+    match try std.sys.Unix.pair_nonblocking() {
+        .Ok((rd, wr)) => {
+            let fd = rd.borrow().raw_fd()
+            (.Some(move rd), .Some(move wr), fd)
+        },
+        .Err(_) => (.None, .None, -1),
+    }
+}
+
+priv fn close_wake_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+}
+
+priv fn drain_wake(rd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net } {
+    loop {
+        buf.clear()
+        let got = std.sys.Net.recv_upto(rd, mut buf, 64) catch { std.sys.IoError { .. } => return }
+        if got == 0 { return }
+    }
+}
+
+priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(wr, [1u8])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

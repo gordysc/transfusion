@@ -1,0 +1,86 @@
+namespace transfusion
+
+priv fn write_out_quiet(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// Tests run from their own binary, so they name the real one in `docker_binary`.
+priv fn daemon_executable(docker_binary: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let leaf = std.path.file_name(exe) ?? ""
+    if leaf == "transfusion" { return exe }
+    if !docker_binary.is_empty() && (std.sys.Fs.exists(docker_binary) ?? false) { return docker_binary.clone() }
+    if std.sys.Fs.exists("./transfusion") ?? false { return "./transfusion" }
+    fail std.sys.io(.NotFound, "transfusion")
+}
+
+priv struct DaemonLaunch {
+    executable: str,
+    flag: str,
+    config: str,
+    timeout_ns: u64,
+    config_error: str,
+    timeout_error: str,
+    empty_reply_error: str,
+    closed_error: str,
+    start_error: str,
+}
+
+// Sends the config on stdin, then waits for `OK` or `ERR:<message>` on stdout.
+priv fn launch_daemon(launch: DaemonLaunch) needs { std.sys.Process, std.sys.Clock } fails { TransferError, std.sys.IoError } {
+    let cmd = std.sys.command(launch.executable)
+    cmd.args = [launch.flag.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    if (try child.write_all(launch.config)) is .Err(_) {
+        child.abort()
+        fail TransferError { message: launch.config_error.clone() }
+    }
+    child.close_stdin()
+
+    let timer = std.time.Timer.start()
+    let line_buf = std.bytes.Bytes.with_capacity(256u64)
+    let ready = false
+    let err_msg = ""
+    while !ready && err_msg.is_empty() {
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= launch.timeout_ns {
+            child.abort()
+            fail TransferError { message: launch.timeout_error.clone() }
+        }
+        let got = child.read_stdout_within(mut line_buf, launch.timeout_ns - elapsed) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let text = line_buf.to_str() ?? ""
+        if text.contains("\n") {
+            let first = text.split("\n")[0u64].trim()
+            if first == "OK" { ready = true }
+            else if first.starts_with("ERR:") { err_msg = first[4u64..first.len()].clone() }
+            else { err_msg = if first.is_empty() { launch.empty_reply_error.clone() } else { first } }
+            break
+        }
+        if got == 0u64 {
+            let trimmed = text.trim()
+            if trimmed == "OK" { ready = true }
+            else if trimmed.starts_with("ERR:") { err_msg = trimmed[4u64..trimmed.len()].clone() }
+            else { err_msg = if trimmed.is_empty() { launch.closed_error.clone() } else { trimmed } }
+            break
+        }
+    }
+    if ready {
+        let det = child.detach()
+        match move det {
+            .Ok(_) => (),
+            .Err(std.sys.IoDetachError { child: c, .. }) => { c.abort() },
+        }
+        return
+    }
+    child.abort()
+    fail TransferError { message: if err_msg.is_empty() { launch.start_error.clone() } else { err_msg } }
+}

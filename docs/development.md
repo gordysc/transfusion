@@ -44,11 +44,26 @@ hosts, byte-for-byte transfers, unusual filenames, recursive copies and errors.
 
 ## Architecture and storage providers
 
+The source folders depend on each other in one direction:
+
+| Folder | Holds | May use |
+| --- | --- | --- |
+| `src/cli/` | The entry point and command line | `src/app/` (to open the window), `src/storage/`, `src/support/` |
+| `src/app/` | The GUI | `src/storage/`, `src/support/` |
+| `src/storage/` | Requests, the dispatcher and one folder for each adapter | `src/support/` |
+| `src/support/` | Errors and helpers for sockets, daemons, files and bytes | Only the standard library |
+
+An adapter folder never uses another adapter folder. Put a helper that two adapters
+need in `src/support/`, or directly in `src/storage/` if it knows about remote addresses
+or requests. All files share one namespace, so the compiler does not check these rules.
+Some tests under `src/storage/` also drive the GUI model.
+
 The GUI in `src/app/window.blood` renders the panes and controls. The model in
 `src/app/desktop.blood` sends requests to a background worker and applies replies
 on the UI thread. The CLI in `src/cli/main.blood` builds the same requests.
 In `src/storage/storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
-and passes it the address without the scheme and the operation. The layer
+and passes it the address without the scheme and the operation. A `Request` also has
+a `Command` for actions such as cloud sign-in that are not file operations. The layer
 handles provider-specific paths, credentials, streaming and errors.
 
 The SFTP adapter uses the system OpenSSH tools. The S3 adapter uses AWS CLI v2

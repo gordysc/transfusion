@@ -1,0 +1,18 @@
+namespace transfusion
+
+priv fn child_path(base: str, name: str) -> str {
+    if base.ends_with("/") { "$base$name" } else { "$base/$name" }
+}
+
+// The checkout or build folder that holds the executable or its app bundle.
+priv fn checkout(executable: str) -> str {
+    let root = std.path.parent(executable) ?? ""
+    if root.ends_with("/Contents/MacOS") {
+        for _i in 0..3 { root = std.path.parent(root) ?? "" }
+    }
+    root
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return }
+}

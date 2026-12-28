@@ -47,7 +47,41 @@ priv enum Operation {
     Batch { steps: Vec<BatchStep>, stop_on_error: bool },
 }
 
-priv struct TransferError { message: str }
+// The S3 and rclone adapters both read these.
+priv struct S3Options {
+    provider: str = "",
+    account: str = "",
+    project: str = "",
+    home: str = "",
+    rclone_config: str = "",
+    rcd_idle_secs: u64 = 120u64,
+    rclone_extra_env: bool = false,
+    profile: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
+    rustfs: bool = false,
+    socket: str = "",
+    no_daemon: bool = false,
+    daemon_idle_secs: u64 = 300u64,
+    env: S3Env = S3Env {},
+}
+
+/// `Run` performs the request's `operation`. Cloud drives also accept `SignIn` and `SignOut`.
+/// The command line and the GUI worker handle the others before `dispatch`.
+@derive(Copy, Eq)
+priv enum Command { Run, SignIn, SignOut, SftpBatch, S3Batch, SftpDisconnect }
+
+priv struct Request {
+    command: Command = .Run,
+    secret: str = "",
+    env_password: Option<str> = .None,
+    ca_file: str = "",
+    no_daemon: bool = false,
+    remote: str,
+    operation: Operation,
+    options: SftpOptions,
+    s3: S3Options = S3Options {},
+}
 
 /// The adapter owns address parsing, authentication and file streaming.
 priv service Storage {
@@ -59,7 +93,7 @@ priv fn dispatch_other(scheme: str, address: str, request: Request) -> Response 
         fail Invalid { message: "The selected provider options do not match this URL." }
     }
     if drive_scheme(scheme) { return drive_request(scheme, address, request)? }
-    if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
+    if request.command != .Run { fail Invalid { message: "Sign-in requires a cloud drive address." } }
     match scheme {
         "s3" => {
             if request.options.password || !request.options.identity.is_empty() || !request.options.known_hosts.is_empty() {
@@ -95,7 +129,7 @@ priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.
         if !request.s3.provider.is_empty() || !request.s3.account.is_empty() || !request.s3.project.is_empty() {
             fail Invalid { message: "The selected provider options do not match this URL." }
         }
-        if !request.drive_auth.is_empty() { fail Invalid { message: "Sign-in requires a cloud drive address." } }
+        if request.command != .Run { fail Invalid { message: "Sign-in requires a cloud drive address." } }
         if request.s3.rustfs || !request.s3.profile.is_empty() || !request.s3.aws_region.is_empty() || !request.s3.endpoint_url.is_empty() {
             fail Invalid { message: "AWS options require an s3:// address." }
         }

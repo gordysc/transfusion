@@ -198,7 +198,7 @@ test "persistent desktop SFTP management checks destination in O(1)" {
     provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
         let slot: Option<SftpClient> = .None
         defer close_opt_sftp_client(move slot)
-        let disc = run_job_persistent(Request { drive_auth: "sftp-disconnect", remote: "sftp://box/~", operation: .List, options: SftpOptions {} }, mut slot)
+        let disc = run_job_persistent(Request { command: .SftpDisconnect, remote: "sftp://box/~", operation: .List, options: SftpOptions {} }, mut slot)
         assert disc.error.is_empty() && slot.is_none()
         assert can_check_version_o1("sftp://tester@127.0.0.1:22/big/renamed.txt")
         let .Some(port) = std.sys.Env.var("TF_PERSISTENT_SFTP_PORT") else { return }

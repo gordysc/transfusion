@@ -126,8 +126,8 @@ priv fn connection(s: Desktop, mut v: ui.View<Event>) {
                         if !editing {
                             caption(mut v, "Choose a local label, then sign in using your browser.")
                             v.row("drive-actions", ui.Box { gap: 10.0 }) { mut v =>
-                                action(mut v, "signin", "Sign in", .DriveAuth { action: "signin" })
-                                action(mut v, "signout", "Sign out locally", .DriveAuth { action: "signout" })
+                                action(mut v, "signin", "Sign in", .DriveAuth { action: .SignIn })
+                                action(mut v, "signout", "Sign out locally", .DriveAuth { action: .SignOut })
                             }
                             caption(mut v, "Connect reopens a signed-in account.")
                         }

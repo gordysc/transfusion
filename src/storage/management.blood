@@ -19,53 +19,6 @@ priv fn valid_mode(value: str) -> bool {
     true
 }
 
-priv fn begin_management(mut s: Desktop, kind: FileAction) {
-    if !idle(s) { return }
-    if kind == .Permissions { begin_permissions(mut s); return }
-    if s.remote.selected.len() != 1 { return }
-    let file = s.remote.items[s.remote.selected[0]]
-    if file.folder || file.link { return }
-    s.editing_file = .Some(kind)
-    s.file_value = match kind {
-        .Rename => file.name.clone(),
-        .Duplicate => "Copy of ${file.name}",
-        .Move => location(s.remote.path, true),
-        .Permissions | .Delete => "",
-    }
-}
-
-priv fn submit_management(mut s: Desktop) {
-    let .Some(kind) = s.editing_file else { return }
-    if kind == .Permissions { apply_permissions(mut s); return }
-    let file = s.remote.items[s.remote.selected[0]]
-    let source = child_path(s.remote.path, file.name)
-    let value = s.file_value.clone()
-    s.error = true
-    if kind == .Move {
-        let root = source[0..remote_start(source)].clone()
-        if !value.starts_with("/") && !(value == "~" || value.starts_with("~/")) {
-            s.status = "Enter a destination folder starting with / or ~."
-            return
-        }
-        if value.starts_with("~") {
-            value = if s.use_s3 || !s.scheme.is_empty() { if value == "~" { "/" } else { value[1..value.len()].clone() } } else { "/$value" }
-        }
-        value = child_path("$root${std.path.normalize(value)}", file.name)
-    } else if kind != .Delete {
-        if value.trim().is_empty() || value == "." || value == ".." || value.contains("/") {
-            s.status = "Enter one file name without a slash."
-            return
-        }
-        value = child_path(s.remote.path, value)
-    }
-    if value == source { s.status = "Choose a different name or folder."; return }
-    s.error = false
-    s.editing_file = .None
-    s.resume = .None
-    s.pending = .Some(storage_request(s, source, .Manage { kind, value }))
-    s.status = "Updating remote file…"
-}
-
 priv fn can_check_version_o1(target: str) -> bool {
     let split = target.find("://") ?? 0
     if split == 0 { return false }
@@ -79,13 +32,13 @@ priv fn can_check_version_o1(target: str) -> bool {
 }
 
 priv fn is_existing_non_regular_error(message: str) -> bool {
-    let lower = fold_case(message)
+    let lower = std.text.ascii_lower_str(message)
     lower.contains("not a regular file") || lower.contains("expected a regular remote") ||
         lower.contains("ambiguous or stale google drive name")
 }
 
 priv fn is_missing_remote_error(message: str) -> bool {
-    let lower = fold_case(message)
+    let lower = std.text.ascii_lower_str(message)
     lower.contains("remote file not found") || lower.contains("no such file") ||
         (lower.contains("can't ls:") && lower.contains("not found")) ||
         (lower.contains("404") && lower.contains("not found")) ||
@@ -118,23 +71,4 @@ priv fn check_destination(job: Request, target: str) needs { std.sys.Process, st
     for entry in listing.items {
         if entry.name == name { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
     }
-}
-
-priv fn manage_editor(s: Desktop, kind: FileAction, mut v: ui.View<Event>) {
-    let width = v.width()
-    let file = s.remote.items[s.remote.selected[0]]
-    let label = action_name(kind)
-    if kind == .Delete {
-        icon(mut v, "trash", 17.0, accent())
-        let prompt = fit(mut v, "Permanently delete ${file.name}?", width - 265.0, 14.0)
-        strong(mut v, prompt, 14.0)
-        space(mut v)
-    } else {
-        let field = field_style(mut v)
-        let title = if kind == .Move { "Move to folder" } else { label.clone() }
-        strong(mut v, title, 13.0)
-        v.field("name", "Destination", s.file_value, field) { move value => Event.FileValue { value } }
-    }
-    button(mut v, "cancel", "Cancel", .Cancel, false)
-    button(mut v, "apply", label, .ApplyFile, true)
 }

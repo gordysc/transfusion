@@ -6,6 +6,9 @@ priv fn drive_scheme(name: str) -> bool {
     name == "dropbox" || name == "gdrive" || name == "onedrive" || name == "business" || name == "box"
 }
 
+// Every scheme that rclone serves.
+priv fn cloud_scheme(name: str) -> bool { drive_scheme(name) || name == "azure" || name == "swift" || name == "rackspace" }
+
 priv fn drive_backend(scheme: str) -> str {
     if scheme == "gdrive" { "drive" }
     else if scheme == "business" { "onedrive" }
@@ -93,7 +96,7 @@ priv fn drive_verify_conf(conf_path: str, scheme: str) needs { std.sys.Fs } fail
 }
 
 priv fn drive_map_error(raw: str) -> str {
-    let low = rcd_ascii_lower_str(raw)
+    let low = std.text.ascii_lower_str(raw)
     if low.contains("aadsts") || low.contains("consent") {
         return "Microsoft consent required. Ask your administrator to approve rclone, then sign in again."
     }
@@ -236,7 +239,7 @@ priv fn drive_is_case_insensitive_dir(dir: str) -> bool needs { std.sys.Fs } {
     }
     rcd_close_fd_quiet(move fd)
     let insensitive = std.sys.Fs.exists(upper) ?? std.os.macos()
-    rcd_remove_quiet(lower)
+    remove_quiet(lower)
     insensitive
 }
 
@@ -323,7 +326,7 @@ priv fn drive_rcd_get_recursive(mut client: RcdClient, scheme: str, parts: Vec<s
             // Google Drive duplicate sibling IDs use the ID-based parallel copyid walker in drives.py.
             return .Fallback
         }
-        let cf = fold_case(rel)
+        let cf = std.text.ascii_lower_str(rel)
         if !seen_cf.insert(cf) { has_case_collision = true }
         if row.IsDir { dirs.push(rel.clone()) }
         else { has_files = true }
@@ -333,7 +336,7 @@ priv fn drive_rcd_get_recursive(mut client: RcdClient, scheme: str, parts: Vec<s
         return .Error { message: "Cannot read the drive response or local files. Check paths, permissions and sign-in." }
     }
     if has_case_collision && drive_is_case_insensitive_dir(abs_dest) {
-        rcd_remove_quiet(abs_dest)
+        remove_quiet(abs_dest)
         return .Error { message: "Conflicting local file names." }
     }
     if has_files {
@@ -500,7 +503,7 @@ priv fn drive_try_rcd(scheme: str, account: str, parts: Vec<str>, action: str, v
                 return .Done { response: Response { text: std.json.encode(ver) } }
             },
             .RemoteError { message, .. } => {
-                let low = rcd_ascii_lower_str(message)
+                let low = std.text.ascii_lower_str(message)
                 if low.contains("not found") || low.contains("no such") {
                     return .Error { message: "Remote file not found." }
                 }
@@ -755,8 +758,14 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
     let path = cloud_path(address)?
     let value = ""
     let action = match job.operation {
-        .List | .Browse => if job.drive_auth.is_empty() { "ls" } else { job.drive_auth.clone() },
-        .BrowseTree => if job.drive_auth.is_empty() { "ls-tree" } else { fail Invalid { message: "Sign-in does not support tree listing." } },
+        .List | .Browse => match job.command {
+            .Run => "ls",
+            .SignIn => "signin",
+            .SignOut => "signout",
+            // The callers handle these before they dispatch a request.
+            .SftpBatch | .S3Batch | .SftpDisconnect => fail Invalid { message: "Unsupported cloud operation." },
+        },
+        .BrowseTree => if job.command == .Run { "ls-tree" } else { fail Invalid { message: "Sign-in does not support tree listing." } },
         .MakeDirectory => "mkdir",
         .RemoveEmpty => "rmdir",
         .Upload { local, recursive } => { value = local_operand(local)?; if recursive { "put-r" } else { "put" } },

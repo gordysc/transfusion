@@ -52,56 +52,6 @@ priv struct DaemonResponse {
     results: Vec<str> = [],
 }
 
-priv fn self_effective_uid() -> Option<u32> needs { std.sys.Unix, std.sys.Net } {
-    let pair = try std.sys.Unix.pair()
-    match move pair {
-        .Ok((a, b)) => {
-            let uid = match try std.sys.Unix.peer(a) {
-                .Ok(p) => .Some(p.uid()),
-                .Err(_) => .None,
-            }
-            std.sys.Net.close_quiet(move a)
-            std.sys.Net.close_quiet(move b)
-            uid
-        },
-        .Err(_) => .None,
-    }
-}
-
-priv fn socket_write_frame(fd: std.os.Fd, json: str) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = std.bytes.Bytes.with_capacity(4u64)
-    hdr.push_u32_be(json.len().to_u32())
-    std.sys.Net.send(fd, hdr.view_of())?
-    let payload: [u8] = json
-    if payload.len > 0u64 {
-        std.sys.Net.send(fd, payload)?
-    }
-}
-
-priv fn socket_read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, need: u64) needs { std.sys.Net } fails { std.sys.IoError, TransferError } {
-    buf.clear()
-    while buf.len() < need {
-        let want = std.num.min(need - buf.len(), 65536u64)
-        let got = std.sys.Net.recv_upto(fd, mut buf, want)?
-        if got == 0u64 { fail TransferError { message: "SFTP session closed unexpectedly" } }
-    }
-}
-
-priv fn socket_read_frame(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, TransferError } {
-    let hdr = std.bytes.Bytes.with_capacity(4u64)
-    socket_read_exact(fd, mut hdr, 4u64)?
-    let pos: u64 = 0u64
-    let len = wire_u32(hdr.view_of(), mut pos)?.to_u64()
-    if len == 0u64 || len > SFTP_DAEMON_MAX_FRAME {
-        fail TransferError { message: "Invalid SFTP session IPC frame size" }
-    }
-    let body = std.bytes.Bytes.with_capacity(len)
-    socket_read_exact(fd, mut body, len)?
-    body.to_str() catch {
-        std.Malformed { .. } => fail TransferError { message: "Invalid UTF-8 in SFTP session IPC frame" },
-    }
-}
-
 priv fn batch_steps_to_daemon_ops(steps: Vec<BatchStep>) -> Vec<DaemonOp> fails { Invalid } {
     let ops: Vec<DaemonOp> = Vec.with_capacity(steps.len())
     for step in steps {
@@ -184,22 +134,6 @@ priv fn resolve_batch_remote_path(raw: str, server_target: str, server_port: str
     }
     check_sftp_path(raw)?
     raw.clone()
-}
-
-priv fn write_out_quiet(s: str) -> bool needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn socket_write_frame_quiet(fd: std.os.Fd, json: str) -> bool needs { std.sys.Net } {
-    try { socket_write_frame(fd, json)?; true } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
-    let _ = std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return }
 }
 
 // Execute a list of SFTP operations on a live client, automatically pipelining
@@ -477,7 +411,7 @@ priv fn run_sftp_daemon() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Uni
         }
 
         let frame_res: Result<str, TransferError> = try {
-            try { socket_read_frame(conn)? } catch {
+            try { socket_read_frame(conn, SFTP_DAEMON_MAX_FRAME, "SFTP")? } catch {
                 TransferError { message } => fail TransferError { message },
                 std.sys.IoError { kind, .. } => fail TransferError { message: "IPC read error ($kind)" },
             }
@@ -512,29 +446,8 @@ priv fn run_sftp_daemon() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Uni
 
 // --- Client-side daemon IPC helpers ---
 
-priv fn daemon_executable() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let exe = std.sys.Process.self_path()?
-    let leaf = std.path.file_name(exe) ?? ""
-    if leaf == "transfusion" { return exe }
-    if std.sys.Env.var("TRANSFUSION_DOCKER_BINARY") is .Some(bin) {
-        if !bin.is_empty() && (std.sys.Fs.exists(bin) ?? false) { return bin }
-    }
-    if std.sys.Fs.exists("./transfusion") ?? false { return "./transfusion" }
-    fail std.sys.io(.NotFound, "transfusion")
-}
-
 priv fn daemon_spawn(server: Endpoint, options: SftpOptions) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { TransferError, std.sys.IoError } {
-    let exe = daemon_executable()?
-    let cmd = std.sys.command(exe)
-    cmd.args = ["--sftp-daemon"]
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Null,
-        own_group: false,
-        reset_sigpipe: true,
-        detached: true,
-    })?
+    let executable = daemon_executable(std.sys.Env.var("TRANSFUSION_DOCKER_BINARY") ?? "")?
     let start = DaemonStart {
         socket: options.socket.clone(),
         target: server.target.clone(),
@@ -547,54 +460,17 @@ priv fn daemon_spawn(server: Endpoint, options: SftpOptions) needs { std.sys.Pro
         prompt_env: options.prompt_env.clone(),
         io_timeout_ns: options.io_timeout_ns,
     }
-    let payload = std.json.encode(start)
-    let send_res = try child.write_all(payload)
-    if send_res is .Err(_) {
-        child.abort()
-        fail TransferError { message: "Could not initialize SFTP session daemon" }
-    }
-    child.close_stdin()
-
-    let timeout_ns = if options.password { SFTP_PASSWORD_HANDSHAKE_TIMEOUT_NS } else { SFTP_HANDSHAKE_TIMEOUT_NS }
-    let timer = std.time.Timer.start()
-    let line_buf = std.bytes.Bytes.with_capacity(256u64)
-    let ready = false
-    let err_msg = ""
-    while !ready && err_msg.is_empty() {
-        let elapsed = timer.elapsed_ns()
-        if elapsed >= timeout_ns {
-            child.abort()
-            fail TransferError { message: "Timed out starting SFTP session" }
-        }
-        let got = child.read_stdout_within(mut line_buf, timeout_ns - elapsed) catch {
-            std.sys.IoError { .. } => 0u64,
-        }
-        let text = line_buf.to_str() ?? ""
-        if text.contains("\n") {
-            let first = text.split("\n")[0u64].trim()
-            if first == "OK" { ready = true }
-            else if first.starts_with("ERR:") { err_msg = first[4u64..first.len()].clone() }
-            else { err_msg = if first.is_empty() { "SFTP session daemon failed" } else { first } }
-            break
-        }
-        if got == 0u64 {
-            let trimmed = text.trim()
-            if trimmed == "OK" { ready = true }
-            else if trimmed.starts_with("ERR:") { err_msg = trimmed[4u64..trimmed.len()].clone() }
-            else { err_msg = if trimmed.is_empty() { "SFTP session closed during handshake" } else { trimmed } }
-            break
-        }
-    }
-    if ready {
-        let det = child.detach()
-        match move det {
-            .Ok(_) => (),
-            .Err(std.sys.IoDetachError { child: c, .. }) => { c.abort() },
-        }
-        return
-    }
-    child.abort()
-    fail TransferError { message: if err_msg.is_empty() { "Failed to start SFTP session" } else { err_msg } }
+    launch_daemon(DaemonLaunch {
+        executable,
+        flag: "--sftp-daemon",
+        config: std.json.encode(start),
+        timeout_ns: if options.password { SFTP_PASSWORD_HANDSHAKE_TIMEOUT_NS } else { SFTP_HANDSHAKE_TIMEOUT_NS },
+        config_error: "Could not initialize SFTP session daemon",
+        timeout_error: "Timed out starting SFTP session",
+        empty_reply_error: "SFTP session daemon failed",
+        closed_error: "SFTP session closed during handshake",
+        start_error: "Failed to start SFTP session",
+    })?
 }
 
 priv fn daemon_connect_or_start(server: Endpoint, options: SftpOptions) -> std.os.Fd needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env } fails { TransferError, std.sys.IoError } {
@@ -619,7 +495,7 @@ priv fn daemon_connect_or_start(server: Endpoint, options: SftpOptions) -> std.o
 
 priv fn daemon_roundtrip(fd: std.os.Fd, req: DaemonRequest) -> DaemonResponse needs { std.sys.Net } fails { TransferError, std.sys.IoError } {
     socket_write_frame(fd, std.json.encode(req))?
-    let raw = socket_read_frame(fd)?
+    let raw = socket_read_frame(fd, SFTP_DAEMON_MAX_FRAME, "SFTP")?
     std.json.decode<DaemonResponse>(raw) catch {
         std.json.Bad { .. } => fail TransferError { message: "Invalid reply from SFTP session daemon" },
     }
