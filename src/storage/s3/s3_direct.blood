@@ -1,0 +1,451 @@
+namespace transfusion
+
+// S3 operations on the direct client.
+
+priv const S3_MAX_SINGLE_PUT_BYTES: u64 = 5368709120
+
+priv fn s3_direct_list_page(
+    mut client: S3Client,
+    bucket: str,
+    base_prefix: str,
+    deep: bool,
+    max_keys: u64,
+    token: str,
+) -> ListPage needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let params: Vec<S3Param> = [
+        S3Param { key: "list-type", value: "2" },
+        S3Param { key: "prefix", value: base_prefix.clone() },
+    ]
+    if !deep { params.push(S3Param { key: "delimiter", value: "/" }) }
+    if max_keys > 0 { params.push(S3Param { key: "max-keys", value: "$max_keys" }) }
+    if !token.is_empty() { params.push(S3Param { key: "continuation-token", value: token.clone() }) }
+    let resp = s3_do_request(mut client, "GET", bucket, "", params, [], "", 0, empty_body, "")?
+    s3_check_status(resp, false)?
+    parse_list_objects_xml(resp.body)?
+}
+
+priv fn s3_direct_list(
+    mut client: S3Client,
+    bucket: str,
+    base_prefix: str,
+    deep: bool,
+    max_keys: u64,
+) -> Objects needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let folders: Vec<str> = []
+    let files: Vec<Vec<str>> = []
+    let token = ""
+    loop {
+        let page = s3_direct_list_page(mut client, bucket, base_prefix, deep, max_keys, token)?
+        for f in move page.folders { folders.push(move f) }
+        for f in move page.files { files.push(move f) }
+        if max_keys > 0 || !page.truncated || page.next_token.is_empty() { break }
+        token = move page.next_token
+    }
+    Objects { folders, files }
+}
+
+priv fn s3_direct_version(
+    mut client: S3Client,
+    path: ObjectPath,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+    let empty_body: [u8; 0] = []
+    let page = s3_direct_list_page(mut client, path.bucket, path.key, false, 20, "") catch {
+        TransferError { message } => {
+            if message.contains("Access denied") {
+                let resp = s3_do_request(mut client, "HEAD", path.bucket, path.key, [], [], "", 0, empty_body, "")?
+                s3_check_status(resp, false)?
+                let size: u64 = if resp.content_length >= 0 { resp.content_length.to_u64() } else { 0 }
+                return std.json.encode(FileVersion { etag: resp.etag, size })
+            }
+            fail TransferError { message }
+        },
+        _ => ?,
+    }
+    match resolve_s3_version_probe(VersionProbe { truncated: page.truncated, folders: page.folders, files: page.files }, path.key)? {
+        .File { version } => std.json.encode(version),
+        .Folder => fail TransferError { message: "Expected a regular remote file" },
+        .Missing => fail TransferError { message: "Remote file not found" },
+        .CheckFolderPrefix => {
+            let sub = s3_direct_list_page(mut client, path.bucket, prefix(path.key), false, 1, "")?
+            if !sub.files.is_empty() || !sub.folders.is_empty() {
+                fail TransferError { message: "Expected a regular remote file" }
+            }
+            fail TransferError { message: "Remote file not found" }
+        },
+    }
+}
+
+priv fn s3_direct_batch_delete(
+    mut client: S3Client,
+    bucket: str,
+    steps: Vec<BatchStep>,
+    stop_on_error: bool,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let keys = s3_batch_keys(bucket, steps)?
+    if keys.is_empty() { return Response {} }
+    let completed: u64 = 0u64
+    let failures: Vec<StepError> = []
+    for (start, end) in s3_delete_chunks(keys, 1000u64, 524288u64) {
+        let xml = build_delete_objects_xml(keys, start, end)
+        let body_bytes: [u8] = xml
+        let hdrs: Vec<S3Header> = [
+            S3Header { name: "Content-Type", value: "application/xml" },
+            S3Header { name: "Content-MD5", value: md5_base64(body_bytes) },
+        ]
+        let params: Vec<S3Param> = [S3Param { key: "delete", value: "" }]
+        let resp = try {
+            s3_do_request(mut client, "POST", bucket, "", params, hdrs, "", 0u64, body_bytes, "")?
+        } catch {
+            S3Fallback {} => {
+                if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: "S3 batch delete interrupted." })
+                    j += 1u64
+                }
+                break
+            },
+            TransferError { message } => {
+                if completed == 0u64 && failures.is_empty() { fail TransferError { message } }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: message.clone() })
+                    j += 1u64
+                }
+                break
+            },
+            _ => ?,
+        }
+        let xml_errors: Vec<Vec<str>> = if resp.status == 200 && resp.body.contains("DeleteResult") {
+            parse_delete_objects_xml(resp.body) catch {
+                TransferError { message } => {
+                    if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                    let j = start
+                    while j < keys.len() {
+                        failures.push(StepError { index: j, message: message.clone() })
+                        j += 1u64
+                    }
+                    break
+                },
+            }
+        } else {
+            let status_err = ""
+            let status_fb = false
+            try { s3_check_status(resp, false)? } catch {
+                S3Fallback {} => { status_fb = true },
+                TransferError { message } => { status_err = message },
+            }
+            if status_fb {
+                if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: "S3 batch delete redirected." })
+                    j += 1u64
+                }
+                break
+            }
+            if !status_err.is_empty() {
+                if completed == 0u64 && failures.is_empty() {
+                    if status_err.contains("MissingContentMD5") || status_err.contains("InvalidRequest") || status_err.contains("NotImplemented") {
+                        fail S3Fallback {}
+                    }
+                    fail TransferError { message: status_err }
+                }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: status_err.clone() })
+                    j += 1u64
+                }
+                break
+            }
+            []
+        }
+        let chunk_failures = s3_batch_error_indices(keys, start, end, xml_errors)
+        let chunk_len = end - start
+        if chunk_failures.len() <= chunk_len {
+            completed += chunk_len - chunk_failures.len()
+        }
+        let had_err = !chunk_failures.is_empty()
+        for f in move chunk_failures { failures.push(move f) }
+        if stop_on_error && had_err { break }
+    }
+    Response { completed, failures }
+}
+
+priv fn s3_direct_put_file_result(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let st = std.sys.Fs.lstat(local) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Cannot read local file: $local" },
+    }
+    if st.kind == .Symlink {
+        // Match aws s3 cp --no-follow-symlinks behavior cleanly.
+        fail TransferError { message: "Cannot upload a symbolic link: $local" }
+    }
+    if st.kind != .File {
+        fail Invalid { message: "Select a regular file or use -r for a directory." }
+    }
+    if st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "PUT", bucket, key, [], [], local, st.len, empty_body, "")?
+    s3_check_status(resp, false)?
+    S3BatchItemResult { ok: true, etag: resp.etag, size: st.len }
+}
+
+priv fn s3_direct_put_file(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let _ = s3_direct_put_file_result(mut client, bucket, key, local)?
+}
+
+priv fn s3_direct_put_marker(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "PUT", bucket, key, [], [], "", 0, empty_body, "")?
+    s3_check_status(resp, false)?
+}
+
+priv fn s3_direct_get_file_result(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let resp = s3_do_request(mut client, "GET", bucket, key, [], [], "", 0, empty_body, local)?
+    s3_check_status(resp, false)?
+    let size: u64 = if resp.content_length >= 0 {
+        resp.content_length.to_u64()
+    } else {
+        match try std.sys.Fs.lstat(local) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+    }
+    S3BatchItemResult { ok: true, etag: resp.etag, size }
+}
+
+priv fn s3_direct_get_file(
+    mut client: S3Client,
+    bucket: str,
+    key: str,
+    local: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let _ = s3_direct_get_file_result(mut client, bucket, key, local)?
+}
+
+priv fn s3_direct_version_result(
+    mut client: S3Client,
+    path: ObjectPath,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { S3Fallback } {
+    let raw = try { s3_direct_version(mut client, path)? } catch {
+        S3Fallback {} => fail S3Fallback {},
+        Invalid { message } => return S3BatchItemResult { ok: false, error: message },
+        TransferError { message } => return S3BatchItemResult { ok: false, error: message },
+        std.sys.IoError { kind, path: p } => return S3BatchItemResult { ok: false, error: "I/O error $kind ($p)" },
+    }
+    let decoded = std.json.decode<FileVersion>(raw) catch {
+        std.json.Bad { .. } => return S3BatchItemResult { ok: false, error: "Invalid S3 version response." },
+    }
+    S3BatchItemResult { ok: true, etag: decoded.etag, size: decoded.size }
+}
+
+// --- Run any operation ---
+
+priv fn execute_s3_direct_on_pool(
+    pool: std.sync.Channel<S3Client>,
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    path: ObjectPath,
+    operation: Operation,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+        let empty_body: [u8; 0] = []
+
+        if operation is .Batch { steps, stop_on_error } {
+            if steps.is_empty() { return Response {} }
+            if steps[0].op is .Delete {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                return s3_direct_batch_delete(mut client, path.bucket, steps, stop_on_error)?
+            }
+            if steps[0].op is .Version {
+                let ops = s3_batch_steps_to_ops(path.bucket, steps)?
+                let results = s3_run_pooled_batch_ops(pool, cfg, ep, path.bucket, ops)?
+                return Response { text: std.json.encode(results), completed: results.len() }
+            }
+            let ops = s3_batch_steps_to_ops(path.bucket, steps)?
+            let results = s3_run_pooled_batch_ops(pool, cfg, ep, path.bucket, ops)?
+            return s3_batch_results_to_response(results, stop_on_error)
+        }
+
+        if operation is .Upload { local, recursive } {
+            let file = local_operand(local)?
+            if recursive {
+                let jobs: Vec<S3TransferJob> = []
+                collect_upload_jobs(file, prefix(path.key), mut jobs)?
+                for j in jobs {
+                    if !j.is_marker {
+                        let st = std.sys.Fs.lstat(j.local)?
+                        if st.kind == .File && st.len > S3_MAX_SINGLE_PUT_BYTES { fail S3Fallback {} }
+                    }
+                }
+                s3_run_pooled_jobs(pool, cfg, ep, path.bucket, true, move jobs)?
+                return Response {}
+            }
+            if path.key.is_empty() || path.key.ends_with("/") {
+                fail Invalid { message: "Include a file name in the S3 key." }
+            }
+            let client = s3_pool_checkout(pool, cfg, ep)
+            defer s3_pool_checkin(pool, move client)
+            s3_direct_put_file(mut client, path.bucket, path.key, file)?
+            return Response {}
+        }
+
+        if operation is .Download { local, recursive } {
+            let file = local_operand(local)?
+            if recursive {
+                let base = prefix(path.key)
+                let objects = {
+                    let client = s3_pool_checkout(pool, cfg, ep)
+                    defer s3_pool_checkin(pool, move client)
+                    s3_direct_list(mut client, path.bucket, base, true, 0)?
+                }
+                if objects.files.is_empty() {
+                    fail TransferError { message: "No objects found under this prefix." }
+                }
+                let names: Vec<str> = []
+                let jobs: Vec<S3TransferJob> = []
+                for row in objects.files {
+                    if row.len() < 2 || row.len() > 4 { fail Invalid { message: "Invalid S3 object entry." } }
+                    let rel = relative_key(row[0], base)?
+                    names.push(rel.clone())
+                    if !rel.is_empty() && !rel.ends_with("/") {
+                        jobs.push(S3TransferJob { local: child_path(file, rel), key: row[0].clone(), is_marker: false })
+                    }
+                }
+                std.sys.Fs.create_dir(file)?
+                for name in names {
+                    if name.is_empty() { continue }
+                    let dest = child_path(file, name)
+                    if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
+                    std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
+                    if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
+                }
+                let seen: std.Set<str> = std.Set.new()
+                for name in names {
+                    if name.is_empty() || name.ends_with("/") { continue }
+                    let k = if std.os.macos() { std.text.ascii_lower_str(name) } else { name.clone() }
+                    if seen.contains(k) { fail TransferError { message: "Conflicting local path: $name" } }
+                    let _ = seen.insert(k)
+                }
+                s3_run_pooled_jobs(pool, cfg, ep, path.bucket, false, move jobs)?
+                return Response {}
+            }
+            if path.key.is_empty() || path.key.ends_with("/") {
+                fail Invalid { message: "Include a file name in the S3 key." }
+            }
+            let client = s3_pool_checkout(pool, cfg, ep)
+            defer s3_pool_checkin(pool, move client)
+            s3_direct_get_file(mut client, path.bucket, path.key, file)?
+            return Response {}
+        }
+
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
+
+        match operation {
+            .List | .Browse => {
+                let base = prefix(path.key)
+                let objects = s3_direct_list(mut client, path.bucket, base, false, 0)?
+                return object_listing(objects, base)?
+            },
+            .BrowseTree => {
+                let base = prefix(path.key)
+                let objects = s3_direct_list(mut client, path.bucket, base, true, 0)?
+                return object_tree_listing(objects, base)?
+            },
+            .Version => {
+                return Response { text: s3_direct_version(mut client, path)? }
+            },
+            .Range { local, span, etag } => {
+                let dest = local_operand(local)?
+                let hdrs: Vec<S3Header> = [S3Header { name: "Range", value: "bytes=$span" }]
+                if !etag.is_empty() { hdrs.push(S3Header { name: "If-Match", value: etag.clone() }) }
+                let resp = s3_do_request(mut client, "GET", path.bucket, path.key, [], hdrs, "", 0, empty_body, dest)?
+                s3_check_status(resp, true)?
+            },
+            .MakeDirectory => {
+                if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
+                s3_direct_put_marker(mut client, path.bucket, prefix(path.key))?
+            },
+            .RemoveEmpty => {
+                if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
+                let base = prefix(path.key)
+                // Only need at most 2 keys (the folder marker itself + 1 child) to prove non-emptiness in O(1).
+                let objects = s3_direct_list(mut client, path.bucket, base, false, 2)?
+                if !object_listing(objects, base)?.items.is_empty() {
+                    fail Invalid { message: "Folder no longer empty" }
+                }
+                let resp = s3_do_request(mut client, "DELETE", path.bucket, base, [], [], "", 0, empty_body, "")?
+                s3_check_status(resp, false)?
+            },
+            .Manage { kind, value } => {
+                if path.key.is_empty() || path.key.ends_with("/") || kind == .Permissions {
+                    fail Invalid { message: "Choose an S3 file." }
+                }
+                if kind != .Delete {
+                    if !value.starts_with("s3://${path.bucket}/") {
+                        fail Invalid { message: "Choose a location in this bucket." }
+                    }
+                    let dest = object_path(value[5..value.len()])?
+                    let copy_source = "/${sigv4_uri_encode(path.bucket, true)}/${sigv4_uri_encode(path.key, false)}"
+                    let hdrs: Vec<S3Header> = [S3Header { name: "x-amz-copy-source", value: copy_source }]
+                    let copy_resp = s3_do_request(mut client, "PUT", dest.bucket, dest.key, [], hdrs, "", 0, empty_body, "")?
+                    s3_check_status(copy_resp, false)?
+                }
+                if kind != .Duplicate {
+                    try {
+                        let del_resp = s3_do_request(mut client, "DELETE", path.bucket, path.key, [], [], "", 0, empty_body, "")?
+                        s3_check_status(del_resp, false)?
+                    } catch {
+                        S3Fallback {} => {
+                            if kind == .Delete { fail S3Fallback {} }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                        TransferError { message } => {
+                            if kind == .Delete { fail TransferError { message } }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                        std.sys.IoError { .. } => {
+                            if kind == .Delete { fail TransferError { message: "Could not delete S3 object." } }
+                            fail TransferError { message: "Copy created. Could not confirm deletion of original. Refresh both locations." }
+                        },
+                    }
+                }
+            },
+            .Upload { .. } | .Download { .. } | .Batch { .. } => (),
+        }
+        Response {}
+}
+
+priv fn execute_s3_direct(
+    cfg: S3DirectConfig,
+    path: ObjectPath,
+    operation: Operation,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let ep = resolve_s3_endpoint(cfg, path.bucket)?
+    let pool = std.sync.Channel.new<S3Client>(S3_PARALLEL_WORKERS)
+    defer std.sync.Channel.close_drain(move pool) { move c => s3_client_close(move c) }
+    execute_s3_direct_on_pool(pool, cfg, ep, path, operation)?
+}

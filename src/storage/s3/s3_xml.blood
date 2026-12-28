@@ -1,0 +1,386 @@
+namespace transfusion
+
+// Streaming XML parser and writer for ListObjectsV2, DeleteObjects and S3 errors.
+
+priv struct S3ErrorInfo { code: str = "", message: str = "" }
+
+priv struct ListPage {
+    folders: Vec<str> = [],
+    files: Vec<Vec<str>> = [],
+    truncated: bool = false,
+    next_token: str = "",
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let acc: u64 = 0
+    let bs: [u8] = s
+    for b in bs {
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn xml_unescape(s: str) -> str from {} {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 38 {
+            let semi = s.find_from(";", i + 1) ?? n
+            if semi < n && semi - i <= 12 {
+                let ent = s[i + 1..semi]
+                if ent == "amp" { out.push_byte(38u8); i = semi + 1; continue }
+                if ent == "lt" { out.push_byte(60u8); i = semi + 1; continue }
+                if ent == "gt" { out.push_byte(62u8); i = semi + 1; continue }
+                if ent == "quot" { out.push_byte(34u8); i = semi + 1; continue }
+                if ent == "apos" { out.push_byte(39u8); i = semi + 1; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    if parse_hex_u64(ent[2..ent.len()]) is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") {
+                    let parsed: Option<u64> = try std.num.parse_u64(ent[1..ent.len()])
+                    if parsed is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn xml_slice_eq_local(xml: str, start: u64, end: u64, target: str) -> bool {
+    let s = start
+    let bs: [u8] = xml
+    let i = start
+    while i < end {
+        if bs[i] == 58 { s = i + 1 }
+        i += 1
+    }
+    let len = end - s
+    if len != target.len() { return false }
+    let tb: [u8] = target
+    let j: u64 = 0
+    while j < len {
+        if bs[s + j] != tb[j] { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn xml_slice_has_amp(xml: str, start: u64, end: u64) -> bool {
+    let bs: [u8] = xml
+    let i = start
+    while i < end {
+        if bs[i] == 38 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn xml_unescape_slice(xml: str, start: u64, end: u64) -> str {
+    let slice = xml[start..end].clone()
+    if !xml_slice_has_amp(xml, start, end) { return slice }
+    xml_unescape(slice)
+}
+
+priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
+    if xml.contains("<!DOCTYPE") {
+        fail TransferError { message: "Invalid S3 listing XML." }
+    }
+    let page = ListPage {}
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0
+    let seen_root = false
+    let in_contents = false
+    let in_common_prefixes = false
+    let cur_key = ""
+    let cur_size = "0"
+    let cur_etag = ""
+    let cur_modified = ""
+
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt >= n { break }
+        if lt + 1 >= n { break }
+        let next_b = bs[lt + 1]
+        // Processing instruction <?...?>
+        if next_b == 63 {
+            let end_pi = xml.find_from("?>", lt + 2) ?? n
+            pos = if end_pi < n { end_pi + 2 } else { n }
+            continue
+        }
+        // Comment <!--...--> or declaration <!...>
+        if next_b == 33 {
+            if lt + 3 < n && bs[lt + 2] == 45 && bs[lt + 3] == 45 {
+                let end_c = xml.find_from("-->", lt + 4) ?? n
+                pos = if end_c < n { end_c + 3 } else { n }
+            } else {
+                let end_d = xml.find_from(">", lt + 2) ?? n
+                pos = if end_d < n { end_d + 1 } else { n }
+            }
+            continue
+        }
+        let gt = xml.find_from(">", lt + 1) ?? n
+        if gt >= n { break }
+        // Closing tag </Name>
+        if next_b == 47 {
+            let cs = lt + 2
+            let ce = gt
+            while cs < ce && (bs[cs] == 32 || bs[cs] == 9) { cs += 1 }
+            while ce > cs && (bs[ce - 1] == 32 || bs[ce - 1] == 9) { ce -= 1 }
+            if in_contents && xml_slice_eq_local(xml, cs, ce, "Contents") {
+                if !cur_key.is_empty() {
+                    page.files.push([cur_key.clone(), cur_size.clone(), cur_etag.clone(), cur_modified.clone()])
+                }
+                in_contents = false
+            } else if in_common_prefixes && xml_slice_eq_local(xml, cs, ce, "CommonPrefixes") {
+                in_common_prefixes = false
+            }
+            pos = gt + 1
+            continue
+        }
+        // Opening tag <Name ...> or <Name .../>
+        let self_close = gt > lt + 1 && bs[gt - 1] == 47
+        let name_start = lt + 1
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32 && bs[name_end] != 9 &&
+            bs[name_end] != 10 && bs[name_end] != 13 && bs[name_end] != 47 {
+            name_end += 1
+        }
+        pos = gt + 1
+        if !seen_root && xml_slice_eq_local(xml, name_start, name_end, "ListBucketResult") {
+            seen_root = true
+            continue
+        }
+        if self_close { continue }
+        if !in_contents && !in_common_prefixes {
+            if xml_slice_eq_local(xml, name_start, name_end, "Contents") {
+                in_contents = true
+                cur_key = ""
+                cur_size = "0"
+                cur_etag = ""
+                cur_modified = ""
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "CommonPrefixes") {
+                in_common_prefixes = true
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "IsTruncated") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                let val = xml_unescape_slice(xml, pos, end_lt)
+                page.truncated = std.text.ascii_lower_str(val.trim()) == "true"
+                pos = end_lt
+                continue
+            }
+            if xml_slice_eq_local(xml, name_start, name_end, "NextContinuationToken") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                page.next_token = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+                continue
+            }
+            continue
+        }
+        if in_contents {
+            if xml_slice_eq_local(xml, name_start, name_end, "Key") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_key = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Size") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_size = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "ETag") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_etag = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "LastModified") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_modified = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        } else if in_common_prefixes && xml_slice_eq_local(xml, name_start, name_end, "Prefix") {
+            let end_lt = xml.find_from("<", pos) ?? n
+            let val = xml_unescape_slice(xml, pos, end_lt)
+            if !val.is_empty() { page.folders.push(move val) }
+            pos = end_lt
+        }
+    }
+    if !seen_root {
+        fail TransferError { message: "Invalid S3 listing XML." }
+    }
+    page
+}
+
+priv fn parse_s3_error_xml(xml: str) -> S3ErrorInfo {
+    let info = S3ErrorInfo {}
+    if xml.is_empty() || !xml.contains("<Error") { return info }
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt + 1 >= n { break }
+        let gt = xml.find_from(">", lt + 1) ?? n
+        if gt >= n { break }
+        if bs[lt + 1] == 47 || bs[lt + 1] == 63 || bs[lt + 1] == 33 {
+            pos = gt + 1
+            continue
+        }
+        let self_close = gt > lt + 1 && bs[gt - 1] == 47
+        let name_start = lt + 1
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32 && bs[name_end] != 47 { name_end += 1 }
+        pos = gt + 1
+        if !self_close {
+            if info.code.is_empty() && xml_slice_eq_local(xml, name_start, name_end, "Code") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                info.code = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if info.message.is_empty() && xml_slice_eq_local(xml, name_start, name_end, "Message") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                info.message = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        }
+    }
+    info
+}
+
+// --- DeleteObjects ---
+
+priv fn xml_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn build_delete_objects_xml(keys: Vec<str>, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity((end - start) * 48u64 + 128u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>")
+    let i = start
+    while i < end {
+        out.push_str("<Object><Key>")
+        xml_escape_into(mut out, keys[i])
+        out.push_str("</Key></Object>")
+        i += 1u64
+    }
+    out.push_str("</Delete>")
+    out.to_str() ?? ""
+}
+
+priv fn parse_delete_objects_xml(xml: str) -> Vec<Vec<str>> fails { TransferError } {
+    if xml.contains("<!DOCTYPE") || xml.contains("<!doctype") {
+        fail TransferError { message: "Unsupported XML document from S3." }
+    }
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0u64
+    let seen_root = false
+    let in_error = false
+    let cur_key = ""
+    let cur_code = ""
+    let cur_msg = ""
+    let errs: Vec<Vec<str>> = []
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt + 1u64 >= n { break }
+        let gt = xml.find_from(">", lt + 1u64) ?? n
+        if gt >= n { break }
+        if bs[lt + 1u64] == 63u8 || bs[lt + 1u64] == 33u8 {
+            pos = gt + 1u64
+            continue
+        }
+        if bs[lt + 1u64] == 47u8 {
+            let name_start = lt + 2u64
+            let name_end = gt
+            while name_end > name_start && (bs[name_end - 1u64] == 32u8 || bs[name_end - 1u64] == 9u8) { name_end -= 1u64 }
+            if in_error && xml_slice_eq_local(xml, name_start, name_end, "Error") {
+                if !cur_key.is_empty() {
+                    errs.push([cur_key.clone(), cur_code.clone(), cur_msg.clone()])
+                }
+                in_error = false
+            }
+            pos = gt + 1u64
+            continue
+        }
+        let self_close = gt > lt + 1u64 && bs[gt - 1u64] == 47u8
+        let name_start = lt + 1u64
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32u8 && bs[name_end] != 9u8 &&
+            bs[name_end] != 10u8 && bs[name_end] != 13u8 && bs[name_end] != 47u8 {
+            name_end += 1u64
+        }
+        pos = gt + 1u64
+        if !seen_root && xml_slice_eq_local(xml, name_start, name_end, "DeleteResult") {
+            seen_root = true
+            continue
+        }
+        if self_close { continue }
+        if !in_error {
+            if xml_slice_eq_local(xml, name_start, name_end, "Error") {
+                in_error = true
+                cur_key = ""
+                cur_code = ""
+                cur_msg = ""
+            }
+        } else {
+            if xml_slice_eq_local(xml, name_start, name_end, "Key") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_key = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Code") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_code = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Message") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_msg = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        }
+    }
+    if !seen_root { fail TransferError { message: "Invalid S3 batch delete XML." } }
+    errs
+}

@@ -1,0 +1,290 @@
+namespace transfusion
+
+// AWS SigV4 signing (RFC 3986 + AWS4-HMAC-SHA256) and the hashes S3 requests need.
+
+priv const S3_EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv struct S3Param { key: str, value: str }
+priv struct S3Header { name: str, value: str }
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { 48u8 + v } else { 65u8 + (v - 10) }
+}
+
+priv fn is_sigv4_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+        b == 45 || b == 95 || b == 46 || b == 126
+}
+
+priv fn sigv4_uri_encode(s: str, encode_slash: bool) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for b in bytes {
+        if is_sigv4_unreserved(b) || (!encode_slash && b == 47) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 15u8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sigv4_canonical_query(params: Vec<S3Param>) -> str {
+    if params.is_empty() { return "" }
+    let encoded: Vec<S3Param> = Vec.with_capacity(params.len())
+    for p in params {
+        encoded.push(S3Param {
+            key: sigv4_uri_encode(p.key, true),
+            value: sigv4_uri_encode(p.value, true),
+        })
+    }
+    encoded.sort_by { a, b =>
+        let c = std.text.cmp(a.key, b.key)
+        if c == .Equal { std.text.cmp(a.value, b.value) } else { c }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    for p in encoded {
+        if !first { out.push_byte(38u8) }
+        first = false
+        out.push_str(p.key)
+        out.push_byte(61u8)
+        out.push_str(p.value)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_header_value(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space = false
+    for b in bytes {
+        if b == 32 || b == 9 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.to_str() ?? trimmed
+}
+
+priv fn sigv4_canonical_headers(headers: Vec<S3Header>) -> (str, str) {
+    let norm: Vec<S3Header> = Vec.with_capacity(headers.len())
+    for h in headers {
+        norm.push(S3Header {
+            name: std.text.ascii_lower_str(h.name.trim()),
+            value: normalize_header_value(h.value),
+        })
+    }
+    norm.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let merged: Vec<S3Header> = Vec.with_capacity(norm.len())
+    for h in move norm {
+        if !merged.is_empty() && merged[merged.len() - 1].name == h.name {
+            let last = merged.pop() catch { std.NotFound {} => S3Header { name: "", value: "" } }
+            let combined = "${last.value},${h.value}"
+            merged.push(S3Header { name: move last.name, value: combined })
+        } else {
+            merged.push(move h)
+        }
+    }
+    let canon = std.bytes.Bytes.with_capacity(256)
+    let signed = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for h in merged {
+        canon.push_str(h.name)
+        canon.push_byte(58u8)
+        canon.push_str(h.value)
+        canon.push_byte(10u8)
+        if !first { signed.push_byte(59u8) }
+        first = false
+        signed.push_str(h.name)
+    }
+    (canon.to_str() ?? "", signed.to_str() ?? "")
+}
+
+priv fn hmac_sha256_bytes(key: [u8], msg: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(msg)
+    m.finish()
+}
+
+priv fn sha256_str_hex(s: str) -> str {
+    let b: [u8] = s
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+priv struct SigV4Scope {
+    access_key: str,
+    secret_key: str,
+    aws_region: str,
+    service: str,
+    amz_date: str,
+}
+
+priv fn sigv4_signing_key(scope: SigV4Scope) -> [u8; 32] {
+    let date_stamp = if scope.amz_date.len() >= 8 { scope.amz_date[0..8].clone() } else { scope.amz_date.clone() }
+    let k_secret_str = "AWS4${scope.secret_key}"
+    let k_secret: [u8] = k_secret_str
+    let ds: [u8] = date_stamp
+    let rg: [u8] = scope.aws_region
+    let sv: [u8] = scope.service
+    let req: [u8] = "aws4_request"
+    let k_date = hmac_sha256_bytes(k_secret, ds)
+    let k_region = hmac_sha256_bytes(k_date, rg)
+    let k_service = hmac_sha256_bytes(k_region, sv)
+    hmac_sha256_bytes(k_service, req)
+}
+
+priv struct SigV4Output {
+    canonical_request: str,
+    string_to_sign: str,
+    signed_headers: str,
+    signature: str,
+    authorization: str,
+}
+
+priv struct SigV4Input {
+    method: str,
+    canonical_uri: str,
+    canonical_query: str,
+    headers: Vec<S3Header>,
+    payload_hash: str,
+}
+
+priv fn sigv4_sign_request(input: SigV4Input, scope: SigV4Scope) -> SigV4Output {
+    let (canon_hdrs, signed_hdrs) = sigv4_canonical_headers(input.headers)
+    let canonical_request = "${input.method}\n${input.canonical_uri}\n${input.canonical_query}\n$canon_hdrs\n$signed_hdrs\n${input.payload_hash}"
+    let date_stamp = if scope.amz_date.len() >= 8 { scope.amz_date[0..8].clone() } else { scope.amz_date.clone() }
+    let cred_scope = "$date_stamp/${scope.aws_region}/${scope.service}/aws4_request"
+    let hashed_req = sha256_str_hex(canonical_request)
+    let string_to_sign = "AWS4-HMAC-SHA256\n${scope.amz_date}\n$cred_scope\n$hashed_req"
+    let key = sigv4_signing_key(scope)
+    let sts_bytes: [u8] = string_to_sign
+    let signature = std.enc.hex_32(hmac_sha256_bytes(key, sts_bytes))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${scope.access_key}/$cred_scope, SignedHeaders=$signed_hdrs, Signature=$signature"
+    SigV4Output { canonical_request, string_to_sign, signed_headers: signed_hdrs, signature, authorization }
+}
+
+priv fn current_amz_date() -> str needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+}
+
+priv fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let hasher = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(S3_IO_CHUNK)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0 { break }
+        hasher.update(buf.view_of())
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn md5_rotl(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@overflow(wrap)
+priv fn md5_digest(data: [u8]) -> [u8; 16] {
+    let k: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32, 0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let s: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    let padded = std.bytes.Bytes.with_capacity(data.len + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 { padded.push_byte(0u8) }
+    let bit_len: u64 = data.len * 8u64
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        padded.push_byte(((bit_len >> (bi * 8u64)) & 0xFFu64).to_u8())
+        bi += 1u64
+    }
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+    let pv = padded.view_of()
+    let off: u64 = 0u64
+    while off < pv.len {
+        let m: [u32; 16] = [0u32; 16]
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            let p = off + wi * 4u64
+            m[wi] = pv[p].to_u32() | (pv[p + 1u64].to_u32() << 8u32) | (pv[p + 2u64].to_u32() << 16u32) | (pv[p + 3u64].to_u32() << 24u32)
+            wi += 1u64
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let f: u32 = 0u32
+            let g: u64 = 0u64
+            if i < 16u64 {
+                f = (b & c) | ((~b) & d)
+                g = i
+            } else if i < 32u64 {
+                f = (d & b) | ((~d) & c)
+                g = (5u64 * i + 1u64) % 16u64
+            } else if i < 48u64 {
+                f = b ^ c ^ d
+                g = (3u64 * i + 5u64) % 16u64
+            } else {
+                f = c ^ (b | (~d))
+                g = (7u64 * i) % 16u64
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + md5_rotl(a + f + k[i] + m[g], s[i])
+            a = tmp
+            i += 1u64
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        off += 64u64
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [a0, b0, c0, d0]
+    let w: u64 = 0u64
+    while w < 4u64 {
+        out[w * 4u64] = (words[w] & 0xFFu32).to_u8()
+        out[w * 4u64 + 1u64] = ((words[w] >> 8u32) & 0xFFu32).to_u8()
+        out[w * 4u64 + 2u64] = ((words[w] >> 16u32) & 0xFFu32).to_u8()
+        out[w * 4u64 + 3u64] = ((words[w] >> 24u32) & 0xFFu32).to_u8()
+        w += 1u64
+    }
+    out
+}
+
+priv fn md5_base64(data: [u8]) -> str {
+    let digest = md5_digest(data)
+    std.enc.base64_str(digest, .Standard)
+}
