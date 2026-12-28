@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Transfusion, a file transfer app for macOS and Omarchy Linux</title>
 <meta name="description" content="A native file transfer app for macOS and Omarchy Linux. Connect to SFTP, FTP, WebDAV, S3, other object storage and cloud drives.">
-<meta name="theme-color" content="#c3142f">
+<meta name="theme-color" content="#2e0e18">
 <meta property="og:title" content="Transfusion">
 <meta property="og:description" content="A native file transfer app for macOS and Omarchy Linux.">
 <meta property="og:type" content="website">
@@ -15,6 +15,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/sofia-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<script src="copy.js" defer></script>
 </head>
 <body>
 <header class="hero">
@@ -90,20 +91,38 @@
     </div>
     <div class="steps">
       <h3>macOS 14 or later</h3>
-      <pre tabindex="0"><code>xcode-select --install
-git clone https://github.com/gordysc/transfusion.git
+      <div class="commands">
+        <div class="commands-head">
+          <p id="macos-tools">Install Apple's command line tools, if you don't have them.</p>
+          <button class="copy-button" type="button" aria-describedby="macos-tools" hidden><span aria-live="polite">Copy</span></button>
+        </div>
+        <pre tabindex="0"><code>xcode-select --install</code></pre>
+      </div>
+      <div class="commands">
+        <div class="commands-head">
+          <p id="macos-build">When that installer finishes, build the app.</p>
+          <button class="copy-button" type="button" aria-describedby="macos-build" hidden><span aria-live="polite">Copy</span></button>
+        </div>
+        <pre tabindex="0"><code>git clone https://github.com/gordysc/transfusion.git
 cd transfusion
 make app/install</code></pre>
+      </div>
       <p>This puts Transfusion in your Applications folder.</p>
     </div>
     <div class="steps">
       <h3>Omarchy</h3>
-      <pre tabindex="0"><code>sudo pacman -S --needed git make clang curl unzip \
+      <div class="commands">
+        <div class="commands-head">
+          <p id="omarchy-build">Install the packages and build the app.</p>
+          <button class="copy-button" type="button" aria-describedby="omarchy-build" hidden><span aria-live="polite">Copy</span></button>
+        </div>
+        <pre tabindex="0"><code>sudo pacman -S --needed git make clang curl unzip \
   bubblewrap wayland libxkbcommon libxcb freetype2 \
   harfbuzz fontconfig openssh python zenity xdg-utils
 git clone https://github.com/gordysc/transfusion.git
 cd transfusion
 make app/open</code></pre>
+      </div>
       <p>You need a working Vulkan driver. The first build downloads its renderer.</p>
     </div>
     <p class="extra">S3 and compatible storage also need AWS CLI v2. Cloud drives need rclone.</p>
