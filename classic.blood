@@ -315,6 +315,7 @@ priv layer OpenClassic(
         let value = ""
         let action = match operation {
             .List | .Browse => "ls",
+            .BrowseTree => fail Invalid { message: "Tree listing is not supported for FTP or WebDAV." },
             .Version => "version",
             .Range { .. } => fail Invalid { message: "Ranged reads require S3." },
             .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },

@@ -305,12 +305,58 @@ class Drive:
             return ""
         return f"drive:{row.get('Size', '')}:{row.get('ModTime', '')}:{row.get('ID', '')}"
 
+    def list_tree(self, folder, flags):
+        data = self.run("lsjson", "--recursive", "--no-mimetype", *flags, "account:" + folder)
+        rows = json.loads(data)
+        counts = collections.Counter()
+        parsed = []
+        for row in rows:
+            rel_path = row.get("Path", "")
+            if not rel_path or rel_path.startswith("/") or rel_path.endswith("/") or "\\" in rel_path:
+                fail("Unsafe cloud file name.")
+            segs = rel_path.split("/")
+            for seg in segs:
+                valid_name(seg)
+            name = row["Name"]
+            valid_name(name)
+            if segs[-1] != name:
+                fail("Unsafe cloud file name.")
+            parent = tuple(segs[:-1])
+            counts[(parent, name)] += 1
+            parsed.append((parent, name, row))
+        entries = []
+        seen_paths = set()
+        for parent, name, row in parsed:
+            if counts[(parent, name)] > 1 or TAG in name:
+                if self.scheme != "gdrive" or not row.get("ID"):
+                    fail("Ambiguous cloud names. Rename duplicates in the provider app.")
+                if row["IsDir"]:
+                    fail("Duplicate Google Drive folders require per-folder listing.")
+                name = name + TAG + row["ID"] + "]"
+                valid_name(name)
+            rel = "/".join((*parent, name)) if parent else name
+            if rel in seen_paths:
+                fail("Duplicate cloud IDs. Refresh and try again.")
+            seen_paths.add(rel)
+            entries.append(dict(
+                name=rel,
+                folder=bool(row["IsDir"]),
+                size="" if row["IsDir"] else str(row["Size"]),
+                link=bool(row.get("IsLink", False)),
+                version=self.item_version(row),
+            ))
+        return entries
+
     def execute(self, parts, action, value):
         if action == "ls":
             rows = self.children(*self.folder(parts))
             print(json.dumps([dict(name=k, folder=v["IsDir"], size=str(v["Size"]) if not v["IsDir"] else "",
                                    version=self.item_version(v))
                               for k, v in rows.items()], ensure_ascii=False))
+            return
+        if action == "ls-tree":
+            entries = self.list_tree(*self.folder(parts))
+            print(json.dumps(entries, ensure_ascii=False))
             return
         if action == "get-r":
             self._get_recursive(parts, value)

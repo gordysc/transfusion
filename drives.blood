@@ -403,6 +403,74 @@ priv fn drive_try_rcd(scheme: str, account: str, parts: Vec<str>, action: str, v
         return .Done { response: Response { items, text } }
     }
 
+    if action == "ls-tree" {
+        let (fs, folder) = match drive_rcd_folder(mut client, scheme, parts, parts.len()) {
+            .Ok { fs, folder } => (fs, folder),
+            .Error { message } => return .Error { message },
+            .Fallback => return .Fallback,
+        }
+        let payload = std.json.encode(RcdListReq {
+            fs,
+            remote: folder,
+            opt: RcdListOpt { noMimeType: true, noModTime: false, recurse: true },
+        })
+        let body = match rcd_client_call(mut client, "operations/list", payload) {
+            .Ok { body } => body,
+            .RemoteError { message, .. } => return .Error { message: drive_map_error(message) },
+            .Unavailable => return .Fallback,
+        }
+        let parsed = std.json.decode<RcdListResp>(body) catch {
+            std.json.Bad { .. } => return .Fallback,
+        }
+        let rows = parsed.list ?? []
+        let counts: Map<str, u64> = Map.new()
+        for row in rows {
+            let rel = row.Path
+            if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") || rel.contains("\\") {
+                return .Error { message: "Unsafe cloud file name." }
+            }
+            let segs = rel.split("/")
+            for seg in segs {
+                if !drive_valid_name(seg) { return .Error { message: "Unsafe cloud file name." } }
+            }
+            if !drive_valid_name(row.Name) || segs[segs.len() - 1] != row.Name {
+                return .Error { message: "Unsafe cloud file name." }
+            }
+            let prev = counts.lookup(rel) ?? 0u64
+            counts.insert(rel.clone(), prev + 1u64)
+        }
+        let items: Vec<Entry> = Vec.with_capacity(rows.len())
+        let seen: Set<str> = Set.new()
+        for row in rows {
+            let rel = row.Path.clone()
+            let count = counts.lookup(rel) ?? 0u64
+            if count > 1u64 || row.Name.contains(DRIVE_TAG) {
+                if scheme != "gdrive" || row.ID.is_empty() {
+                    return .Error { message: "Ambiguous cloud names. Rename duplicates in the provider app." }
+                }
+                if row.IsDir {
+                    return .Error { message: "Duplicate Google Drive folders require per-folder listing." }
+                }
+                let tagged = "${row.Name}$DRIVE_TAG${row.ID}]"
+                if !drive_valid_name(tagged) { return .Error { message: "Unsafe cloud file name." } }
+                let segs = rel.split("/")
+                if segs.len() > 1 {
+                    let parent_rel = drive_join_parts(segs, segs.len() - 1)
+                    rel = "$parent_rel/$tagged"
+                } else {
+                    rel = tagged
+                }
+            }
+            if !seen.insert(rel.clone()) {
+                return .Error { message: "Duplicate cloud IDs. Refresh and try again." }
+            }
+            let size = if row.IsDir { "" } else { "${row.Size}" }
+            items.push(Entry { name: rel, folder: row.IsDir, size, link: row.IsLink, version: drive_item_version(row) })
+        }
+        order(mut items)
+        return .Done { response: Response { items } }
+    }
+
     if action == "get-r" {
         return drive_rcd_get_recursive(mut client, scheme, parts, value)
     }
@@ -663,15 +731,17 @@ priv fn drive_python_fallback(call: DriveFallbackCall) -> Response needs { std.s
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }
     if call.action == "version" { return Response { text: result.stdout } }
-    if call.action != "ls" { return Response {} }
+    if call.action != "ls" && call.action != "ls-tree" { return Response {} }
     let items = std.json.decode<Vec<Entry>>(result.stdout) catch {
         std.json.Bad { .. } => fail TransferError { message: "Invalid cloud drive listing." },
     }
     order(mut items)
     let text = ""
-    for item in items {
-        let suffix = if item.folder { "/" } else { "" }
-        text.push("${item.name}$suffix\n")
+    if call.action == "ls" {
+        for item in items {
+            let suffix = if item.folder { "/" } else { "" }
+            text.push("${item.name}$suffix\n")
+        }
     }
     Response { items, text }
 }
@@ -686,6 +756,7 @@ priv fn drive_request(scheme: str, address: str, job: Request) -> Response needs
     let value = ""
     let action = match job.operation {
         .List | .Browse => if job.drive_auth.is_empty() { "ls" } else { job.drive_auth.clone() },
+        .BrowseTree => if job.drive_auth.is_empty() { "ls-tree" } else { fail Invalid { message: "Sign-in does not support tree listing." } },
         .MakeDirectory => "mkdir",
         .RemoveEmpty => "rmdir",
         .Upload { local, recursive } => { value = local_operand(local)?; if recursive { "put-r" } else { "put" } },

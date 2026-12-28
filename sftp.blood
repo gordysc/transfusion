@@ -95,6 +95,7 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
         },
         .List => "ls -la $remote",
         .Browse => "cd $remote\n@ls -lan",
+        .BrowseTree => fail Invalid { message: "Tree listing is not supported for SFTP." },
         .Version => {
             let target = split_sftp_file(path)?
             if has_sftp_glob(path) { "cd ${literal(target.parent)?}\n@ls -lan" }
@@ -397,6 +398,7 @@ priv fn validate_sftp_operation(operation: Operation, path: str) fails { Invalid
             }
         },
         .List | .Browse | .MakeDirectory => (),
+        .BrowseTree => fail Invalid { message: "Tree listing is not supported for SFTP." },
     }
 }
 

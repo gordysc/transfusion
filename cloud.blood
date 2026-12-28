@@ -4,12 +4,45 @@ namespace transfusion
 priv struct CloudRemote { name: str, r#type: str }
 
 @derive(std.Json)
-priv struct CloudItem { Name: str, Size: i64, IsDir: bool, ModTime: str = "", ID: str = "" }
+priv struct CloudItem { Path: str = "", Name: str, Size: i64, IsDir: bool, IsLink: bool = false, ModTime: str = "", ID: str = "" }
 
 priv fn cloud_version(row: CloudItem) -> str {
     if !row.ModTime.is_empty() { "cloud:${row.Size}:${row.ModTime}" }
     else if !row.ID.is_empty() { "cloud:${row.Size}:${row.ID}" }
     else { "" }
+}
+
+priv fn cloud_tree_listing(rows: Vec<CloudItem>) -> Response fails { Invalid } {
+    let items: Vec<Entry> = Vec.with_capacity(rows.len())
+    let dirs = Set.new<str>()
+    for row in rows {
+        let rel = if row.Path.is_empty() { row.Name.clone() } else { row.Path.clone() }
+        if rel.is_empty() || rel.starts_with("/") || rel.ends_with("/") || row.Name.is_empty() || row.Name.contains("/") {
+            fail Invalid { message: "Invalid object name." }
+        }
+        check_key(rel)?
+        let parts = rel.split("/")
+        if parts[parts.len() - 1] != row.Name {
+            fail Invalid { message: "Invalid object name." }
+        }
+        let dir_count = if row.IsDir && !row.IsLink { parts.len() } else { parts.len() - 1 }
+        let cur = ""
+        let i: u64 = 0
+        while i < dir_count {
+            cur = if cur.is_empty() { parts[i].clone() } else { "$cur/${parts[i]}" }
+            if dirs.insert(cur.clone()) {
+                items.push(Entry { name: cur.clone(), folder: true })
+            }
+            i += 1
+        }
+        if row.IsLink {
+            items.push(Entry { name: rel, size: "", folder: row.IsDir, link: true })
+        } else if !row.IsDir {
+            items.push(Entry { name: rel, size: "${row.Size}", folder: false, version: cloud_version(row) })
+        }
+    }
+    order(mut items)
+    Response { items }
 }
 
 priv fn cloud_path(address: str) -> ObjectPath fails { Invalid } {
@@ -233,6 +266,38 @@ priv fn cloud_try_rcd(program: str, scheme: str, opts: S3Options, path: ObjectPa
             }
             return .Done { response: Response { items, text } }
         },
+        .BrowseTree => {
+            let req = std.json.encode(RcdListReq {
+                fs: conn_fs,
+                remote: address.clone(),
+                opt: RcdListOpt { noMimeType: true, noModTime: false, recurse: true },
+            })
+            let body = match rcd_client_call(mut client, "operations/list", req) {
+                .Ok { body } => body,
+                .RemoteError { message, .. } => return .Error { message: cloud_map_error(message) },
+                .Unavailable => return .Fallback,
+            }
+            let parsed = std.json.decode<RcdListResp>(body) catch {
+                std.json.Bad { .. } => return .Fallback,
+            }
+            let rows = parsed.list ?? []
+            let cloud_rows: Vec<CloudItem> = Vec.with_capacity(rows.len())
+            for row in rows {
+                cloud_rows.push(CloudItem {
+                    Path: row.Path.clone(),
+                    Name: row.Name.clone(),
+                    Size: row.Size,
+                    IsDir: row.IsDir,
+                    IsLink: row.IsLink,
+                    ModTime: row.ModTime.clone(),
+                    ID: row.ID.clone(),
+                })
+            }
+            let res = try { cloud_tree_listing(cloud_rows)? } catch {
+                Invalid { message } => return .InvalidErr { message },
+            }
+            return .Done { response: res }
+        },
         .Version => {
             if path.key.is_empty() || path.key.ends_with("/") {
                 return .InvalidErr { message: "Select an object." }
@@ -400,6 +465,17 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                     }
                 }
                 return Response { items, text }
+            },
+            .BrowseTree => {
+                args.push("lsjson")
+                args.push("--recursive")
+                args.push("--no-mimetype")
+                args.push(remote)
+                let data = cloud_run(program, move args)?
+                let rows = std.json.decode<Vec<CloudItem>>(data) catch {
+                    std.json.Bad { .. } => fail TransferError { message: "Invalid container listing from rclone." },
+                }
+                return cloud_tree_listing(rows)?
             },
             .Version => {
                 if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Select an object." } }

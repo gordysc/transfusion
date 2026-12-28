@@ -393,3 +393,60 @@ test "AWS INI parser, credential precedence, presets and safe CLI fallback" {
         assert ep_b2.https && ep_b2.path_style && ep_b2.host_header == "s3.us-west-004.backblazeb2.com"
     }
 }
+
+test "S3 entries-tree parsing and deep tree listing validation" {
+    let req = parse(["--rustfs", "entries-tree", "s3://bucket/dir"])?
+    assert req.operation is .BrowseTree && req.remote == "s3://bucket/dir"
+    assert (try batch(.BrowseTree, "/dir")).is_err()
+
+    // Root marker only -> empty listing
+    assert object_tree_listing(Objects { folders: [], files: [["p/", "0"]] }, "p/")?.items.is_empty()
+
+    // Deep keys without explicit markers synthesize parents once, deduplicate markers, and keep empty dirs & ETags
+    let tree = object_tree_listing(Objects {
+        folders: [],
+        files: [
+            ["p/", "0"],
+            ["p/empty/", "0"],
+            ["p/a/", "0"],
+            ["p/a/b/c.txt", "12", "\"etag1\""],
+            ["p/a/b/d.txt", "4", "\"etag2\""],
+            ["p/a/empty2/", "0"],
+            ["p/top.txt", "7", "\"etag0\""],
+        ],
+    }, "p/")?.items
+    // Folders: "a", "a/b", "a/empty2", "empty" (4 folders, sorted first)
+    // Files: "a/b/c.txt", "a/b/d.txt", "top.txt" (3 files)
+    assert tree.len() == 7
+    assert tree[0].folder && tree[0].name == "a"
+    assert tree[1].folder && tree[1].name == "a/b"
+    assert tree[2].folder && tree[2].name == "a/empty2"
+    assert tree[3].folder && tree[3].name == "empty"
+    assert !tree[4].folder && tree[4].name == "a/b/c.txt" && tree[4].size == "12" && tree[4].version == "\"etag1\""
+    assert !tree[5].folder && tree[5].name == "a/b/d.txt" && tree[5].size == "4" && tree[5].version == "\"etag2\""
+    assert !tree[6].folder && tree[6].name == "top.txt" && tree[6].size == "7" && tree[6].version == "\"etag0\""
+
+    // File + folder with same name both preserved so Plan.compare detects conflict
+    let clash = object_tree_listing(Objects {
+        folders: [],
+        files: [["p/item", "5", "\"e1\""], ["p/item/child.txt", "3", "\"e2\""]],
+    }, "p/")?.items
+    assert clash.len() == 3
+    assert clash[0].folder && clash[0].name == "item"
+    assert !clash[1].folder && clash[1].name == "item"
+    assert !clash[2].folder && clash[2].name == "item/child.txt"
+
+    // Unsafe keys must fail cleanly
+    let bad_cases: Vec<Vec<Vec<str>>> = [
+        [["other/a.txt", "1"]],
+        [["p/../escape.txt", "1"]],
+        [["p/a//b.txt", "1"]],
+        [["p/a/./b.txt", "1"]],
+        [["p/a\\b.txt", "1"]],
+        [["p/bad\nname", "1"]],
+    ]
+    for bad in bad_cases {
+        let res: Option<Response> = try object_tree_listing(Objects { folders: [], files: bad.clone() }, "p/")
+        assert res.is_none()
+    }
+}

@@ -1731,6 +1731,11 @@ priv fn execute_s3_direct(
                 let objects = s3_direct_list(mut client, path.bucket, base, false, 0)?
                 return object_listing(objects, base)?
             },
+            .BrowseTree => {
+                let base = prefix(path.key)
+                let objects = s3_direct_list(mut client, path.bucket, base, true, 0)?
+                return object_tree_listing(objects, base)?
+            },
             .Version => {
                 let resp = s3_do_request(mut client, "HEAD", path.bucket, path.key, [], [], "", 0, empty_body, "")?
                 s3_check_status(resp, false)?

@@ -122,6 +122,12 @@ def test(home):
         # Recursive upload + download with nested files and empty dirs.
         remote_dir = scheme + "-tree"
         call("-r", "put", tree, root + remote_dir)
+        tree_entries = json.loads(call("entries-tree", root + remote_dir))
+        tree_map = {row["name"]: row for row in tree_entries}
+        assert "top.txt" in tree_map and not tree_map["top.txt"]["folder"] and tree_map["top.txt"]["version"].startswith("drive:")
+        assert "nested/deep ☃.bin" in tree_map and not tree_map["nested/deep ☃.bin"]["folder"]
+        assert "nested/empty" in tree_map and tree_map["nested/empty"]["folder"]
+        call("entries-tree", root + remote_dir, UNSAFE="../escape", error="Unsafe cloud file name")
         out_tree = home / ("out-" + scheme)
         call("-r", "get", root + remote_dir, out_tree)
         assert (out_tree / "top.txt").read_text() == "top-data"
@@ -187,6 +193,7 @@ def test(home):
                 },
             }))
             dup_out = home / "dup-gdrive"
+            call("entries-tree", root, DUP_TREE=str(manifest), error="Duplicate Google Drive folders")
             call("-r", "get", root, dup_out, DUP_TREE=str(manifest))
             assert (dup_out / "same.txt [drive-id=a]").read_text() == "a"
             assert (dup_out / "same.txt [drive-id=b]").read_text() == "b"
