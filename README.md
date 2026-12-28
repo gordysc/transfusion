@@ -5,6 +5,7 @@
 A native file transfer app for Omarchy Linux and macOS written in [Blood](https://blood-lang.org/).
 Connect to SFTP, FTP, FTPS, WebDAV, Amazon S3 and [ten more object
 storage providers](docs/object-storage.md), including B2, Azure Blob and Swift.
+See screenshots at [gordysc.github.io/transfusion](https://gordysc.github.io/transfusion/).
 
 [Cloud drives](docs/drives.md) include Dropbox, Google Drive, OneDrive,
 OneDrive for Business and Box. Choose **Connect…** on macOS or **Storage** on Omarchy, then pick a provider to sign in.

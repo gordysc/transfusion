@@ -159,3 +159,9 @@ on loopback port 10000 and serves a small Swift identity and object API on
 an ephemeral loopback port. It checks each S3 preset's generated endpoint,
 profile and region before routing the AWS CLI request to local RustFS.
 The tests use isolated credentials and do not contact live provider accounts.
+
+## Website
+
+The static site at [gordysc.github.io/transfusion](https://gordysc.github.io/transfusion/)
+lives in `site/`. It has no build step, so open `site/index.html` to preview it.
+Pushes to `main` that change `site/` deploy it through GitHub Pages.
