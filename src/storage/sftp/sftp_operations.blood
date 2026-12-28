@@ -1,0 +1,242 @@
+namespace transfusion
+
+// Directory listing and simple operations on a live client.
+
+priv fn sftp_version_of(mut c: SftpClient, path: str) -> FileVersion needs { std.sys.Clock } fails { Invalid, TransferError } {
+    check_sftp_path(path)?
+    let _ = split_sftp_file(path)?
+    let attrs = sftp_lstat(mut c, path)?
+    if attrs_is_folder(attrs, "") || attrs_is_link(attrs, "") {
+        fail TransferError { message: "Expected a regular remote file" }
+    }
+    let etag = attrs_version_tag(attrs, "")
+    FileVersion { etag, size: attrs.size }
+}
+
+priv fn sftp_readdir_all(mut c: SftpClient, path: str) -> Vec<SftpNameEntry> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    check_sftp_path(path)?
+    let open_id = sftp_next_id(mut c)
+    let req = std.bytes.Bytes.with_capacity(path.len() + 24u64)
+    encode_opendir(mut req, open_id, path)?
+    sftp_write_all(mut c, req.view_of())?
+    let open_pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+    let handle: Vec<u8> = if open_pkt.kind == FXP_HANDLE {
+        let (rid, h) = decode_handle(open_pkt.payload.view_of())?
+        if rid != open_id { c.broken = true; fail TransferError { message: "Mismatched SFTP opendir ID" } }
+        move h
+    } else if open_pkt.kind == FXP_STATUS {
+        let st = decode_status(open_pkt.payload.view_of())?
+        if st.id != open_id { c.broken = true; fail TransferError { message: "Mismatched SFTP status ID" } }
+        fail sftp_status_error(st)
+    } else {
+        c.broken = true
+        fail TransferError { message: "Unexpected SFTP opendir reply" }
+    }
+
+    let all: Vec<SftpNameEntry> = []
+    let in_flight: Set<u32> = Set.new()
+    let saw_eof = false
+    let first_err = ""
+
+    // Prime pipelined READDIR wave for huge directories.
+    let batch_buf = std.bytes.Bytes.with_capacity(SFTP_READDIR_PIPELINE * 32u64)
+    let k: u64 = 0u64
+    while k < SFTP_READDIR_PIPELINE {
+        let id = sftp_next_id(mut c)
+        encode_readdir(mut batch_buf, id, handle.view_of())?
+        let _ = in_flight.insert(id)
+        k += 1u64
+    }
+    let write_res = try sftp_write_all(mut c, batch_buf.view_of())
+    if write_res is .Err(e) {
+        sftp_close_handle_quiet(mut c, handle.view_of())
+        fail e
+    }
+
+    while !in_flight.is_empty() {
+        let pkt = sftp_read_packet(mut c, c.io_timeout_ns) catch {
+            TransferError { message } => {
+                sftp_close_handle_quiet(mut c, handle.view_of())
+                fail TransferError { message }
+            },
+        }
+        if pkt.kind == FXP_NAME {
+            let (rid, names) = decode_name_reply(pkt.payload.view_of()) catch {
+                TransferError { message } => {
+                    c.broken = true
+                    fail TransferError { message }
+                },
+            }
+            if !in_flight.remove(rid) {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP readdir reply ID" }
+            }
+            for entry in move names { all.push(move entry) }
+            if !saw_eof && first_err.is_empty() && in_flight.len() <= (SFTP_READDIR_PIPELINE / 2u64) {
+                batch_buf.clear()
+                while in_flight.len() < SFTP_READDIR_PIPELINE {
+                    let next_id = sftp_next_id(mut c)
+                    encode_readdir(mut batch_buf, next_id, handle.view_of())?
+                    let _ = in_flight.insert(next_id)
+                }
+                let wr = try sftp_write_all(mut c, batch_buf.view_of())
+                if wr is .Err(e) {
+                    fail e
+                }
+            }
+        } else if pkt.kind == FXP_STATUS {
+            let st = decode_status(pkt.payload.view_of()) catch {
+                TransferError { message } => {
+                    c.broken = true
+                    fail TransferError { message }
+                },
+            }
+            if !in_flight.remove(st.id) {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP status ID during readdir" }
+            }
+            if st.code == FX_EOF {
+                saw_eof = true
+            } else if first_err.is_empty() {
+                saw_eof = true
+                first_err = sftp_status_error(st).message
+            }
+        } else {
+            c.broken = true
+            fail TransferError { message: "Unexpected SFTP packet during readdir" }
+        }
+    }
+
+    sftp_close_handle_quiet(mut c, handle.view_of())
+    if !first_err.is_empty() {
+        fail TransferError { message: first_err }
+    }
+    all
+}
+
+priv fn sftp_browse(mut c: SftpClient, path: str) -> Vec<Entry> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let raw = sftp_readdir_all(mut c, path)?
+    let items: Vec<Entry> = Vec.with_capacity(raw.len())
+    for item in move raw {
+        if name_entry_to_entry(item)? is .Some(entry) {
+            items.push(move entry)
+        }
+    }
+    order(mut items)
+    items
+}
+
+priv fn sftp_list_text(mut c: SftpClient, path: str) -> str needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let raw = sftp_readdir_all(mut c, path) catch {
+        Invalid { message } => fail Invalid { message },
+        TransferError { message } => {
+            // If path is a single file rather than a directory, fall back to lstat like `ls -la file`.
+            if !c.broken {
+                if (try sftp_lstat(mut c, path)) is .Ok(attrs) {
+                    let mode = attrs_mode_digits(attrs, "")
+                    return "-$mode ${attrs.size} $path\n"
+                }
+            }
+            fail TransferError { message }
+        },
+    }
+    let lines: Vec<str> = Vec.with_capacity(raw.len())
+    for item in move raw {
+        if !item.longname.is_empty() {
+            lines.push(move item.longname)
+        } else {
+            lines.push(move item.filename)
+        }
+    }
+    lines.sort()
+    if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+}
+
+priv fn sftp_simple_op(mut c: SftpClient, kind: u8, path: str, extra: str, mode: u32) needs { std.sys.Clock } fails { TransferError } {
+    let id = sftp_next_id(mut c)
+    let out = std.bytes.Bytes.with_capacity(path.len() + extra.len() + 32u64)
+    if kind == FXP_MKDIR { encode_mkdir(mut out, id, path)? }
+    else if kind == FXP_RMDIR { encode_rmdir(mut out, id, path)? }
+    else if kind == FXP_REMOVE { encode_remove(mut out, id, path)? }
+    else if kind == FXP_SETSTAT { encode_setstat_mode(mut out, id, path, mode)? }
+    else if kind == FXP_RENAME { encode_rename(mut out, id, path, extra)? }
+    else { fail TransferError { message: "Unsupported SFTP simple op" } }
+    sftp_write_all(mut c, out.view_of())?
+    sftp_expect_status_ok(mut c, id)?
+}
+
+// --- Execute any single Transfusion Operation on a live SftpClient ---
+
+priv fn sftp_execute_on(mut c: SftpClient, path: str, operation: Operation) -> Response needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    match operation {
+        .Upload { local, recursive } => {
+            if recursive { sftp_put_recursive(mut c, local, path)? }
+            else { sftp_put_file(mut c, local, path)? }
+            Response {}
+        },
+        .Download { local, recursive } => {
+            if recursive { sftp_get_recursive(mut c, path, local)? }
+            else { sftp_get_file(mut c, path, local)? }
+            Response {}
+        },
+        .List => Response { text: sftp_list_text(mut c, path)? },
+        .Browse => Response { items: sftp_browse(mut c, path)? },
+        .BrowseTree => Response { items: sftp_browse_tree(mut c, path)? },
+        .Version => {
+            let v = sftp_version_of(mut c, path)?
+            Response { text: std.json.encode(v) }
+        },
+        .Range { local, span, etag } => {
+            sftp_read_range(mut c, SftpRangeSpec { remote: path.clone(), local: local.clone(), span: span.clone(), etag: etag.clone() })?
+            Response {}
+        },
+        .MakeDirectory => {
+            check_sftp_path(path)?
+            sftp_simple_op(mut c, FXP_MKDIR, path, "", 0u32)?
+            Response {}
+        },
+        .RemoveEmpty => {
+            check_sftp_safe_modify(path)?
+            sftp_simple_op(mut c, FXP_RMDIR, path, "", 0u32)?
+            Response {}
+        },
+        .Manage { kind, value } => {
+            check_sftp_safe_modify(path)?
+            match kind {
+                .Delete => sftp_simple_op(mut c, FXP_REMOVE, path, "", 0u32)?,
+                .Permissions => {
+                    let mode = parse_octal_mode(value)?
+                    sftp_simple_op(mut c, FXP_SETSTAT, path, "", mode)?
+                },
+                .Rename | .Move => {
+                    if !value.starts_with("sftp://") { fail Invalid { message: "Expected an SFTP destination." } }
+                    let target = endpoint(value[7u64..value.len()])?
+                    check_sftp_path(target.path)?
+                    sftp_simple_op(mut c, FXP_RENAME, path, target.path, 0u32)?
+                },
+                .Duplicate => {
+                    if !value.starts_with("sftp://") { fail Invalid { message: "Expected an SFTP destination." } }
+                    let target = endpoint(value[7u64..value.len()])?
+                    sftp_duplicate(mut c, path, target.path)?
+                },
+            }
+            Response {}
+        },
+        .Batch { steps, stop_on_error } => {
+            if !steps.is_empty() && steps[0].op is .Version {
+                let paths: Vec<str> = Vec.with_capacity(steps.len())
+                for step in steps {
+                    if !(step.op is .Version) {
+                        fail Invalid { message: "Cannot mix version checks with other batch operations." }
+                    }
+                    paths.push(resolve_batch_remote_path(step.remote, c.key.target, c.key.port)?)
+                }
+                let versions = sftp_batch_version(mut c, paths)?
+                return Response { text: std.json.encode(versions), completed: versions.len() }
+            }
+            let ops = batch_steps_to_daemon_ops(steps)?
+            let results = sftp_execute_batch_on(mut c, ops, c.key.target, c.key.port)?
+            batch_results_to_response(results, stop_on_error)
+        },
+    }
+}
