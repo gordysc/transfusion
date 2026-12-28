@@ -156,9 +156,33 @@ priv fn batch_step_line(server: Endpoint, step: BatchStep) -> str fails { Invali
             if !valid_mode(mode) { fail Invalid { message: "Invalid permission mode." } }
             "chmod $mode $remote"
         },
+        .Version => {
+            if has_sftp_glob(target.path) { fail Invalid { message: "Batch version-of does not support glob paths." } }
+            let _ = split_sftp_file(target.path)?
+            "-ls -lan $remote"
+        },
     }
     check_line_length(line)?
     "$line\n"
+}
+
+priv fn parse_sftp_batch_sections(stdout: str) -> Vec<str> {
+    let sections: Vec<str> = []
+    let current = ""
+    let started = false
+    for line in stdout.lines() {
+        if line.starts_with("sftp> ") {
+            if started {
+                sections.push(current)
+                current = ""
+            }
+            started = true
+        } else if started {
+            current.push("$line\n")
+        }
+    }
+    if started { sections.push(current) }
+    sections
 }
 
 priv fn count_sftp_prompts(stdout: str) -> u64 {
@@ -285,13 +309,53 @@ priv fn run_sftp(
 priv fn execute_legacy_sftp(options: SftpOptions, server: Endpoint, operation: Operation) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
     let base_args = base_sftp_args(options, server)?
     if operation is .Batch { steps, stop_on_error } {
+        if steps.is_empty() { return Response {} }
+        let version_batch = steps[0].op is .Version
         let lines: Vec<str> = []
         let tuned_window = false
         for step in steps {
+            if version_batch != (step.op is .Version) {
+                fail Invalid { message: "Cannot mix version checks with other batch operations." }
+            }
             if step.op is .Upload { .. } || step.op is .Download { .. } { tuned_window = true }
             lines.push(batch_step_line(server, step)?)
         }
-        if lines.is_empty() { return Response {} }
+        if version_batch {
+            let versions: Vec<BatchVersion> = []
+            let cursor: u64 = 0
+            while cursor < lines.len() {
+                let start = cursor
+                let end = start
+                let chunk_input = ""
+                while end < lines.len() && (end - start) < 64 {
+                    if !chunk_input.is_empty() && chunk_input.len() + lines[end].len() > 4096 { break }
+                    chunk_input.push(lines[end])
+                    end += 1
+                }
+                let result = run_sftp(options, server, base_args, false, chunk_input)?
+                let sections = parse_sftp_batch_sections(result.stdout)
+                let chunk_len = end - start
+                if result.status != (std.sys.Exit.Code { code: 0 }) || sections.len() != chunk_len {
+                    let reason = result.stderr.trim()
+                    fail TransferError { message: if reason.is_empty() { "SFTP batch version check failed" } else { reason } }
+                }
+                for sec in sections {
+                    if sec.trim().is_empty() {
+                        versions.push(BatchVersion { ok: false, error: "Remote file not found" })
+                    } else {
+                        let item = try {
+                            let v = sftp_version(sec)?
+                            BatchVersion { ok: true, etag: v.etag, size: v.size }
+                        } catch {
+                            TransferError { message } => BatchVersion { ok: false, error: message },
+                        }
+                        versions.push(move item)
+                    }
+                }
+                cursor = end
+            }
+            return Response { text: std.json.encode(versions), completed: versions.len() }
+        }
         let cursor: u64 = 0
         let completed: u64 = 0
         let failures: Vec<StepError> = []
@@ -304,7 +368,22 @@ priv fn execute_legacy_sftp(options: SftpOptions, server: Endpoint, operation: O
                 chunk_input.push(lines[end])
                 end += 1
             }
-            let result = run_sftp(options, server, base_args, tuned_window, chunk_input)?
+            let result = try {
+                run_sftp(options, server, base_args, tuned_window, chunk_input)?
+            } catch {
+                TransferError { message } => {
+                    if completed == 0 && failures.is_empty() {
+                        fail TransferError { message }
+                    }
+                    let j = start
+                    while j < lines.len() {
+                        failures.push(StepError { index: j, message: message.clone() })
+                        j += 1
+                    }
+                    break
+                },
+                _ => ?,
+            }
             if result.status == (std.sys.Exit.Code { code: 0 }) {
                 completed += end - start
                 cursor = end
@@ -317,7 +396,11 @@ priv fn execute_legacy_sftp(options: SftpOptions, server: Endpoint, operation: O
                 if completed == 0 && failures.is_empty() {
                     fail TransferError { message: reason }
                 }
-                failures.push(StepError { index: start, message: reason })
+                let j = start
+                while j < lines.len() {
+                    failures.push(StepError { index: j, message: reason.clone() })
+                    j += 1
+                }
                 break
             }
             let chunk_len = end - start
@@ -393,6 +476,10 @@ priv fn validate_sftp_operation(operation: Operation, path: str) fails { Invalid
                     .Permissions { mode } => {
                         check_sftp_safe_modify(target.path)?
                         let _ = parse_octal_mode(mode)?
+                    },
+                    .Version => {
+                        check_sftp_path(target.path)?
+                        let _ = split_sftp_file(target.path)?
                     },
                 }
             }

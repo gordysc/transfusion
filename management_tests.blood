@@ -118,3 +118,75 @@ test "bulk permissions preserve mixed bits and retry only failures" {
         assert !s.error && s.pending.is_some()
     }
 }
+
+test "O(1) check_destination eligibility and error classification" {
+    for target in [
+        "sftp://box/dir/file.txt",
+        "sftp://box/~/notes.md",
+        "s3://bucket/dir/file.txt",
+        "https://dav.example/files/a.txt",
+        "ftp://user@host/dir/a.txt",
+        "azure://container/dir/a.txt",
+        "swift://container/dir/a.txt",
+        "dropbox://work/Docs/a.txt",
+        "gdrive://work/Docs/a.txt",
+    ] {
+        assert can_check_version_o1(target)
+    }
+    for fallback in [
+        "sftp://box/dir/file*.txt",
+        "sftp://box/dir/a?b",
+        "sftp://box/dir/a[1]",
+        "sftp://box/dir/a\\b",
+        "sftp://box/",
+        "sftp://box/~",
+        "local/path",
+    ] {
+        assert !can_check_version_o1(fallback)
+    }
+    for conflict in [
+        "Not a regular file",
+        "Expected a regular remote file",
+        "Expected a regular remote object.",
+        "Ambiguous or stale Google Drive name. Refresh and select an ID.",
+    ] {
+        assert is_existing_non_regular_error(conflict)
+        assert !is_missing_remote_error(conflict)
+    }
+    for missing in [
+        "Remote file not found",
+        "Remote file not found.",
+        "Can't ls: \"/dir/new\" not found",
+        "Couldn't stat remote file: No such file or directory",
+        "WebDAV PROPFIND failed (404 Not Found). Check the collection path, credentials and permissions.",
+        "550 No such file or directory.",
+        "550 File not found",
+        "550 /dir/x: Does not exist",
+    ] {
+        assert is_missing_remote_error(missing)
+        assert !is_existing_non_regular_error(missing)
+    }
+    for fatal in [
+        "Access denied. Check the AWS profile, signing region and bucket permissions.",
+        "WebDAV PROPFIND failed (403 Forbidden).",
+        "550 Permission denied",
+        "Connection refused",
+        "Host key verification failed",
+        "Storage operation failed. Verify the rclone profile, region, container and path.",
+    ] {
+        assert !is_missing_remote_error(fatal)
+        assert !is_existing_non_regular_error(fatal)
+    }
+
+    // Batch version-of CLI parsing and SFTP batch section splitting
+    let batch_ver = parse(["version-of", "sftp://box/dir/a", "sftp://box/dir/b"])?
+    assert batch_ver.operation is .Batch { .. }
+    assert (try parse(["version-of", "s3://bucket/a", "s3://bucket/b"])).is_err()
+    let sections = parse_sftp_batch_sections(
+        "sftp> -ls -lan \"/dir/a\"\n-rw-r--r-- 1 1000 1000 5 Jan 2 08:30 /dir/a\nsftp> -ls -lan \"/dir/missing\"\nsftp> -ls -lan \"/dir/sub\"\ndrwxr-xr-x 2 1000 1000 0 Jan 2 08:30 /dir/sub/.\n"
+    )
+    assert sections.len() == 3
+    assert sftp_version(sections[0])?.size == 5
+    assert sections[1].trim().is_empty()
+    assert (try sftp_version(sections[2])).is_err()
+}

@@ -450,3 +450,122 @@ test "S3 entries-tree parsing and deep tree listing validation" {
         assert res.is_none()
     }
 }
+
+test "S3 batch delete CLI parsing, key validation, chunking and error attribution" {
+    let req = parse(["remove-file", "s3://bucket/dir/a.txt", "s3://bucket/dir/b.txt"])?
+    assert req.operation is .Batch { .. }
+    let alias = parse(["remove-files", "s3://bucket/dir/a.txt"])?
+    assert alias.operation is .Batch { .. }
+    assert (try parse(["remove-file", "s3://bucket/a", "sftp://box/b"])).is_err()
+    assert (try parse(["remove-file", "ftp://box/a", "ftp://box/b"])).is_err()
+
+    let steps: Vec<BatchStep> = [
+        BatchStep { remote: "s3://bucket/dir/a.txt", op: .Delete },
+        BatchStep { remote: "s3://bucket/dir/b.txt", op: .Delete },
+    ]
+    let keys = s3_batch_keys("bucket", steps)?
+    assert keys.len() == 2 && keys[0] == "dir/a.txt" && keys[1] == "dir/b.txt"
+    // Reject cross-bucket, folder markers, empty keys, unsafe paths, and non-delete ops
+    assert (try s3_batch_keys("bucket", [BatchStep { remote: "s3://other/a", op: .Delete }])).is_err()
+    assert (try s3_batch_keys("bucket", [BatchStep { remote: "s3://bucket/dir/", op: .Delete }])).is_err()
+    assert (try s3_batch_keys("bucket", [BatchStep { remote: "s3://bucket/", op: .Delete }])).is_err()
+    assert (try s3_batch_keys("bucket", [BatchStep { remote: "s3://bucket/a/../b", op: .Delete }])).is_err()
+    assert (try s3_batch_keys("bucket", [BatchStep { remote: "s3://bucket/a", op: .Permissions { mode: "640" } }])).is_err()
+
+    // Chunking respects both max_count and max_bytes boundaries
+    let many: Vec<str> = []
+    for i in 0..1005 { many.push("k/$i") }
+    let chunks = s3_delete_chunks(many, 1000, 131072)
+    assert chunks.len() == 2 && chunks[0] == (0, 1000) && chunks[1] == (1000, 1005)
+    let small_byte_chunks = s3_delete_chunks(["aaaa", "bbbb", "cccc"], 1000, 56)
+    assert small_byte_chunks.len() == 3
+
+    // Error attribution maps S3 DeleteObjects Errors back to exact batch indices
+    let errs = s3_batch_error_indices(
+        ["dir/0", "dir/1", "dir/2", "dir/3"],
+        1,
+        4,
+        [["dir/2", "AccessDenied", "Access Denied"], ["dir/3", "InternalError", ""]],
+    )
+    assert errs.len() == 2
+    assert errs[0].index == 2 && errs[0].message == "Access Denied"
+    assert errs[1].index == 3 && errs[1].message == "InternalError"
+}
+
+test "S3 O(1) version probe detects files, folder markers, virtual prefixes and truncation" {
+    let found = resolve_s3_version_probe(VersionProbe {
+        truncated: false,
+        folders: [],
+        files: [["dir/a", "42", "\"e1\""], ["dir/a.txt", "10", "\"e2\""]],
+    }, "dir/a")?
+    assert found is .File { version } && version.etag == "\"e1\"" && version.size == 42
+
+    let marker_cp = resolve_s3_version_probe(VersionProbe {
+        truncated: false,
+        folders: ["dir/sub/"],
+        files: [],
+    }, "dir/sub")?
+    assert marker_cp is .Folder
+
+    let marker_content = resolve_s3_version_probe(VersionProbe {
+        truncated: false,
+        folders: [],
+        files: [["dir/sub/", "0", "\"e0\""]],
+    }, "dir/sub")?
+    assert marker_content is .Folder
+
+    let absent = resolve_s3_version_probe(VersionProbe {
+        truncated: false,
+        folders: [],
+        files: [["dir/sub_other", "5", "\"e3\""]],
+    }, "dir/sub")?
+    assert absent is .Missing
+
+    // Truncated but already past "dir/sub/" in sort order ('0' > '/') -> definitely missing
+    let past_slash = resolve_s3_version_probe(VersionProbe {
+        truncated: true,
+        folders: [],
+        files: [["dir/sub0", "5", "\"e4\""]],
+    }, "dir/sub")?
+    assert past_slash is .Missing
+
+    // Truncated and all returned keys sort before "dir/sub/" ('-' < '/') -> needs folder prefix check
+    let before_slash = resolve_s3_version_probe(VersionProbe {
+        truncated: true,
+        folders: [],
+        files: [["dir/sub-01", "5", "\"e5\""], ["dir/sub-02", "5", "\"e6\""]],
+    }, "dir/sub")?
+    assert before_slash is .CheckFolderPrefix
+}
+
+test "Direct S3 DeleteObjects MD5 Content-MD5, XML builder and response parser" {
+    let empty_b: [u8] = ""
+    assert md5_base64(empty_b) == "1B2M2Y8AsgTpgAmY7PhCfg=="
+    let abc_b: [u8] = "abc"
+    assert md5_base64(abc_b) == "kAFQmDzST7DWlj99KOF/cg=="
+    let msg_b: [u8] = "message digest"
+    assert md5_base64(msg_b) == "+WtpfXy3k41SWi8xqvFh0A=="
+
+    let xml = build_delete_objects_xml(["dir/a & b.txt", "dir/<c>\"'"], 0, 2)
+    assert xml.contains("<Quiet>true</Quiet>")
+    assert xml.contains("<Key>dir/a &amp; b.txt</Key>")
+    assert xml.contains("<Key>dir/&lt;c&gt;&quot;&apos;</Key>")
+
+    let ok_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>
+"""
+    assert parse_delete_objects_xml(ok_xml)?.is_empty()
+
+    let err_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Error><Key>dir/a &amp; b.txt</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>
+</DeleteResult>
+"""
+    let parsed = parse_delete_objects_xml(err_xml)?
+    assert parsed.len() == 1
+    assert parsed[0][0] == "dir/a & b.txt" && parsed[0][1] == "AccessDenied" && parsed[0][2] == "Access Denied"
+    assert (try parse_delete_objects_xml("<!DOCTYPE x><DeleteResult/>")).is_err()
+    assert (try parse_delete_objects_xml("<Error><Code>AccessDenied</Code></Error>")).is_err()
+}

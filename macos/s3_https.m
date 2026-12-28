@@ -327,6 +327,10 @@ int32_t transfusion_s3_https_request(
             rctx.len = body_len;
             curl_easy_setopt(c->curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)body_len);
         }
+    } else if (strcmp(method, "POST") == 0) {
+        curl_easy_setopt(c->curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(c->curl, CURLOPT_POSTFIELDS, body_ptr ? (const char *)body_ptr : "");
+        curl_easy_setopt(c->curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
     } else {
         curl_easy_setopt(c->curl, CURLOPT_CUSTOMREQUEST, method);
     }

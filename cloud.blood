@@ -78,6 +78,10 @@ priv fn cloud_run(program: str, move args: Vec<str>) -> str needs { std.sys.Proc
         if error.contains("403") || error.contains("401") || error.contains("Unauthorized") || error.contains("Forbidden") || error.contains("forbidden") || error.contains("AuthenticationFailed") {
             fail TransferError { message: "Access denied. Check the rclone credentials and container permissions." }
         }
+        if result.status == (std.sys.Exit.Code { code: 3 }) || result.status == (std.sys.Exit.Code { code: 4 }) ||
+            error.contains("object not found") || error.contains("directory not found") || error.contains("file not found") {
+            fail TransferError { message: "Remote file not found." }
+        }
         fail TransferError { message: "Storage operation failed. Verify the rclone profile, region, container and path." }
     }
     result.stdout
@@ -163,6 +167,9 @@ priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> need
 priv fn cloud_map_error(error: str) -> str {
     if error.contains("403") || error.contains("401") || error.contains("Unauthorized") || error.contains("Forbidden") || error.contains("forbidden") || error.contains("AuthenticationFailed") {
         return "Access denied. Check the rclone credentials and container permissions."
+    }
+    if error.contains("object not found") || error.contains("directory not found") || error.contains("file not found") {
+        return "Remote file not found."
     }
     "Storage operation failed. Verify the rclone profile, region, container and path."
 }
@@ -316,7 +323,7 @@ priv fn cloud_try_rcd(program: str, scheme: str, opts: S3Options, path: ObjectPa
                 std.json.Bad { .. } => return .Fallback,
             }
             let .Some(row) = parsed.item else {
-                return .Error { message: "Storage operation failed. Verify the rclone profile, region, container and path." }
+                return .Error { message: "Remote file not found." }
             }
             if row.IsDir || row.Size < 0 {
                 return .Error { message: "Expected a regular remote object." }

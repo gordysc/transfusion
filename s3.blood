@@ -65,7 +65,7 @@ priv fn aws_program(opts: S3Options) -> str needs { std.sys.Fs } {
     "aws"
 }
 
-priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+priv fn aws_command(opts: S3Options, move args: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { Invalid } {
     let cmd = std.sys.command(aws_program(opts))
     let endpoint = opts.endpoint_url.clone()
     if opts.rustfs {
@@ -86,9 +86,10 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
     args.push("--cli-connect-timeout=10")
     args.push("--output=json")
     cmd.args = move args
-    let result = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => fail TransferError { message: "Cannot launch aws. Install AWS CLI v2." },
-    }
+    cmd
+}
+
+priv fn check_aws_output(opts: S3Options, move result: std.sys.Output) -> str fails { TransferError } {
     if result.status != (std.sys.Exit.Code { code: 0 }) {
         let error = result.stderr.trim()
         if error.contains("InvalidAccessKeyId") || error.contains("AccessDenied") || error.contains("SignatureDoesNotMatch") || error.contains("Forbidden") {
@@ -99,6 +100,14 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
         fail TransferError { message: if error.is_empty() { "S3 operation failed." } else { error } }
     }
     result.stdout
+}
+
+priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    let cmd = aws_command(opts, move args)?
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail TransferError { message: "Cannot launch aws. Install AWS CLI v2." },
+    }
+    check_aws_output(opts, move result)?
 }
 
 @derive(std.Json)
@@ -276,6 +285,238 @@ priv fn create_marker(opts: S3Options, bucket: str, key: str) needs { std.sys.Pr
     let _ = aws(opts, ["s3api", "put-object", "--bucket=$bucket", "--key=$key"])?
 }
 
+priv fn create_markers(opts: S3Options, bucket: str, keys: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    if keys.len() <= 1 {
+        for key in keys { create_marker(opts, bucket, key)? }
+        return
+    }
+    let cmds: Vec<std.sys.Command> = []
+    for key in keys {
+        cmds.push(aws_command(opts, ["s3api", "put-object", "--bucket=$bucket", "--key=$key"])?)
+    }
+    let cursor: u64 = 0
+    while cursor < cmds.len() {
+        let end = if cursor + 6 < cmds.len() { cursor + 6 } else { cmds.len() }
+        let children: Vec<std.sys.IoChild> = []
+        let spawn_err: Option<TransferError> = .None
+        let i = cursor
+        while i < end {
+            match try std.sys.spawn_io(cmds[i], std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+            }) {
+                .Ok(child) => children.push(move child),
+                .Err(_) => {
+                    spawn_err = .Some(TransferError { message: "Cannot launch aws. Install AWS CLI v2." })
+                    break
+                },
+            }
+            i += 1
+        }
+        let first_err: Option<TransferError> = move spawn_err
+        for child in move children {
+            if first_err.is_some() {
+                child.abort()
+                continue
+            }
+            let out = child.close() catch {
+                std.sys.IoError { .. } => {
+                    first_err = .Some(TransferError { message: "S3 folder marker creation failed." })
+                    continue
+                },
+            }
+            let _ = check_aws_output(opts, move out) catch {
+                TransferError { message } => {
+                    first_err = .Some(TransferError { message })
+                    ""
+                },
+            }
+        }
+        if first_err is .Some(err) { fail err }
+        cursor = end
+    }
+}
+
+@derive(std.Json)
+priv struct VersionProbe {
+    truncated: bool = false,
+    folders: Vec<str>,
+    files: Vec<Vec<str>>,
+}
+
+priv enum S3ProbeOutcome {
+    File { version: FileVersion },
+    Folder,
+    Missing,
+    CheckFolderPrefix,
+}
+
+priv fn resolve_s3_version_probe(probe: VersionProbe, key: str) -> S3ProbeOutcome fails { TransferError } {
+    let folder_key = "$key/"
+    let passed_folder = false
+    for file in probe.files {
+        if file.len() != 2 && file.len() != 3 { fail TransferError { message: "Invalid S3 object entry." } }
+        let k = file[0]
+        if k == key {
+            let size = std.num.parse_u64(file[1]) catch {
+                _ => fail TransferError { message: "Unexpected S3 object size." },
+            }
+            let etag = if file.len() == 3 { file[2].clone() } else { "" }
+            return .File { version: FileVersion { etag, size } }
+        }
+        if k == folder_key { return .Folder }
+        if std.text.cmp(k, folder_key) != .Less { passed_folder = true }
+    }
+    for folder in probe.folders {
+        if folder == folder_key { return .Folder }
+        if std.text.cmp(folder, folder_key) != .Less { passed_folder = true }
+    }
+    if !probe.truncated || passed_folder { return .Missing }
+    .CheckFolderPrefix
+}
+
+priv fn s3_version_check(opts: S3Options, path: ObjectPath) -> str needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+    let data = aws(opts, ["s3api", "list-objects-v2", "--bucket=${path.bucket}", "--prefix=${path.key}",
+        "--delimiter=/", "--max-keys=20", "--no-paginate",
+        "--query", "{truncated:IsTruncated || `false`,folders:CommonPrefixes[].Prefix || `[]`,files:Contents[].[Key,to_string(Size),ETag || `\"\"`] || `[]`}"]) catch {
+        TransferError { message } => {
+            // Fall back to HeadObject for GetObject-only IAM policies without s3:ListBucket.
+            if message.contains("Access denied") {
+                return aws(opts, ["s3api", "head-object", "--bucket=${path.bucket}", "--key=${path.key}", "--query", "{etag:ETag,size:ContentLength}"])?
+            }
+            fail TransferError { message }
+        },
+        _ => ?,
+    }
+    let probe = std.json.decode<VersionProbe>(data) catch {
+        std.json.Bad { .. } => fail TransferError { message: "Invalid S3 listing from AWS CLI." },
+    }
+    match resolve_s3_version_probe(probe, path.key)? {
+        .File { version } => std.json.encode(version),
+        .Folder => fail TransferError { message: "Expected a regular remote file" },
+        .Missing => fail TransferError { message: "Remote file not found" },
+        .CheckFolderPrefix => {
+            let objects = list_objects_limited(opts, path, false, 1)?
+            if !objects.files.is_empty() || !objects.folders.is_empty() {
+                fail TransferError { message: "Expected a regular remote file" }
+            }
+            fail TransferError { message: "Remote file not found" }
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct DeleteObjectKey { Key: str }
+
+@derive(std.Json)
+priv struct DeleteObjectsPayload { Objects: Vec<DeleteObjectKey>, Quiet: bool }
+
+@derive(std.Json)
+priv struct DeleteBatchOutput { errors: Vec<Vec<str>> }
+
+priv fn s3_batch_keys(bucket: str, steps: Vec<BatchStep>) -> Vec<str> fails { Invalid } {
+    let keys: Vec<str> = []
+    for step in steps {
+        if !(step.op is .Delete) { fail Invalid { message: "S3 batch operations only support delete." } }
+        if !step.remote.starts_with("s3://") { fail Invalid { message: "Expected an S3 path." } }
+        let target = object_path(step.remote[5..step.remote.len()])?
+        if target.bucket != bucket { fail Invalid { message: "All batched S3 deletions must target the same bucket." } }
+        if target.key.is_empty() || target.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+        keys.push(target.key)
+    }
+    keys
+}
+
+priv fn s3_delete_chunks(keys: Vec<str>, max_count: u64, max_bytes: u64) -> Vec<(u64, u64)> {
+    let chunks: Vec<(u64, u64)> = []
+    let cursor: u64 = 0
+    while cursor < keys.len() {
+        let start = cursor
+        let bytes: u64 = 32
+        while cursor < keys.len() && (cursor - start) < max_count {
+            let entry_bytes = keys[cursor].len() + 16
+            if cursor > start && bytes + entry_bytes > max_bytes { break }
+            bytes += entry_bytes
+            cursor += 1
+        }
+        chunks.push((start, cursor))
+    }
+    chunks
+}
+
+priv fn s3_batch_error_indices(keys: Vec<str>, start: u64, end: u64, errors: Vec<Vec<str>>) -> Vec<StepError> {
+    let out: Vec<StepError> = []
+    let seen = Set.new<u64>()
+    for err in errors {
+        if err.is_empty() { continue }
+        let key = err[0]
+        let code = if err.len() > 1 { err[1] } else { "" }
+        let msg = if err.len() > 2 { err[2] } else { "" }
+        let reason = if !msg.is_empty() { msg.clone() } else if !code.is_empty() { code.clone() } else { "S3 delete failed." }
+        let idx = start
+        while idx < end {
+            if keys[idx] == key && !seen.contains(idx) {
+                seen.insert(idx)
+                out.push(StepError { index: idx, message: reason.clone() })
+            }
+            idx += 1
+        }
+    }
+    out
+}
+
+priv fn s3_batch_delete(opts: S3Options, bucket: str, steps: Vec<BatchStep>, stop_on_error: bool) -> Response needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    let keys = s3_batch_keys(bucket, steps)?
+    if keys.is_empty() { return Response {} }
+    let completed: u64 = 0
+    let failures: Vec<StepError> = []
+    for (start, end) in s3_delete_chunks(keys, 1000, 131072) {
+        let objs: Vec<DeleteObjectKey> = []
+        let i = start
+        while i < end {
+            objs.push(DeleteObjectKey { Key: keys[i].clone() })
+            i += 1
+        }
+        let payload = std.json.encode(DeleteObjectsPayload { Objects: move objs, Quiet: true })
+        let data = try {
+            aws(opts, ["s3api", "delete-objects", "--bucket=$bucket", "--delete", payload,
+                "--query", "{errors:Errors[].[Key,Code || `\"\"`,Message || `\"\"`] || `[]`}"])?
+        } catch {
+            TransferError { message } => {
+                if completed == 0 && failures.is_empty() { fail TransferError { message } }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: message.clone() })
+                    j += 1
+                }
+                break
+            },
+            _ => ?,
+        }
+        let decoded = std.json.decode<DeleteBatchOutput>(data) catch {
+            std.json.Bad { .. } => {
+                let message = "Invalid S3 batch delete response from AWS CLI."
+                if completed == 0 && failures.is_empty() { fail TransferError { message } }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: message.clone() })
+                    j += 1
+                }
+                break
+            },
+        }
+        let chunk_failures = s3_batch_error_indices(keys, start, end, decoded.errors)
+        let chunk_len = end - start
+        if chunk_failures.len() <= chunk_len {
+            completed += chunk_len - chunk_failures.len()
+        }
+        let had_err = !chunk_failures.is_empty()
+        for f in move chunk_failures { failures.push(move f) }
+        if stop_on_error && had_err { break }
+    }
+    Response { completed, failures }
+}
+
 priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, S3Https, std.tasks.Tasks } {
     fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let path = object_path(address)?
@@ -310,13 +551,12 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs,
                 }
             },
             .Version => {
-                let text = aws(opts, ["s3api", "head-object", "--bucket=${path.bucket}", "--key=${path.key}", "--query", "{etag:ETag,size:ContentLength}"])?
-                return Response { text }
+                return Response { text: s3_version_check(opts, path)? }
             },
             .Range { local, span, etag } => {
                 let _ = aws(opts, ["s3api", "get-object", "--bucket=${path.bucket}", "--key=${path.key}", "--range=bytes=$span", "--if-match=$etag", local_operand(local)?])?
             },
-            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
+            .Batch { steps, stop_on_error } => return s3_batch_delete(opts, path.bucket, steps, stop_on_error)?,
             .RemoveEmpty => {
                 if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
                 let objects = list_objects_limited(opts, path, false, 2)?
@@ -335,7 +575,7 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs,
                         let markers: Vec<str> = []
                         empty_folders(file, prefix(path.key), mut markers)?
                         let _ = aws(opts, ["s3", "cp", file, prefix(uri), "--recursive", "--no-follow-symlinks", "--only-show-errors"])?
-                        for key in markers { create_marker(opts, path.bucket, key)? }
+                        create_markers(opts, path.bucket, markers)?
                     }
                 } else {
                     if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Include a file name in the S3 key." } }

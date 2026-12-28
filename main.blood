@@ -112,12 +112,25 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
             else if verb == "remove-empty" { .RemoveEmpty } else { .Manage { kind: .Delete, value: "" } }
         return Request { remote: args[i+1].clone(), operation, options, s3 }
     }
-    if count >= 2 && verb == "remove-file" {
+    if (count >= 2 && verb == "remove-file") || (count >= 1 && verb == "remove-files") {
+        let first = args[i + 1]
+        let scheme = if first.starts_with("sftp://") { "sftp://" }
+            else if first.starts_with("s3://") { "s3://" }
+            else { fail Invalid { message: "Batch remove-file requires sftp:// or s3:// paths." } }
         let steps: Vec<BatchStep> = []
         for k in 0..count {
             let target = args[i + 1 + k].clone()
-            if !target.starts_with("sftp://") { fail Invalid { message: "Batch remove-file requires sftp:// paths." } }
+            if !target.starts_with(scheme) { fail Invalid { message: "Batch remove-file requires matching sftp:// or s3:// paths." } }
             steps.push(BatchStep { remote: target, op: .Delete })
+        }
+        return Request { remote: first.clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
+    }
+    if count >= 2 && verb == "version-of" {
+        let steps: Vec<BatchStep> = []
+        for k in 0..count {
+            let target = args[i + 1 + k].clone()
+            if !target.starts_with("sftp://") { fail Invalid { message: "Batch version-of requires sftp:// paths." } }
+            steps.push(BatchStep { remote: target, op: .Version })
         }
         return Request { remote: args[i + 1].clone(), operation: .Batch { steps, stop_on_error: false }, options, s3 }
     }
@@ -285,6 +298,14 @@ pub fn main() -> u8 {
                 .Browse | .BrowseTree => std.sys.Stdio.write_out(std.json.encode(output.items))?,
                 .Version => std.sys.Stdio.write_out(output.text)?,
                 .Batch { .. } => {
+                    if !output.text.is_empty() {
+                        std.sys.Stdio.write_out(output.text)?
+                    } else {
+                        std.sys.Stdio.write_out(std.json.encode(BatchReport {
+                            completed: output.completed,
+                            failures: output.failures.clone(),
+                        }))?
+                    }
                     if !output.failures.is_empty() {
                         for failure in output.failures {
                             std.sys.Stdio.eprintln("transfusion: ${failure.message}")

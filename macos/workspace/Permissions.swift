@@ -107,6 +107,86 @@ private struct PermissionRowView: View, Equatable {
     }
 }
 
+func applyPermissionBatch(parent: Place, batch: [(PermissionTarget, String)]) -> ([PermissionTarget], String) {
+    guard !batch.isEmpty else { return ([], "") }
+    if batch.count == 1 {
+        let (target, value) = batch[0]
+        do {
+            let file = try parent.child(target.item.name)
+            try file.run(["set-mode", file.address, value])
+            return ([], "")
+        } catch {
+            return ([target], error.localizedDescription)
+        }
+    }
+
+    struct ReadyItem {
+        let origIdx: Int
+        let target: PermissionTarget
+        let file: Place
+        let mode: String
+    }
+
+    var ready = [ReadyItem]()
+    ready.reserveCapacity(batch.count)
+    var singleFallback = [(Int, PermissionTarget, String)]()
+    var failedByOrigIdx = [Int: String]()
+
+    for (idx, pair) in batch.enumerated() {
+        let (target, value) = pair
+        do {
+            let file = try parent.child(target.item.name)
+            if file.sftp && !file.hasSftpGlob && file.address.utf8.count <= 1900 {
+                ready.append(ReadyItem(origIdx: idx, target: target, file: file, mode: value))
+            } else {
+                singleFallback.append((idx, target, value))
+            }
+        } catch {
+            failedByOrigIdx[idx] = error.localizedDescription
+        }
+    }
+
+    for (idx, target, value) in singleFallback {
+        do {
+            let file = try parent.child(target.item.name)
+            try file.run(["set-mode", file.address, value])
+        } catch {
+            failedByOrigIdx[idx] = error.localizedDescription
+        }
+    }
+
+    if ready.count == 1, let only = ready.first {
+        do {
+            try only.file.run(["set-mode", only.file.address, only.mode])
+        } catch {
+            failedByOrigIdx[only.origIdx] = error.localizedDescription
+        }
+    } else if ready.count >= 2 {
+        let ops: [[String: Any]] = ready.map { ["op": "set-mode", "remote": $0.file.address, "mode": $0.mode] }
+        do {
+            let results = try parent.runSftpBatch(ops)
+            for (idx, err) in results.enumerated() where !err.isEmpty {
+                failedByOrigIdx[ready[idx].origIdx] = err
+            }
+        } catch {
+            let msg = error.localizedDescription
+            for item in ready {
+                failedByOrigIdx[item.origIdx] = msg
+            }
+        }
+    }
+
+    var failures = [PermissionTarget]()
+    var message = ""
+    for (idx, pair) in batch.enumerated() {
+        if let reason = failedByOrigIdx[idx] {
+            failures.append(pair.0)
+            if message.isEmpty { message = reason }
+        }
+    }
+    return (failures, message)
+}
+
 struct PermissionSheet: View {
     let pane: PaneModel
     @Environment(\.dismiss) var dismiss
@@ -135,32 +215,7 @@ struct PermissionSheet: View {
         }
         running = true
         DispatchQueue.global().async {
-            var failures = [PermissionTarget]()
-            var message = ""
-            if parent.sftp, batch.count > 1 {
-                do {
-                    let ops: [[String: Any]] = try batch.map { target, value in
-                        let file = try parent.child(target.item.name)
-                        return ["op": "set-mode", "remote": file.address, "mode": value]
-                    }
-                    let results = try parent.runSftpBatch(ops)
-                    for (idx, err) in results.enumerated() where !err.isEmpty {
-                        failures.append(batch[idx].0)
-                        if message.isEmpty { message = err }
-                    }
-                } catch {
-                    failures = batch.map(\.0)
-                    message = error.localizedDescription
-                }
-            } else {
-                for (target, value) in batch {
-                    do {
-                        let file = try parent.child(target.item.name)
-                        try file.run(["set-mode", file.address, value])
-                    } catch { failures.append(target); message = error.localizedDescription }
-                }
-            }
-            let failed = failures, reason = message
+            let (failed, reason) = applyPermissionBatch(parent: parent, batch: batch)
             DispatchQueue.main.async {
                 running = false
                 if pane.place == parent { pane.load(parent) }

@@ -1503,7 +1503,7 @@ priv fn s3_do_request(
     for h in extra_headers {
         wire_headers.push(S3Header { name: h.name.clone(), value: h.value.clone() })
     }
-    if method == "PUT" {
+    if method == "PUT" || method == "POST" {
         let len_str = if !upload_path.is_empty() { "$upload_len" } else { "${req_body.len}" }
         wire_headers.push(S3Header { name: "Content-Length", value: len_str })
     }
@@ -1526,6 +1526,246 @@ priv fn s3_do_request(
 // Accelerated S3 Operations + Parallel Worker Pool for Recursive Transfers
 // ============================================================================
 
+priv fn md5_rotl(x: u32, s: u32) -> u32 {
+    (x << s) | (x >> (32u32 - s))
+}
+
+@overflow(wrap)
+priv fn md5_digest(data: [u8]) -> [u8; 16] {
+    let k: [u32; 64] = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32, 0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    let s: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32, 5u32, 9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+    let padded = std.bytes.Bytes.with_capacity(data.len + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 { padded.push_byte(0u8) }
+    let bit_len: u64 = data.len * 8u64
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        padded.push_byte(((bit_len >> (bi * 8u64)) & 0xFFu64).to_u8())
+        bi += 1u64
+    }
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+    let pv = padded.view_of()
+    let off: u64 = 0u64
+    while off < pv.len {
+        let m: [u32; 16] = [0u32; 16]
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            let p = off + wi * 4u64
+            m[wi] = pv[p].to_u32() | (pv[p + 1u64].to_u32() << 8u32) | (pv[p + 2u64].to_u32() << 16u32) | (pv[p + 3u64].to_u32() << 24u32)
+            wi += 1u64
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        let i: u64 = 0u64
+        while i < 64u64 {
+            let f: u32 = 0u32
+            let g: u64 = 0u64
+            if i < 16u64 {
+                f = (b & c) | ((~b) & d)
+                g = i
+            } else if i < 32u64 {
+                f = (d & b) | ((~d) & c)
+                g = (5u64 * i + 1u64) % 16u64
+            } else if i < 48u64 {
+                f = b ^ c ^ d
+                g = (3u64 * i + 5u64) % 16u64
+            } else {
+                f = c ^ (b | (~d))
+                g = (7u64 * i) % 16u64
+            }
+            let tmp = d
+            d = c
+            c = b
+            b = b + md5_rotl(a + f + k[i] + m[g], s[i])
+            a = tmp
+            i += 1u64
+        }
+        a0 = a0 + a
+        b0 = b0 + b
+        c0 = c0 + c
+        d0 = d0 + d
+        off += 64u64
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let words: [u32; 4] = [a0, b0, c0, d0]
+    let w: u64 = 0u64
+    while w < 4u64 {
+        out[w * 4u64] = (words[w] & 0xFFu32).to_u8()
+        out[w * 4u64 + 1u64] = ((words[w] >> 8u32) & 0xFFu32).to_u8()
+        out[w * 4u64 + 2u64] = ((words[w] >> 16u32) & 0xFFu32).to_u8()
+        out[w * 4u64 + 3u64] = ((words[w] >> 24u32) & 0xFFu32).to_u8()
+        w += 1u64
+    }
+    out
+}
+
+priv fn base64_bytes(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(((b.len + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let b0 = b[i]
+        let has1 = i + 1u64 < b.len
+        let has2 = i + 2u64 < b.len
+        let b1 = if has1 { b[i + 1u64] } else { 0u8 }
+        let b2 = if has2 { b[i + 2u64] } else { 0u8 }
+        out.push_byte(rcd_base64_char(b0 >> 2u8))
+        out.push_byte(rcd_base64_char(((b0 & 3u8) << 4u8) | (b1 >> 4u8)))
+        if has1 { out.push_byte(rcd_base64_char(((b1 & 15u8) << 2u8) | (b2 >> 6u8))) }
+        else { out.push_byte(61u8) }
+        if has2 { out.push_byte(rcd_base64_char(b2 & 63u8)) }
+        else { out.push_byte(61u8) }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn md5_base64(data: [u8]) -> str {
+    let digest = md5_digest(data)
+    base64_bytes(digest)
+}
+
+priv fn xml_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for b in bs {
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn build_delete_objects_xml(keys: Vec<str>, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity((end - start) * 48u64 + 128u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>")
+    let i = start
+    while i < end {
+        out.push_str("<Object><Key>")
+        xml_escape_into(mut out, keys[i])
+        out.push_str("</Key></Object>")
+        i += 1u64
+    }
+    out.push_str("</Delete>")
+    out.to_str() ?? ""
+}
+
+priv fn parse_delete_objects_xml(xml: str) -> Vec<Vec<str>> fails { TransferError } {
+    if xml.contains("<!DOCTYPE") || xml.contains("<!doctype") {
+        fail TransferError { message: "Unsupported XML document from S3." }
+    }
+    let bs: [u8] = xml
+    let n = xml.len()
+    let pos: u64 = 0u64
+    let seen_root = false
+    let in_error = false
+    let cur_key = ""
+    let cur_code = ""
+    let cur_msg = ""
+    let errs: Vec<Vec<str>> = []
+    while pos < n {
+        let lt = xml.find_from("<", pos) ?? n
+        if lt + 1u64 >= n { break }
+        let gt = xml.find_from(">", lt + 1u64) ?? n
+        if gt >= n { break }
+        if bs[lt + 1u64] == 63u8 || bs[lt + 1u64] == 33u8 {
+            pos = gt + 1u64
+            continue
+        }
+        if bs[lt + 1u64] == 47u8 {
+            let name_start = lt + 2u64
+            let name_end = gt
+            while name_end > name_start && (bs[name_end - 1u64] == 32u8 || bs[name_end - 1u64] == 9u8) { name_end -= 1u64 }
+            if in_error && xml_slice_eq_local(xml, name_start, name_end, "Error") {
+                if !cur_key.is_empty() {
+                    errs.push([cur_key.clone(), cur_code.clone(), cur_msg.clone()])
+                }
+                in_error = false
+            }
+            pos = gt + 1u64
+            continue
+        }
+        let self_close = gt > lt + 1u64 && bs[gt - 1u64] == 47u8
+        let name_start = lt + 1u64
+        let name_end = name_start
+        while name_end < gt && bs[name_end] != 32u8 && bs[name_end] != 9u8 &&
+            bs[name_end] != 10u8 && bs[name_end] != 13u8 && bs[name_end] != 47u8 {
+            name_end += 1u64
+        }
+        pos = gt + 1u64
+        if !seen_root && xml_slice_eq_local(xml, name_start, name_end, "DeleteResult") {
+            seen_root = true
+            continue
+        }
+        if self_close { continue }
+        if !in_error {
+            if xml_slice_eq_local(xml, name_start, name_end, "Error") {
+                in_error = true
+                cur_key = ""
+                cur_code = ""
+                cur_msg = ""
+            }
+        } else {
+            if xml_slice_eq_local(xml, name_start, name_end, "Key") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_key = xml_unescape_slice(xml, pos, end_lt)
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Code") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_code = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "Message") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_msg = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            }
+        }
+    }
+    if !seen_root { fail TransferError { message: "Invalid S3 batch delete XML." } }
+    errs
+}
+
+priv fn s3_direct_list_page(
+    mut client: S3Client,
+    bucket: str,
+    base_prefix: str,
+    deep: bool,
+    max_keys: u64,
+    token: str,
+) -> ListPage needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let empty_body: [u8; 0] = []
+    let params: Vec<S3Param> = [
+        S3Param { key: "list-type", value: "2" },
+        S3Param { key: "prefix", value: base_prefix.clone() },
+    ]
+    if !deep { params.push(S3Param { key: "delimiter", value: "/" }) }
+    if max_keys > 0 { params.push(S3Param { key: "max-keys", value: "$max_keys" }) }
+    if !token.is_empty() { params.push(S3Param { key: "continuation-token", value: token.clone() }) }
+    let resp = s3_do_request(mut client, "GET", bucket, "", params, [], "", 0, empty_body, "")?
+    s3_check_status(resp, false)?
+    parse_list_objects_xml(resp.body)?
+}
+
 priv fn s3_direct_list(
     mut client: S3Client,
     bucket: str,
@@ -1536,24 +1776,143 @@ priv fn s3_direct_list(
     let folders: Vec<str> = []
     let files: Vec<Vec<str>> = []
     let token = ""
-    let empty_body: [u8; 0] = []
     loop {
-        let params: Vec<S3Param> = [
-            S3Param { key: "list-type", value: "2" },
-            S3Param { key: "prefix", value: base_prefix.clone() },
-        ]
-        if !deep { params.push(S3Param { key: "delimiter", value: "/" }) }
-        if max_keys > 0 { params.push(S3Param { key: "max-keys", value: "$max_keys" }) }
-        if !token.is_empty() { params.push(S3Param { key: "continuation-token", value: token.clone() }) }
-        let resp = s3_do_request(mut client, "GET", bucket, "", params, [], "", 0, empty_body, "")?
-        s3_check_status(resp, false)?
-        let page = parse_list_objects_xml(resp.body)?
+        let page = s3_direct_list_page(mut client, bucket, base_prefix, deep, max_keys, token)?
         for f in move page.folders { folders.push(move f) }
         for f in move page.files { files.push(move f) }
         if max_keys > 0 || !page.truncated || page.next_token.is_empty() { break }
         token = move page.next_token
     }
     Objects { folders, files }
+}
+
+priv fn s3_direct_version(
+    mut client: S3Client,
+    path: ObjectPath,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+    let empty_body: [u8; 0] = []
+    let page = s3_direct_list_page(mut client, path.bucket, path.key, false, 20, "") catch {
+        TransferError { message } => {
+            if message.contains("Access denied") {
+                let resp = s3_do_request(mut client, "HEAD", path.bucket, path.key, [], [], "", 0, empty_body, "")?
+                s3_check_status(resp, false)?
+                let size: u64 = if resp.content_length >= 0 { resp.content_length.to_u64() } else { 0 }
+                return std.json.encode(FileVersion { etag: resp.etag, size })
+            }
+            fail TransferError { message }
+        },
+        _ => ?,
+    }
+    match resolve_s3_version_probe(VersionProbe { truncated: page.truncated, folders: page.folders, files: page.files }, path.key)? {
+        .File { version } => std.json.encode(version),
+        .Folder => fail TransferError { message: "Expected a regular remote file" },
+        .Missing => fail TransferError { message: "Remote file not found" },
+        .CheckFolderPrefix => {
+            let sub = s3_direct_list_page(mut client, path.bucket, prefix(path.key), false, 1, "")?
+            if !sub.files.is_empty() || !sub.folders.is_empty() {
+                fail TransferError { message: "Expected a regular remote file" }
+            }
+            fail TransferError { message: "Remote file not found" }
+        },
+    }
+}
+
+priv fn s3_direct_batch_delete(
+    mut client: S3Client,
+    bucket: str,
+    steps: Vec<BatchStep>,
+    stop_on_error: bool,
+) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { Invalid, TransferError, std.sys.IoError, S3Fallback } {
+    let keys = s3_batch_keys(bucket, steps)?
+    if keys.is_empty() { return Response {} }
+    let completed: u64 = 0u64
+    let failures: Vec<StepError> = []
+    for (start, end) in s3_delete_chunks(keys, 1000u64, 524288u64) {
+        let xml = build_delete_objects_xml(keys, start, end)
+        let body_bytes: [u8] = xml
+        let hdrs: Vec<S3Header> = [
+            S3Header { name: "Content-Type", value: "application/xml" },
+            S3Header { name: "Content-MD5", value: md5_base64(body_bytes) },
+        ]
+        let params: Vec<S3Param> = [S3Param { key: "delete", value: "" }]
+        let resp = try {
+            s3_do_request(mut client, "POST", bucket, "", params, hdrs, "", 0u64, body_bytes, "")?
+        } catch {
+            S3Fallback {} => {
+                if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: "S3 batch delete interrupted." })
+                    j += 1u64
+                }
+                break
+            },
+            TransferError { message } => {
+                if completed == 0u64 && failures.is_empty() { fail TransferError { message } }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: message.clone() })
+                    j += 1u64
+                }
+                break
+            },
+            _ => ?,
+        }
+        let xml_errors: Vec<Vec<str>> = if resp.status == 200 && resp.body.contains("DeleteResult") {
+            parse_delete_objects_xml(resp.body) catch {
+                TransferError { message } => {
+                    if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                    let j = start
+                    while j < keys.len() {
+                        failures.push(StepError { index: j, message: message.clone() })
+                        j += 1u64
+                    }
+                    break
+                },
+            }
+        } else {
+            let status_err = ""
+            let status_fb = false
+            try { s3_check_status(resp, false)? } catch {
+                S3Fallback {} => { status_fb = true },
+                TransferError { message } => { status_err = message },
+            }
+            if status_fb {
+                if completed == 0u64 && failures.is_empty() { fail S3Fallback {} }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: "S3 batch delete redirected." })
+                    j += 1u64
+                }
+                break
+            }
+            if !status_err.is_empty() {
+                if completed == 0u64 && failures.is_empty() {
+                    if status_err.contains("MissingContentMD5") || status_err.contains("InvalidRequest") || status_err.contains("NotImplemented") {
+                        fail S3Fallback {}
+                    }
+                    fail TransferError { message: status_err }
+                }
+                let j = start
+                while j < keys.len() {
+                    failures.push(StepError { index: j, message: status_err.clone() })
+                    j += 1u64
+                }
+                break
+            }
+            []
+        }
+        let chunk_failures = s3_batch_error_indices(keys, start, end, xml_errors)
+        let chunk_len = end - start
+        if chunk_failures.len() <= chunk_len {
+            completed += chunk_len - chunk_failures.len()
+        }
+        let had_err = !chunk_failures.is_empty()
+        for f in move chunk_failures { failures.push(move f) }
+        if stop_on_error && had_err { break }
+    }
+    Response { completed, failures }
 }
 
 priv fn s3_direct_put_file(
@@ -1737,10 +2096,7 @@ priv fn execute_s3_direct(
                 return object_tree_listing(objects, base)?
             },
             .Version => {
-                let resp = s3_do_request(mut client, "HEAD", path.bucket, path.key, [], [], "", 0, empty_body, "")?
-                s3_check_status(resp, false)?
-                let size: u64 = if resp.content_length >= 0 { resp.content_length.to_u64() } else { 0 }
-                return Response { text: std.json.encode(FileVersion { etag: resp.etag, size }) }
+                return Response { text: s3_direct_version(mut client, path)? }
             },
             .Range { local, span, etag } => {
                 let dest = local_operand(local)?
@@ -1749,7 +2105,7 @@ priv fn execute_s3_direct(
                 let resp = s3_do_request(mut client, "GET", path.bucket, path.key, [], hdrs, "", 0, empty_body, dest)?
                 s3_check_status(resp, true)?
             },
-            .Batch { .. } => fail Invalid { message: "Batch operations require SFTP." },
+            .Batch { steps, stop_on_error } => return s3_direct_batch_delete(mut client, path.bucket, steps, stop_on_error)?,
             .MakeDirectory => {
                 if path.key.is_empty() { fail Invalid { message: "Specify a folder inside an existing bucket." } }
                 s3_direct_put_marker(mut client, path.bucket, prefix(path.key))?

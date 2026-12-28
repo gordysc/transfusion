@@ -401,6 +401,23 @@ struct Item: Codable, Hashable, Identifiable {
 
 struct Version: Codable, Equatable { let etag: String; let size: Int }
 
+struct BatchStepError: Codable, Equatable {
+    let index: Int
+    let message: String
+}
+
+struct BatchReport: Codable, Equatable {
+    let completed: Int
+    let failures: [BatchStepError]
+}
+
+struct BatchVersion: Codable, Equatable {
+    let ok: Bool
+    let etag: String
+    let size: Int
+    let error: String
+}
+
 struct Place: Codable, Hashable {
     var root = ""
     var path = "/"
@@ -423,9 +440,10 @@ struct Place: Codable, Hashable {
         guard !local, let sep = root.range(of: "://") else { return false }
         return deepListSchemes.contains(String(root[..<sep.lowerBound]))
     }
-    private var hasSftpGlob: Bool {
+    var hasSftpGlob: Bool {
         path == "/" || path == "/~" || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\")
     }
+    var supportsO1VersionCheck: Bool { !local && (!sftp || !hasSftpGlob) }
     var address: String { root + path }
     var url: URL { URL(fileURLWithPath: path) }
     var leaf: String { (path as NSString).lastPathComponent }
@@ -498,7 +516,31 @@ struct Place: Codable, Hashable {
         }
     }
 
-    @discardableResult func run(_ args: [String], register: ((Process) -> Void)? = nil) throws -> Data {
+    static func isRemoteConflictError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("not a regular file")
+            || lower.contains("expected a regular remote")
+            || lower.contains("ambiguous or stale google drive name")
+    }
+
+    static func isRemoteNotFoundError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        if lower.contains("remote file not found") || lower.contains("no such file") { return true }
+        if lower.contains("can't ls:") && lower.contains("not found") { return true }
+        if lower.contains("404") && lower.contains("not found") { return true }
+        if lower.contains("550") && (lower.contains("not found") || lower.contains("no such file")
+            || lower.contains("does not exist") || lower.contains("doesn't exist"))
+        {
+            return true
+        }
+        return false
+    }
+
+    private func runProcess(
+        _ args: [String],
+        separateStderr: Bool,
+        register: ((Process) -> Void)?
+    ) throws -> (Int32, Data, Data) {
         let password = flags.contains("--password")
         let sftp = root.hasPrefix("sftp://")
         let isClassic = classic
@@ -521,12 +563,13 @@ struct Place: Codable, Hashable {
                 return entered
             }
         }
-        let process = Process(), pipe = Pipe()
+        let process = Process(), outPipe = Pipe()
+        let errPipe = separateStderr ? Pipe() : outPipe
         process.executableURL = binary
         process.arguments = flags + args
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = pipe
-        process.standardError = pipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
         var input: Pipe?
         if secret != nil {
             input = Pipe()
@@ -562,19 +605,68 @@ struct Place: Codable, Hashable {
             try input.fileHandleForWriting.write(contentsOf: secret)
             try input.fileHandleForWriting.close()
         }
-        let result = pipe.fileHandleForReading.readDataToEndOfFile()
+        var errData = Data()
+        let errGroup = DispatchGroup()
+        if separateStderr {
+            errGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                errGroup.leave()
+            }
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        if separateStderr { errGroup.wait() }
         process.waitUntilExit()
         if let secret, process.terminationStatus != 0 {
             loginLock.withLock {
                 if passwords[session] == secret { passwords[session] = nil }
             }
         }
-        guard process.terminationStatus == 0
-        else {
+        return (process.terminationStatus, outData, errData)
+    }
+
+    @discardableResult func run(_ args: [String], register: ((Process) -> Void)? = nil) throws -> Data {
+        let (status, result, _) = try runProcess(args, separateStderr: false, register: register)
+        guard status == 0 else {
             throw Problem(String(decoding: result, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return result
+    }
+
+    func runBatch(_ args: [String], register: ((Process) -> Void)? = nil) throws -> BatchReport {
+        let (status, outData, errData) = try runProcess(args, separateStderr: true, register: register)
+        if status == 0 {
+            if !outData.isEmpty, let report = try? JSONDecoder().decode(BatchReport.self, from: outData) {
+                return report
+            }
+            return BatchReport(completed: 0, failures: [])
+        }
+        if status == 1, !outData.isEmpty, let report = try? JSONDecoder().decode(BatchReport.self, from: outData) {
+            return report
+        }
+        let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let outText = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        throw Problem(errText.isEmpty ? outText : errText)
+    }
+
+    func versionsBatch(_ places: [Place], register: ((Process) -> Void)? = nil) throws -> [BatchVersion] {
+        guard !places.isEmpty else { return [] }
+        let (status, outData, errData) = try runProcess(
+            ["version-of"] + places.map(\.address),
+            separateStderr: true,
+            register: register
+        )
+        guard status == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let outText = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw Problem(errText.isEmpty ? outText : errText)
+        }
+        let decoded = try JSONDecoder().decode([BatchVersion].self, from: outData)
+        guard decoded.count == places.count else {
+            throw Problem("Incomplete batch version response.")
+        }
+        return decoded
     }
 
     func localItem(named name: String) throws -> Item? {
@@ -852,16 +944,16 @@ struct Place: Codable, Hashable {
             guard ok else { throw Problem("Destination changed. Preview again: " + address) }
             return
         }
-        if !local && sftp {
+        if supportsO1VersionCheck {
             do {
                 _ = try version()
                 throw Problem("Destination changed. Preview again: " + address)
             } catch let problem as Problem {
                 let msg = problem.localizedDescription
-                if msg.contains("not found") || msg.contains("No such file") { return }
-                if msg.contains("Not a regular file") || msg.contains("Expected a regular remote file") {
+                if Self.isRemoteConflictError(msg) {
                     throw Problem("Destination changed. Preview again: " + address)
                 }
+                if Self.isRemoteNotFoundError(msg) { return }
                 throw problem
             }
         }
