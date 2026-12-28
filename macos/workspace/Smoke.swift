@@ -905,6 +905,36 @@ func smokeTest() throws {
         precondition(!batchQ.isEligibleSftpDownload(partialDl))
         try? fm.removeItem(at: partialFile.deletingLastPathComponent())
         precondition(batchQ.isEligibleSftpDownload(partialDl))
+
+        // S3 persistent session scoping, S3BatchItemResult decoding, and socket dir cleanup
+        let s3A = try Place.parse("s3://bucket-a/dir", flags: ["--profile", "work", "--region", "us-east-1"])
+        let s3AChild = try s3A.child("file.txt")
+        var s3B = s3A
+        s3B.root = "s3://bucket-b"
+        var s3OtherRegion = s3A
+        s3OtherRegion.flags = ["--profile", "work", "--region", "eu-west-1"]
+        precondition(s3A.socket == s3AChild.socket && s3A.socket.count < 104)
+        precondition(s3A.socket != s3B.socket && s3A.socket != s3OtherRegion.socket)
+
+        let s3BatchRes = try JSONDecoder().decode(
+            [S3BatchItemResult].self,
+            from: Data(#"[{"ok":true,"etag":"\"abc\"","size":4096,"error":""},{"ok":false,"etag":"","size":0,"error":"Access denied"}]"#.utf8)
+        )
+        precondition(s3BatchRes.count == 2 && s3BatchRes[0].ok && s3BatchRes[0].etag == "\"abc\"" && s3BatchRes[0].size == 4096)
+        precondition(!s3BatchRes[1].ok && s3BatchRes[1].error == "Access denied")
+
+        let s3CleanupDir = root.appendingPathComponent("s3-cleanup-test")
+        try privateFolder(s3CleanupDir)
+        let fakeS3Sock = s3CleanupDir.appendingPathComponent("s3-0123456789abcdef.sock")
+        let fakeS3Lock = s3CleanupDir.appendingPathComponent("s3-0123456789abcdef.sock.lock")
+        let keepOther = s3CleanupDir.appendingPathComponent("keep.txt")
+        try Data().write(to: fakeS3Sock)
+        try Data().write(to: fakeS3Lock)
+        try Data("ok".utf8).write(to: keepOther)
+        closeS3SessionDir(s3CleanupDir)
+        precondition(!fm.fileExists(atPath: fakeS3Sock.path))
+        precondition(!fm.fileExists(atPath: fakeS3Lock.path))
+        precondition(fm.fileExists(atPath: keepOther.path))
     }
 
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
@@ -986,4 +1016,46 @@ func smokeTest() throws {
     try QueueModel(dir).execute()
     let result = try Data(contentsOf: extra.url)
     precondition(result == data)
+
+    // Batched small-file S3 upload & download + single-file stale conflict isolation against RustFS
+    let batchLocalUp = try local.child("s3-batch-up")
+    let batchLocalDown = try local.child("s3-batch-down")
+    try batchLocalUp.makeFolder()
+    try batchLocalDown.makeFolder()
+    let batchRemote = try s3.child("batch-small")
+    try batchRemote.makeFolder()
+    defer {
+        if let entries = try? batchRemote.list() {
+            for item in entries where !item.folder { try? batchRemote.child(item.name).remove(folder: false) }
+        }
+        try? batchRemote.remove(folder: true)
+        s3.closeSession()
+    }
+    for i in 0 ..< 12 {
+        try Data(String(format: "payload-%02d", i).utf8).write(to: batchLocalUp.child(String(format: "f%02d.txt", i)).url)
+    }
+    let upPlan = try Plan.build(batchLocalUp, batchRemote, items: batchLocalUp.list(), mode: "Copy")
+    precondition(upPlan.changes.count == 12)
+    try execute(upPlan.approved(mirror: false))
+    let remoteListed = try batchRemote.list()
+    precondition(remoteListed.count == 12)
+    let downPlan = try Plan.build(batchRemote, batchLocalDown, items: remoteListed, mode: "Copy")
+    precondition(downPlan.changes.count == 12)
+    // Concurrently modify 1 remote file after planning -> ONLY that 1 file fails stale check, other 11 download cleanly!
+    let modifiedFile = try local.child("modified-remote.txt")
+    try Data("modified-after-plan".utf8).write(to: modifiedFile.url)
+    try batchRemote.child("f05.txt").write(from: modifiedFile.url)
+    do {
+        try execute(downPlan.approved(mirror: false))
+        fatalError("Expected stale source conflict on f05.txt")
+    } catch {
+        precondition(error.localizedDescription.contains("Source changed"))
+    }
+    let f05Path = try batchLocalDown.child("f05.txt").path
+    precondition(!fm.fileExists(atPath: f05Path))
+    for i in 0 ..< 12 where i != 5 {
+        let p = try batchLocalDown.child(String(format: "f%02d.txt", i)).url
+        let got = try Data(contentsOf: p)
+        precondition(got == Data(String(format: "payload-%02d", i).utf8))
+    }
 }

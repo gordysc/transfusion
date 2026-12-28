@@ -140,7 +140,9 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         s.confirm = .Some(move request)
         return
     }
-    if !s.use_s3 && s.scheme.is_empty() && s.remote.path.starts_with("sftp://") {
+    let can_batch_sftp = !s.use_s3 && s.scheme.is_empty() && s.remote.path.starts_with("sftp://")
+    let can_batch_s3 = s.use_s3 && !folder && s.remote.path.starts_with("s3://")
+    if can_batch_sftp || can_batch_s3 {
         let steps: Vec<BatchStep> = []
         let seen: Set<str> = Set.new()
         let _ = seen.insert(name.clone())
@@ -150,6 +152,7 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         let j = s.batch.index + 1
         while j < s.batch.files.len() && steps.len() < 64 {
             let candidate = s.batch.files[j].clone()
+            if can_batch_s3 && candidate.folder { break }
             if seen.contains(candidate.name) { break }
             let check = check_transfer_target(s, upload, candidate.name)?
             if check.exists || check.conflict { break }

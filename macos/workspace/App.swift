@@ -13,6 +13,7 @@ final class LaunchDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         closeAllClassicSessions()
+        closeAllS3Sessions()
     }
 }
 

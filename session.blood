@@ -52,6 +52,10 @@ priv fn close_session(socket: str) needs { std.sys.Process, std.sys.Fs, std.sys.
         if std.sys.Fs.exists(socket) ?? false { shutdown_classic_socket(socket) }
         return
     }
+    if name.starts_with("s3-") && name.ends_with(".sock") {
+        if std.sys.Fs.exists(socket) ?? false { let _ = shutdown_s3_daemon(socket) }
+        return
+    }
     if shutdown_sftp_daemon(socket) { return }
     if !(std.sys.Fs.exists(socket) ?? false) { return }
     let cmd = std.sys.command("/usr/bin/ssh")
