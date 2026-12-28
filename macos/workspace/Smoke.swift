@@ -32,7 +32,25 @@ func smokeTest() throws {
         let data = #"{"scheme":"\#(scheme)","host":"server/files","username":"dev","password_mode":true,"identity":"","known_hosts":""}"#
         let record = try JSONDecoder().decode(Saved.self, from: Data(data.utf8))
         let location = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(record)).place()
+        let unsaved = try record.place(saved: false)
+        precondition(unsaved.passwordAccount == nil)
+        precondition(location.passwordAccount != nil && location.passwordAccount == location.parent.passwordAccount)
         precondition(location.address == scheme + "://dev@server/files" && location.flags == ["--password"])
+    }
+    let sshRecord = #"{"host":"server:2222","username":"dev","password_mode":true,"identity":"","known_hosts":"trusted"}"#
+    let login = try JSONDecoder().decode(Saved.self, from: Data(sshRecord.utf8)).place()
+    let account = login.passwordAccount
+    precondition(account != nil)
+    var other = login
+    other.savedName = "Second login"
+    precondition(other.passwordAccount != account)
+    other = login
+    other.flags = ["--password"]
+    precondition(other.passwordAccount != account)
+    for root in ["sftp://dev@server", "sftp://other@server:2222", "https://dev@server:2222"] {
+        other = login
+        other.root = root
+        precondition(other.passwordAccount != account)
     }
     let root = fm.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("workspace-" + UUID().uuidString)

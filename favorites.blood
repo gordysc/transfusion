@@ -64,18 +64,34 @@ priv fn save_servers(mut s: Desktop, move servers: Vec<Favorite>) needs { std.sy
     s.servers = move servers
 }
 
-priv fn toggle_server(mut s: Desktop, item: Favorite) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn saved_prompt(s: Desktop, mut options: SftpOptions) {
+    let item = favorite(s)
+    if item.password_mode && s.servers.contains(item) {
+        options.prompt_env.push("TF_SAVED_SERVER=${std.json.encode(item)}")
+    }
+}
+
+priv fn toggle_server(mut s: Desktop, item: Favorite) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let servers = s.servers.clone()
     for i in 0..servers.len() {
         if servers[i] == item {
             let _ = servers.remove(i) catch { std.NotFound {} => return }
             s.status = "Server removed from favorites"
             save_servers(mut s, move servers)?
+            if item.password_mode && std.os.linux() && !s.saved_unavailable && std.sys.Fs.exists("/usr/bin/secret-tool")? {
+                let cmd = std.sys.command("/usr/bin/secret-tool")
+                cmd.args = ["clear", "application", "transfusion", "server", std.json.encode(item)]
+                let result = std.sys.Process.run_status(cmd)?
+                if result.status != (std.sys.Exit.Code { code: 0 }) && !result.stderr.is_empty() {
+                    s.error = true
+                    s.status = "Server removed. Check your keyring for a remaining password."
+                }
+            }
             return
         }
     }
     servers.push(item.clone())
-    s.status = "Server saved · passwords are never saved"
+    s.status = "Server saved"
     save_servers(mut s, move servers)?
 }
 

@@ -7,15 +7,18 @@ let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/App
 let chunk = 8 * 1024 * 1024
 /// Serialize password prompts so two workers cannot establish the same master.
 private let loginLock = NSLock()
-// Access only under loginLock. Recovered transfers prompt again after relaunch.
+// Access only under loginLock. Only cache classic credentials for the current session.
 private var passwords = [UUID: Data]()
 
-private func prompt(_ server: String) throws -> Data {
+private func prompt(_ server: String, account: String?) throws -> Data {
     let task = Process(), pipe = Pipe()
     let dir = binary.deletingLastPathComponent()
     task.executableURL = dir.appendingPathComponent(dir.lastPathComponent == "MacOS" ? "../Resources/askpass" : "macos/askpass")
     let warning = server.hasPrefix("ftp:") || server.hasPrefix("http:") ? "Unencrypted connection. " : ""
     task.arguments = [warning + "Password for " + server]
+    var env = ProcessInfo.processInfo.environment
+    env["TF_SAVED_SERVER"] = account
+    task.environment = env
     task.standardOutput = pipe
     try task.run()
     var answer = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -62,6 +65,14 @@ struct Place: Codable, Hashable {
     var path = "/"
     var flags: [String] = []
     var session = UUID()
+    var savedFolder: String?
+    var savedName: String?
+    // Bind the credential to the actual authority and SSH trust settings.
+    var passwordAccount: String? {
+        guard let savedFolder, flags.contains("--password") else { return nil }
+        guard let scope = try? JSONEncoder().encode([savedName ?? ""] + flags) else { return nil }
+        return root + savedFolder + "\n" + String(decoding: scope, as: UTF8.self)
+    }
     var local: Bool { root.isEmpty }
     var virtualFolders: Bool { root.hasPrefix("swift://") || root.hasPrefix("rackspace://") }
     var s3: Bool { root.hasPrefix("s3://") }
@@ -130,7 +141,7 @@ struct Place: Codable, Hashable {
         var input: Pipe?
         var secret: Data?
         if password && !root.hasPrefix("sftp://") {
-            secret = try passwords[session] ?? prompt(root)
+            secret = try passwords[session] ?? prompt(root, account: passwordAccount)
             input = Pipe()
             process.standardInput = input
             var env = ProcessInfo.processInfo.environment
@@ -140,6 +151,7 @@ struct Place: Codable, Hashable {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
             try privateFolder(dir)
             var env = ProcessInfo.processInfo.environment
+            env["TF_SAVED_SERVER"] = passwordAccount
             env["TF_WORKSPACE_SOCKET"] = socket
             process.environment = env
         }

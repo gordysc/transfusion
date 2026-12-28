@@ -4,10 +4,19 @@ import SwiftUI
 // workspace startup. Only a confirmed answer may go to stdout.
 @MainActor
 func requestPassword(_ prompt: String) -> Never {
+    let env = ProcessInfo.processInfo.environment
+    let account = env["TF_SAVED_SERVER"]
+    let credential = account.flatMap { key -> ServerPassword? in
+        guard !key.isEmpty, env["SSH_ASKPASS_PROMPT"] == nil,
+              prompt.trimmingCharacters(in: .whitespaces).hasSuffix("'s password:") ||
+              prompt.hasPrefix("Password for ") || prompt.hasPrefix("Unencrypted connection. Password for ")
+        else { return nil }
+        return ServerPassword(account: key)
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     app.finishLaunching()
-    let content = NSHostingView(rootView: PasswordPrompt(prompt: prompt))
+    let content = NSHostingView(rootView: PasswordPrompt(prompt: prompt, credential: credential))
     let window = PasswordPanel(contentRect: NSRect(origin: .zero, size: content.fittingSize),
                                styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     // Keep the measured height when the transparent title bar adds a safe area.
@@ -42,12 +51,26 @@ private final class PasswordPanel: NSPanel {
 
 private struct PasswordPrompt: View {
     let prompt: String
+    let credential: ServerPassword?
+    let original: String?
+    @State private var remember: Bool
     @State private var password = ""
     @State private var visible = false
     @FocusState private var focused: Bool?
     @State private var selection: NSRange?
 
+    init(prompt: String, credential: ServerPassword?) {
+        self.prompt = prompt
+        self.credential = credential
+        // Always require Connect before handing a Keychain value to the caller.
+        let saved = credential?.read().flatMap { String(data: $0, encoding: .utf8) }
+        original = saved
+        _remember = State(initialValue: saved != nil)
+        _password = State(initialValue: saved ?? "")
+    }
+
     private var destination: String {
+        if let account = credential?.account { return account.components(separatedBy: "\n")[0] }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = "'s password:"
         if text.hasSuffix(suffix) { return String(text.dropLast(suffix.count)) }
@@ -104,6 +127,9 @@ private struct PasswordPrompt: View {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(focused != nil ? red : .secondary))
+            if credential != nil {
+                Toggle("Save password in Keychain", isOn: $remember)
+            }
             HStack {
                 Button("Cancel", role: .cancel) { exit(1) }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -119,6 +145,13 @@ private struct PasswordPrompt: View {
     }
 
     private func connect() {
+        do {
+            if remember && original != password { try credential?.store(Data(password.utf8)) }
+            if !remember && original != nil { try credential?.remove() }
+        } catch {
+            NSAlert(error: error).runModal()
+            return
+        }
         FileHandle.standardOutput.write(Data((password + "\n").utf8))
         exit(0)
     }

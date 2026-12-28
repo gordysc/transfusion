@@ -50,6 +50,7 @@ priv fn classic_prompt(job: Request) -> str needs { std.sys.Process } fails { In
     let cmd = std.sys.command(job.options.askpass)
     let warning = if scheme == "ftp" || scheme == "http" { "Unencrypted connection. " } else { "" }
     cmd.args = ["${warning}Password for ${server.user}@${server.host} (${protocol_name(scheme)})"]
+    if !job.options.prompt_env.is_empty() { cmd.env = .Some(job.options.prompt_env.clone()) }
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: "Sign-in cancelled." } }
     let value = result.stdout

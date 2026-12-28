@@ -23,6 +23,7 @@ test "traditional saved connections prompt once and never serialize passwords" {
             act(mut s, .Connect)?
             let .Some(first) = s.pending.clone() else { assert false; return }
             assert first.remote == "$scheme://alice@box:1234/base folder"
+            assert first.options.prompt_env.is_empty()
             assert first.options.askpass == "/helper" && first.options.identity.is_empty()
             finish(mut s, Reply { secret: "private-value" })?
             let next = storage_request(s, first.remote, .Browse)
@@ -35,6 +36,7 @@ test "traditional saved connections prompt once and never serialize passwords" {
             act(mut s, .Provider { s3: true })?
             act(mut s, .Reconnect { index: 0 })?
             let .Some(reopened) = s.pending else { assert false; return }
+            assert reopened.options.prompt_env.contains("TF_SAVED_SERVER=$saved")
             assert reopened.remote == first.remote && reopened.options.askpass == "/helper"
         }
     }
