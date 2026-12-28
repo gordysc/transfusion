@@ -11,12 +11,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 icons="$tmp/Transfusion.iconset"
 mkdir "$icons"
-for size in 16 32 128 256 512; do
-    name="$icons/icon_${size}x${size}"
-    sips -z "$size" "$size" assets/icon.png --out "$name.png" >/dev/null
-    double=$((size * 2))
-    sips -z "$double" "$double" assets/icon.png --out "$name@2x.png" >/dev/null
-done
+# Large sizes only: macOS 26+ frames 16 and 32 px images in grey but scales these cleanly.
+sips -z 512 512 assets/icon.png --out "$icons/icon_512x512.png" >/dev/null
+sips -z 1024 1024 assets/icon.png --out "$icons/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$icons" -o "$contents/Resources/Transfusion.icns"
 codesign --force --sign - Transfusion.app
 codesign --verify --strict Transfusion.app
