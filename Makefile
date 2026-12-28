@@ -168,7 +168,7 @@ check/types: app/deps
 check/lint: app/deps
 	blood lint
 
-## check/all: run type checks, lint, unit tests and SFTP integration tests
+## check/all: run type checks, lint, unit, workspace and SFTP integration tests
 .PHONY: check/all
 check/all: check/types check/lint test/all
 
@@ -188,9 +188,14 @@ test/unit: app/deps
 test/integration: app/build
 	uv run --script tests/sftp.py
 
-## test/all: run unit and integration tests
+## test/workspace: exercise local sync, conflict handling and transfer recovery without Docker
+.PHONY: test/workspace
+test/workspace: app/workspace
+	Workspace.app/Contents/MacOS/workspace --test-workspace
+
+## test/all: run unit, workspace and integration tests
 .PHONY: test/all
-test/all: test/unit test/integration
+test/all: test/unit test/workspace test/integration
 
 ## docker/classic-test: test FTP, both FTPS modes and WebDAV over HTTP and HTTPS
 .PHONY: docker/classic-test
