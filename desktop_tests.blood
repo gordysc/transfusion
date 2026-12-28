@@ -60,6 +60,32 @@ test "desktop SFTP round trip" {
         let .Some(download) = state.pending.clone() else { assert false; return }
         finish(mut state, run_job(download))?
         assert state.local.items[0].name == "two words.bin"
+
+        act(mut state, .Disconnect)?
+        act(mut state, .Auth { password: true })?
+        act(mut state, .Username { value: "tester" })?
+        act(mut state, .Host { value: "127.0.0.1:$port" })?
+        state.options.askpass = "$root/test askpass"
+        state.options.socket = "$root/mux"
+        defer close_session(state.options.socket)
+        act(mut state, .Connect)?
+        let .Some(login) = state.pending.clone() else { assert false; return }
+        assert login.remote == job.remote
+        let signed_in = run_job(login)
+        if !signed_in.error.is_empty() { std.sys.Stdio.eprintln(signed_in.error) }
+        assert signed_in.error.is_empty()
+        finish(mut state, signed_in)?
+        assert std.sys.Fs.exists("$root/mux")?
+        act(mut state, .Refresh { remote: true })?
+        let .Some(again) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(again))?
+        assert !state.error
+        act(mut state, .Select { remote: true, index: 1 })?
+        act(mut state, .Transfer { upload: false })?
+        act(mut state, .Confirm)?
+        let .Some(copy) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(copy))?
+        assert !state.error && state.status == "Download complete"
     }
 }
 
@@ -75,4 +101,26 @@ test "refuse directory and link conflicts before starting upload" {
         act(mut state, .Transfer { upload: true })?
         assert state.error && state.pending.is_none() && state.confirm.is_none()
     }
+}
+
+test "password mode requires a single username and a fresh control socket" {
+    provide { std.sys.Host } {
+        let state = Desktop { host: "box", options: SftpOptions { password: true, socket: "/", askpass: "test" } }
+        act(mut state, .Connect)?
+        assert state.error && state.pending.is_none() && state.status.contains("username")
+        act(mut state, .Username { value: "alice" })?
+        act(mut state, .Host { value: "bob@box" })?
+        act(mut state, .Connect)?
+        assert state.error && state.pending.is_none()
+        act(mut state, .Host { value: "box" })?
+        act(mut state, .Connect)?
+        assert state.error && state.pending.is_none() && state.status.contains("Previous session")
+    }
+}
+
+test "password CLI takes no secret argument" {
+    let args = parse(["--password", "ls", "sftp://alice@box"])?
+    assert args.options.password
+    assert (try parse(["--password", "-i", "key", "ls", "sftp://box"])).is_err()
+    assert (try parse(["--password", "secret", "ls", "sftp://box"])).is_err()
 }

@@ -17,13 +17,22 @@ make app/open
 
 This builds and launches `Transfusion.app`. Double-click it in Finder on
 subsequent runs or move a copy to Applications. The bundle is signed locally
-and uses `/usr/bin/sftp`. Running `./transfusion` also opens the GUI.
+and uses the macOS OpenSSH tools. Running `./transfusion` from the checkout
+also opens the GUI. Keep `macos/askpass` alongside the source when running
+the unbundled executable. The app bundle includes its own copy.
+
+The Make targets run `blood pkg fetch` to verify the packages in `package.lock`.
+If a direct Blood command reports a missing package provenance receipt,
+run `make app/deps` before retrying.
 
 ### Transfer a file
 
-1. Enter `alice@files.example.com:2222`, an SSH alias, or a full SFTP URL.
-   Open **SSH options** to specify absolute paths to a private key and known
-   hosts file if you use custom locations. Click **Connect**.
+1. Enter a server such as `files.example.com:2222` or an SSH alias.
+   Choose **Password**, enter your username, then click **Connect** and
+   enter your password in the masked macOS dialog. For **SSH key**, enter
+   `alice@files.example.com:2222` or an SSH alias and click **Connect**.
+   **SSH options** accepts custom paths to the known hosts file and, in
+   key mode, the private key.
 2. Browse **This Mac** and **Remote**. Select a folder and click **Open folder**
    or click the selected folder again. **Up** returns to the parent directory.
 3. Select a local file or folder and click **Upload**. For the reverse direction,
@@ -43,17 +52,25 @@ and an interruption can leave partial data.
 Use a server you already trust. For a new server, obtain its SSH host key
 fingerprint from the administrator and verify it during your first connection
 with `sftp user@host`. Exit that session with `bye`. Transfusion requires a
-known host key and noninteractive authentication. Load passphrase-protected
-keys into your SSH agent before transferring. Password prompts are unsupported.
-Each operation opens its own OpenSSH session.
+known host key for both sign-in methods. Load passphrase-protected keys
+into your SSH agent before using **SSH key**.
+
+**Password** requires a server that supports SSH password authentication.
+The masked dialog sends the password directly to OpenSSH. Transfusion does
+not save it. The GUI reuses a private SSH connection until you disconnect,
+quit, or leave it idle for five minutes. After an idle timeout, the next
+operation prompts again. Keyboard-interactive challenges and MFA are unsupported.
 
 ## Command line
 
 The same executable accepts commands for scripts. Run `./transfusion --help`
-for all options. CLI commands can overwrite files without a confirmation prompt.
+for all options. Use `--password` to prompt for a password on the terminal.
+Keep passwords out of URLs and command arguments. CLI commands can overwrite
+files without a confirmation prompt.
 
 ```sh
 ./transfusion ls sftp://alice@files.example.com
+./transfusion --password ls sftp://alice@files.example.com
 ./transfusion mkdir sftp://alice@files.example.com/~/incoming
 ./transfusion put "June report.pdf" "sftp://alice@files.example.com/~/incoming/June report.pdf"
 ./transfusion get "sftp://alice@files.example.com/~/incoming/June report.pdf" ./copy.pdf

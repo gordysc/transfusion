@@ -52,15 +52,28 @@ priv fn header(s: Desktop, mut v: ui.View<Event>) {
                 v.spacer("space", .Fill, .Hug)
                 control(mut v, "disconnect", "Disconnect", .Disconnect, true, false)
             } else {
-                v.field("host", "user@server:port", s.host, field) { move value => Event.Host { value } }
+                v.field("host", if s.options.password { "server:port" } else { "user@server:port" }, s.host, field) { move value => Event.Host { value } }
                 control(mut v, "settings", if s.settings { "Hide options" } else { "SSH options" }, .Settings, true, false)
                 control(mut v, "connect", "Connect", .Connect, !s.host.trim().is_empty(), true)
             }
         }
+        if !connected {
+            v.row("auth", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                label(mut v, "Sign in with", 13.0, muted())
+                control(mut v, "key-mode", "SSH key", .Auth { password: false }, true, !s.options.password)
+                control(mut v, "password-mode", "Password", .Auth { password: true }, true, s.options.password)
+                if s.options.password {
+                    v.field("username", "Username", s.username, field) { move value => Event.Username { value } }
+                    label(mut v, "Password requested on connect", 13.0, muted())
+                }
+            }
+        }
         if !connected && s.settings {
             v.row("keys", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                label(mut v, "Private key", 13.0, muted())
-                v.field("identity", "Use SSH defaults", s.options.identity, field) { move value => Event.Identity { value } }
+                if !s.options.password {
+                    label(mut v, "Private key", 13.0, muted())
+                    v.field("identity", "Use SSH defaults", s.options.identity, field) { move value => Event.Identity { value } }
+                }
                 label(mut v, "Known hosts", 13.0, muted())
                 v.field("known", "Use SSH defaults", s.options.known_hosts, field) { move value => Event.Known { value } }
             }
@@ -117,8 +130,8 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             v.col("offline", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
                 symbol(mut v, "server.rack", 46.0, muted())
                 label(mut v, "Connect to an SFTP server", 18.0, ink())
-                label(mut v, "Enter user@host or an SSH alias above.", 14.0, muted())
-                label(mut v, "Uses your SSH keys and trusted hosts.", 13.0, muted())
+                label(mut v, if s.options.password { "Enter your server and username above." } else { "Enter user@host or an SSH alias above." }, 14.0, muted())
+                label(mut v, if s.options.password { "A secure dialog will ask for your password." } else { "Uses your SSH keys and trusted hosts." }, 13.0, muted())
             }
         }
         v.row("actions", ui.Box { align: .Center, gap: 9.0 }) { mut v =>

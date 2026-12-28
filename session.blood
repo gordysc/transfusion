@@ -1,0 +1,52 @@
+namespace transfusion
+
+// Short private path for OpenSSH's Unix socket. Each window owns one directory.
+priv fn session_directory() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/mktemp")
+    cmd.args = ["-d", "/tmp/transfusion.XXXXXXXXXX"]
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status == (std.sys.Exit.Code { code: 0 }) { result.stdout.trim() } else { "" }
+}
+
+priv fn askpass_path() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
+    let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/askpass" } else { "$dir/macos/askpass" }
+    if std.sys.Fs.exists(helper)? { helper } else { "" }
+}
+
+priv fn close_session(socket: str) needs { std.sys.Process, std.sys.Fs } {
+    if socket.is_empty() || !(std.sys.Fs.exists(socket) ?? false) { return }
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = ["-F", "/dev/null", "-S", socket.clone(), "-O", "exit", "localhost"]
+    cmd.timeout_ns = 2_000_000_000
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn remove_session_directory(directory: str) needs { std.sys.Process } {
+    if directory.is_empty() { return }
+    let cmd = std.sys.command("/bin/rmdir")
+    cmd.args = [directory.clone()]
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+}
+
+// sftp forces ControlMaster=no. Establish the authenticated transport with ssh
+// first, then reuse its private control socket for each batch operation.
+priv fn ensure_session(options: SftpOptions, server: Endpoint, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, TransferError } {
+    let check = std.sys.command("/usr/bin/ssh")
+    check.args = ["-F", "/dev/null", "-S", options.socket.clone(), "-O", "check", "localhost"]
+    if std.sys.Process.run_status(check)?.status == (std.sys.Exit.Code { code: 0 }) { return }
+
+    let login = std.sys.command("/usr/bin/ssh")
+    login.env = .Some(["PATH=/usr/bin:/bin", "SSH_ASKPASS=${options.askpass}", "SSH_ASKPASS_REQUIRE=force"])
+    login.args = args.clone()
+    for flag in ["-MNf", "-oBatchMode=no", "-oControlPersist=300", "-oClearAllForwardings=yes",
+                 "-oForwardAgent=no", "-oForwardX11=no", "-oPermitLocalCommand=no"] {
+        login.args.push(flag.clone())
+    }
+    login.args.push(server.target.clone())
+    let result = std.sys.Process.run_status(login)?
+    if result.status != (std.sys.Exit.Code { code: 0 }) {
+        let reason = result.stderr.trim()
+        fail TransferError { message: if reason.is_empty() { "Password sign-in cancelled" } else { reason } }
+    }
+}

@@ -5,6 +5,7 @@ contents=Transfusion.app/Contents
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp macos/Info.plist "$contents/"
 install -m 755 transfusion "$contents/MacOS/transfusion"
+install -m 755 macos/askpass "$contents/Resources/askpass"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

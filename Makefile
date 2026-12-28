@@ -41,14 +41,19 @@ $(SECTIONS:%=%/help): %/help:
 
 ## app/help: show the help for the application section
 
+## app/deps: fetch locked Blood packages and verify their provenance
+.PHONY: app/deps
+app/deps:
+	blood pkg fetch
+
 ## app/build: build ./transfusion
 .PHONY: app/build
-app/build:
+app/build: app/deps
 	blood build
 
 ## app/release: build an optimized ./transfusion
 .PHONY: app/release
-app/release:
+app/release: app/deps
 	blood build --release
 
 ## app/bundle: build a double-clickable Transfusion.app for macOS
@@ -80,12 +85,12 @@ app/clean:
 
 ## check/types: check types and ownership
 .PHONY: check/types
-check/types:
+check/types: app/deps
 	blood check
 
 ## check/lint: run the Blood linter
 .PHONY: check/lint
-check/lint:
+check/lint: app/deps
 	blood lint
 
 ## check/all: run type checks, lint, unit tests and SFTP integration tests
@@ -100,7 +105,7 @@ check/all: check/types check/lint test/all
 
 ## test/unit: run Blood unit tests
 .PHONY: test/unit
-test/unit:
+test/unit: app/deps
 	blood test
 
 ## test/integration: build and test against a temporary local SFTP server (requires uv)

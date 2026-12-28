@@ -22,7 +22,16 @@ async def exercise(root):
     remote = root / "remote"
     remote.mkdir()
 
+    password_logins = []
+
     class Server(asyncssh.SSHServer):
+        def password_auth_supported(self):
+            return True
+
+        def validate_password(self, username, password):
+            password_logins.append(username)
+            return username == "tester" and password == "mock $ecret ' test"
+
         def public_key_auth_supported(self):
             return True
 
@@ -66,6 +75,12 @@ async def exercise(root):
             assert (root / "local copy").read_bytes() == data
             (root / "local copy").unlink()
         (root / "downloads").mkdir()
+        # OpenSSH invokes this test double instead of displaying a macOS dialog.
+        helper = root / "test askpass"
+        helper.write_text(r"""#!/bin/sh
+echo "mock \$ecret ' test"
+""")
+        helper.chmod(0o700)
         gui = await asyncio.create_subprocess_exec(
             "blood", "test", "-k", "desktop SFTP round trip", "--show-output",
             cwd=BINARY.parent, env=dict(os.environ, TRANSFUSION_TEST_DIR=str(root),
@@ -73,6 +88,22 @@ async def exercise(root):
         )
         assert await gui.wait() == 0
         assert (root / "downloads/two words.bin").read_bytes() == data
+        assert password_logins == ["tester"], password_logins
+        assert not (root / "mux").exists()
+        async def password_cli(login, expected):
+            proc = await asyncio.create_subprocess_exec(
+                BINARY, "--password", "--known-hosts", known, "ls", login,
+                env=dict(os.environ, SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE="force"),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), 15)
+            assert proc.returncode == expected, (out, err)
+            assert b"mock $ecret" not in out + err
+            return out
+
+        assert b"incoming" in await password_cli(url, 0)
+        await password_cli(url.replace("tester@", "unknown@"), 1)
+        assert password_logins == ["tester", "tester", "unknown"]
         listing, _ = await run("ls", url + "/incoming")
         assert b"two words.bin" in listing
         await run("get", url + "/missing", "absent", expected=1)

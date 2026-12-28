@@ -64,6 +64,10 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
 }
 
 priv struct SftpOptions {
+    password: bool = false,
+    // GUI-only configuration. The secret travels directly from askpass to ssh.
+    askpass: str = "",
+    socket: str = "",
     identity: str = "",
     known_hosts: str = "",
 }
@@ -73,20 +77,33 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
         let server = endpoint(address)?
         let input = batch(operation, server.path)?
         let cmd = std.sys.command("/usr/bin/sftp")
-        cmd.args = ["-b", "-", "-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-oConnectTimeout=15"]
-        if !server.port.is_empty() {
-            cmd.args.push("-P")
-            cmd.args.push(server.port.clone())
-        }
-        if !options.identity.is_empty() {
-            cmd.args.push("-i")
-            cmd.args.push(options.identity.clone())
-            cmd.args.push("-oIdentitiesOnly=yes")
-        }
+        cmd.args = ["-oStrictHostKeyChecking=yes", "-oConnectTimeout=15"]
+        if !server.port.is_empty() { cmd.args.push("-oPort=${server.port}") }
         if !options.known_hosts.is_empty() {
             let database = literal(options.known_hosts)?
             cmd.args.push("-oUserKnownHostsFile=$database")
         }
+        if options.password {
+            cmd.args.push("-oPreferredAuthentications=password")
+            cmd.args.push("-oPasswordAuthentication=yes")
+            cmd.args.push("-oNumberOfPasswordPrompts=1")
+            if options.askpass.is_empty() {
+                // OpenSSH uses the first BatchMode setting. Set it before -b.
+                cmd.args.push("-oBatchMode=no")
+                cmd.args.push("-oControlPath=none")
+            } else {
+                cmd.args.push("-oControlPath=${options.socket}")
+                ensure_session(options, server, cmd.args)?
+                // Fail closed if the master exits between check and use.
+                cmd.args.push("-oProxyCommand=/usr/bin/false")
+            }
+        } else if !options.identity.is_empty() {
+            cmd.args.push("-i")
+            cmd.args.push(options.identity.clone())
+            cmd.args.push("-oIdentitiesOnly=yes")
+        }
+        cmd.args.push("-b")
+        cmd.args.push("-")
         cmd.args.push(server.target.clone())
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,

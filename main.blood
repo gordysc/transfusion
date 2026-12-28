@@ -11,8 +11,9 @@ priv fn usage() -> str {
       transfusion [options] mkdir REMOTE
 
     REMOTE is sftp://[user@]host[:port]/path or sftp://host/~/relative-path.
-    Use a trusted SSH host alias or a known host with key-based authentication.
+    Use a trusted SSH host alias or a known host. SSH keys are the default.
 
+      --password          Prompt for the account password
       -i FILE             SSH identity file
       --known-hosts FILE  SSH host key database
       -r                  Transfer a directory recursively (put/get)
@@ -37,6 +38,8 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
     while i < args.len() && args[i].starts_with("-") {
         if args[i] == "-r" {
             recursive = true
+        } else if args[i] == "--password" {
+            options.password = true
         } else if args[i] == "-i" || args[i] == "--known-hosts" {
             if i + 1 >= args.len() || args[i + 1].is_empty() {
                 fail Invalid { message: "Missing file for ${args[i]}" }
@@ -51,6 +54,9 @@ priv fn parse(args: Vec<str>) -> Request fails { Invalid } {
             fail Invalid { message: "Unknown option. See transfusion --help" }
         }
         i += 1
+    }
+    if options.password && !options.identity.is_empty() {
+        fail Invalid { message: "Choose either --password or -i" }
     }
     if i == args.len() { fail Invalid { message: "Missing command" } }
     let verb = args[i]

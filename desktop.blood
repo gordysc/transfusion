@@ -2,6 +2,7 @@ namespace transfusion
 
 priv enum Event {
     Poll, Connect, Disconnect, Settings, Hidden, Cancel, Confirm,
+    Auth { password: bool }, Username { value: str },
     Host { value: str }, Identity { value: str }, Known { value: str },
     Select { remote: bool, index: u64 }, Up { remote: bool }, Open { remote: bool },
     Refresh { remote: bool }, Transfer { upload: bool },
@@ -16,6 +17,7 @@ priv struct Pane {
 
 priv struct Desktop {
     host: str = "",
+    username: str = "",
     options: SftpOptions = SftpOptions {},
     settings: bool = false,
     hidden: bool = false,
@@ -84,6 +86,8 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
         s.error = true
         s.status = if reply.error.contains("Host key verification failed") {
             "Host key verification failed. Verify the server fingerprint and check your known hosts file."
+        } else if job.options.password && reply.error.contains("Permission denied") {
+            "Sign-in failed or cancelled. Check your username and password."
         } else if reply.error.contains("Permission denied (publickey") {
             "Sign-in failed. Check the username and SSH key in SSH options."
         } else { reply.error.clone() }
@@ -151,6 +155,8 @@ priv fn transfer(mut s: Desktop, upload: bool) needs { std.sys.Fs } fails { std.
 priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
     s.error = false
     match event {
+        .Auth { password } => s.options.password = password,
+        .Username { value } => s.username = value.clone(),
         .Host { value } => s.host = value.clone(),
         .Identity { value } => s.options.identity = value.clone(),
         .Known { value } => s.options.known_hosts = value.clone(),
@@ -168,6 +174,35 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
                 return
             }
             let url = if host.starts_with("sftp://") { host } else { "sftp://$host" }
+            if s.options.password {
+                let user = s.username.trim()
+                let stop = url.find_from("/", 7) ?? url.len()
+                let authority = url[7..stop].clone()
+                if user.is_empty() && !authority.contains("@") {
+                    s.status = "Enter your SFTP username."
+                    s.error = true
+                    return
+                }
+                if !user.is_empty() {
+                    if user.contains("/") || user.contains(":") || user.contains("@") || authority.contains("@") {
+                        s.status = "Use the username field and enter just the server and port above."
+                        s.error = true
+                        return
+                    }
+                    url = "sftp://$user@${url[7..url.len()]}"
+                }
+                // A failed shutdown must never send a new login to the old host.
+                if !s.options.socket.is_empty() && std.sys.Fs.exists(s.options.socket)? {
+                    s.status = "Previous session is still closing. Retry or reopen Transfusion."
+                    s.error = true
+                    return
+                }
+                if s.options.socket.is_empty() || s.options.askpass.is_empty() {
+                    s.status = "Password dialog unavailable. Rebuild Transfusion.app with make app/bundle."
+                    s.error = true
+                    return
+                }
+            }
             let path = if (url.find_from("/", 7) ?? url.len()) == url.len() { "$url/~" } else { url }
             s.status = "Connecting…"
             browse(mut s, path)
@@ -214,21 +249,31 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
 priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let initial = local_pane(home) ?? Pane { path: home }
+    let directory = session_directory() ?? ""
+    defer remove_session_directory(directory)
+    let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
+    let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "" }
     let input = std.sync.Channel.new<Request>(0)
     let output = std.sync.Channel.new<Reply>(0)
     defer input.release()
     defer output.release()
     scope {
         let worker = fork { work(input, output) }
-        let code = ui.app.run("Transfusion", 1060.0, 690.0, Desktop { local: initial }, draw) { mut s, move event, mut cmds =>
+        let code = ui.app.run("Transfusion", 1060.0, 690.0, Desktop { local: initial, options }, draw) { mut s, move event, mut cmds =>
             try {
                 if event is .Poll {
-                    if output.try_recv() is .Ok(reply) { finish(mut s, reply)? }
+                    if output.try_recv() is .Ok(reply) {
+                        if s.options.password && s.remote.path.is_empty() && !reply.error.is_empty() {
+                            close_session(socket)
+                        }
+                        finish(mut s, reply)?
+                    }
                     else { cmds.after(std.time.millis(90), .Poll); return }
                 } else {
                     if s.pending.is_some() { return }
                     if s.confirm.is_some() && !(event is .Confirm) && !(event is .Cancel) { return }
                     if s.creating && !(event is .FolderName) && !(event is .Create) && !(event is .Cancel) { return }
+                    if event is .Disconnect && s.options.password { close_session(socket) }
                     act(mut s, event)?
                 }
                 if s.pending is .Some(job) {
@@ -247,6 +292,7 @@ priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks,
         }
         input.close()
         worker.join_ok()
+        close_session(socket)
         code
     }
 }
