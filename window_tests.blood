@@ -115,3 +115,24 @@ test "S3 connection form exposes the RustFS shortcut and AWS fields" {
         assert scene.rect_of(form.child("account")).is_none()
     }
 }
+
+test "compact permissions keeps grid and apply reachable" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(540.0, 570.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 540.0, 570.0)
+        defer scene.close()
+        let app = Desktop { remote: Pane { path: "sftp://box/~", items: [
+            Entry { name: "photo", folder: false, mode: "644" },
+            Entry { name: "script", folder: false, mode: "755" },
+        ], selected: [0, 1] } }
+        begin_management(mut app, .Permissions)
+        toggle_permission(mut app, 6)
+        let _ = scene.step_host(app, mut sh)
+        let panel = ui.key("frame").child("Remote server").child("permissions")
+        assert cursor_for(scene, panel.child("row-2").child("bit-6")) is .Pointer
+        let .Some(apply) = scene.rect_of(panel.child("controls").child("apply")) else { assert false; return }
+        assert apply.x + apply.w <= 540.0 && apply.y + apply.h < 520.0
+        assert omarchy_icon("minus.square") != "•"
+    }
+}

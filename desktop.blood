@@ -2,7 +2,7 @@ namespace transfusion
 
 priv enum Event {
     Workspace,
-    Manage { kind: FileAction }, FileValue { value: str }, ApplyFile, Reveal,
+    Manage { kind: FileAction }, FileValue { value: str }, TogglePermission { index: u64 }, ApplyFile, Reveal,
     Classic { scheme: str },
     Provider { s3: bool }, RustDev,
     DriveAuth { action: str }, ShowProviders, Preset { name: str }, AccountId { value: str }, CloudProject { value: str },
@@ -35,6 +35,7 @@ priv struct Pane {
 }
 
 priv struct Desktop {
+    permissions: Permissions = Permissions {},
     editing_file: Option<FileAction> = .None,
     file_value: str = "",
     scheme: str = "",
@@ -173,6 +174,12 @@ priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } f
 priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(job) = s.pending.clone() else { return }
     s.pending = .None
+    if job.operation is .Manage { kind, value } {
+        if kind == .Permissions && !s.permissions.changes.is_empty() {
+            finish_permission(mut s, value, reply.error)
+            return
+        }
+    }
     if !reply.error.is_empty() {
         s.error = true
         s.retry_after_refresh = false
@@ -257,7 +264,10 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
     match event {
         .Workspace | .Reveal => (),
         .Manage { kind } => begin_management(mut s, kind),
-        .FileValue { value } => s.file_value = value.clone(),
+        .FileValue { value } => {
+            if editing_permissions(s) { type_mode(mut s, value) } else { s.file_value = value.clone() }
+        },
+        .TogglePermission { index } => toggle_permission(mut s, index),
         .ApplyFile => submit_management(mut s),
         .Classic { scheme } => { s.use_s3 = false; s.scheme = scheme.clone(); s.settings = false },
         .Provider { s3 } => { s.choosing_provider = false; s.scheme = ""; s.use_s3 = s3; s.settings = false },
@@ -484,6 +494,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.I
         },
         .Confirm => { s.pending = s.confirm.clone(); s.confirm = .None },
         .Cancel => {
+            if editing_permissions(s) { s.permissions = Permissions {}; s.error = false }
             s.editing_file = .None
             s.confirm = .None
             s.creating = false
@@ -593,7 +604,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                             if result.status != (std.sys.Exit.Code { code: 0 }) { s.error = true; s.status = "Build the workspace with make app/bundle." }
                             return
                         }
-                        if event is .Activity { s.drawer = !s.drawer; return }
+                        if event is .Activity && !editing_permissions(s) { s.drawer = !s.drawer; return }
                         if s.pending.is_some() {
                             if event is .Stop { s.batch.stopping = true }
                             return
@@ -601,7 +612,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if s.confirm.is_some() && !(event is .Confirm) && !(event is .Skip) && !(event is .Cancel) { return }
                         if s.creating && !(event is .FolderName) && !(event is .Create) && !(event is .Cancel) { return }
                         if s.editing_path && !(event is .PathInput) && !(event is .Go) && !(event is .Cancel) { return }
-                        if s.editing_file.is_some() && !(event is .FileValue { .. }) && !(event is .ApplyFile) && !(event is .Cancel) { return }
+                        if s.editing_file.is_some() && !(event is .FileValue { .. }) && !(event is .TogglePermission { .. }) && !(event is .ApplyFile) && !(event is .Cancel) { return }
                         if event is .Reveal {
                             let cmd = std.sys.command(if std.os.linux() { "/usr/bin/xdg-open" } else { "/usr/bin/open" })
                             if std.os.linux() || s.local.selected.is_empty() {
@@ -630,7 +641,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                         if event is .Connect || event is .Dev || event is .Reconnect { .. } { s.dev = dev_server(executable) }
                         if event is .Disconnect && s.scheme.is_empty() && !s.use_s3 && s.options.password { close_session(socket) }
                         act(mut s, event)?
-                        if event is .Manage { .. } || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
+                        if (event is .Manage { .. } && !editing_permissions(s)) || event is .EditPath { .. } || event is .NewFolder || event is .NewLocal {
                             cmds.focus(ui.key("frame").child("status").child("name"))
                         }
                     }

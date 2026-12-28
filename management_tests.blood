@@ -76,3 +76,45 @@ test "manage disposable remote files" {
         }
     }
 }
+
+test "bulk permissions preserve mixed bits and retry only failures" {
+    provide { std.sys.Host } {
+        let s = Desktop { remote: Pane { path: "sftp://box/~", items: [
+            Entry { name: "photo", folder: false, mode: "644" },
+            Entry { name: "backup.sh", folder: false, mode: "755" },
+            Entry { name: "notes", folder: false, mode: "640" },
+            Entry { name: "index", folder: false, mode: "644" },
+            Entry { name: "dir", folder: true, mode: "755" },
+            Entry { name: "link", folder: false, link: true, mode: "777" },
+            Entry { name: "special", folder: false, mode: mode_digits("-rwsr-xr-x") },
+        ], selected: [0, 1, 2, 3, 4, 5, 6] } }
+        act(mut s, .Manage { kind: .Permissions })?
+        assert s.permissions.skipped == 3 && s.file_value.is_empty()
+        act(mut s, .ApplyFile)?
+        assert s.pending.is_none()
+        act(mut s, .FileValue { value: "600" })?
+        assert changed_files(s).len() == 4
+        act(mut s, .FileValue { value: "" })?
+        assert changed_files(s).is_empty()
+        for i in [6u64, 6, 6] { act(mut s, .TogglePermission { index: i })? }
+        assert changed_files(s).is_empty()
+        for i in [6u64, 6, 8, 8] { act(mut s, .TogglePermission { index: i })? }
+        assert permission_mode(s.permissions.bits, "755") == "750"
+        assert changed_files(s).len() == 3
+        act(mut s, .ApplyFile)?
+        finish(mut s, Reply {})?
+        assert s.remote.items[0].mode == "640"
+        finish(mut s, Reply { error: "Access denied" })?
+        finish(mut s, Reply {})?
+        assert s.remote.items[3].mode == "640"
+        assert s.error && s.status.contains("Access denied") && s.remote.selected.len() == 1
+        assert s.remote.selected[0] == 1 && s.file_value == "750"
+        act(mut s, .ApplyFile)?
+        let .Some(job) = s.pending.clone() else { assert false; return }
+        assert job.remote.ends_with("/backup.sh")
+        assert batch(job.operation, "/backup.sh")?.contains("chmod 750")
+        finish(mut s, Reply {})?
+        assert s.remote.items[1].mode == "750" && s.remote.selected.is_empty()
+        assert !s.error && s.pending.is_some()
+    }
+}

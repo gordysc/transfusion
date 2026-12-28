@@ -103,7 +103,10 @@ priv fn footer(s: Desktop, mut v: ui.View<Event>) {
     let history = !s.drawer && (!s.remote.path.is_empty() || !s.receipts.is_empty())
     let busy = s.pending.is_some()
     v.row("status", ui.Box { style: bg, min_h: 53.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
-        if s.editing_file is .Some(kind) { manage_editor(s, kind, mut v) }
+        if editing_permissions(s) {
+            let hint = fit(mut v, s.status, width - 48.0, 13.0)
+            text_line(mut v, hint, 13.0, ui.FACE_MONO, if s.error { highlight() } else { muted() })
+        } else if s.editing_file is .Some(kind) { manage_editor(s, kind, mut v) }
         else if s.drag is .Some(d) {
             let source = if d.remote { s.remote } else { s.local }
             let dest = if d.remote { s.local.path } else { s.remote.path }
@@ -204,7 +207,7 @@ priv fn draw(s: Desktop, mut v: ui.View<Event>) {
             }
         }
         transfer_history(s, mut v)
-        if s.editing_file.is_some() && s.error {
+        if s.editing_file.is_some() && !editing_permissions(s) && s.error {
             let warning = paint(mut v, tint())
             v.row("warning", ui.Box { style: warning, pad: ui.Insets.xy(20.0, 6.0) }) { mut v => caption(mut v, s.status) }
         }
