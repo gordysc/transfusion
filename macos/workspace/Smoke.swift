@@ -654,12 +654,12 @@ func smokeTest() throws {
 
     // Regression: deep tree listing reconstruction, parallel prefetcher, early cancellation, and bad conditions.
     do {
-        // 1. supportsDeepList matches only object stores & cloud drives
-        for scheme in ["s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"] {
+        // 1. supportsDeepList matches SFTP, object stores & cloud drives
+        for scheme in ["sftp", "s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box"] {
             let p = try Place.parse("\(scheme)://bucket/dir")
             precondition(p.supportsDeepList, "Expected supportsDeepList for \(scheme)")
         }
-        for scheme in ["sftp", "ftp", "ftps", "ftpsi", "http", "https"] {
+        for scheme in ["ftp", "ftps", "ftpsi", "http", "https"] {
             let p = try Place.parse("\(scheme)://host/dir")
             precondition(!p.supportsDeepList, "Expected !supportsDeepList for \(scheme)")
             precondition(p.listTree() == nil)
@@ -867,6 +867,44 @@ func smokeTest() throws {
         let badTarget = PermissionTarget(Item(name: "../escape", folder: false, size: "1", mode: "644"))
         let (badFailed, badReason) = applyPermissionBatch(parent: fakeRemote, batch: [(badTarget, "600")])
         precondition(badFailed.count == 1 && badFailed[0].item.name == "../escape" && !badReason.isEmpty)
+
+        // Regression: SFTP small-file queue batch eligibility (size cap, partials, globs, direct/relay/move)
+        let batchQDir = root.appendingPathComponent("sftp-batch-elig")
+        let batchQ = try QueueModel(batchQDir)
+        let sftpA = try Place.parse("sftp://box/dir/a.bin")
+        let sftpB = try Place.parse("sftp://other/dir/b.bin")
+        let sftpGlob = try Place.parse("sftp://box/dir/file*.bin")
+        let localFile = try a.child("local.bin")
+        // Eligible small upload & download (including 0-byte and exact 2 MB boundary)
+        let okUp0 = Change(step: .copy, target: sftpA, source: localFile, size: 0)
+        let okUp2M = Change(step: .replace, target: sftpA, source: localFile, before: "sftp:1:644:10", size: sftpBatchMaxFileSize)
+        let okDl0 = Change(step: .copy, target: localFile, source: sftpA, size: 0)
+        let okDl2M = Change(step: .replace, target: localFile, source: sftpA, before: "local:1:1.0:1", size: sftpBatchMaxFileSize)
+        precondition(batchQ.isEligibleSftpUpload(okUp0) && batchQ.isEligibleSftpUpload(okUp2M))
+        precondition(!batchQ.isEligibleSftpDownload(okUp0))
+        precondition(batchQ.isEligibleSftpDownload(okDl0) && batchQ.isEligibleSftpDownload(okDl2M))
+        precondition(!batchQ.isEligibleSftpUpload(okDl0))
+        // Large files (> 2 MB) stay on single-file streaming
+        let bigUp = Change(step: .copy, target: sftpA, source: localFile, size: sftpBatchMaxFileSize + 1)
+        let bigDl = Change(step: .copy, target: localFile, source: sftpA, size: sftpBatchMaxFileSize + 1)
+        precondition(!batchQ.isEligibleSftpUpload(bigUp) && !batchQ.isEligibleSftpDownload(bigDl))
+        // Move, direct server-side copy, relay, glob, and overlong paths excluded
+        precondition(!batchQ.isEligibleSftpUpload(Change(step: .move, target: sftpA, source: localFile, size: 10)))
+        precondition(!batchQ.isEligibleSftpDownload(Change(step: .copy, target: sftpA, source: sftpA, size: 10)))
+        precondition(!batchQ.isEligibleSftpDownload(Change(step: .copy, target: sftpB, source: sftpA, size: 10)))
+        precondition(!batchQ.isEligibleSftpUpload(Change(step: .copy, target: sftpGlob, source: localFile, size: 10)))
+        precondition(!batchQ.isEligibleSftpDownload(Change(step: .copy, target: localFile, source: sftpGlob, size: 10)))
+        let longRemote = try Place.parse("sftp://box/" + String(repeating: "a", count: 1905))
+        precondition(!batchQ.isEligibleSftpUpload(Change(step: .copy, target: longRemote, source: localFile, size: 10)))
+        precondition(!batchQ.isEligibleSftpDownload(Change(step: .copy, target: localFile, source: longRemote, size: 10)))
+        // Existing partial resume file excludes download from batching
+        let partialDl = Change(step: .copy, target: localFile, source: sftpA, size: 1024)
+        let partialFile = batchQDir.appendingPathComponent(partialDl.id.uuidString).appendingPathComponent("partial")
+        try privateFolder(partialFile.deletingLastPathComponent())
+        try Data("part".utf8).write(to: partialFile)
+        precondition(!batchQ.isEligibleSftpDownload(partialDl))
+        try? fm.removeItem(at: partialFile.deletingLastPathComponent())
+        precondition(batchQ.isEligibleSftpDownload(partialDl))
     }
 
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }

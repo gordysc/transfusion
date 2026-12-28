@@ -160,6 +160,7 @@ priv fn daemon_op_to_operation(dop: DaemonOp) -> Operation fails { Invalid } {
         "get" => .Download { local: dop.local.clone(), recursive: dop.recursive },
         "ls" => .List,
         "entries" => .Browse,
+        "entries-tree" => .BrowseTree,
         "mkdir" => .MakeDirectory,
         "remove-empty" => .RemoveEmpty,
         "version-of" => .Version,
@@ -317,7 +318,7 @@ priv fn daemon_handle_request(
         return DaemonResponse { ok: false, error: "SFTP session mismatch for socket" }
     }
     let (ep, opts) = daemon_start_options(start)
-    let idempotent = (req.kind == "op" && (req.op.op == "entries" || req.op.op == "ls" || req.op.op == "version-of"))
+    let idempotent = (req.kind == "op" && (req.op.op == "entries" || req.op.op == "entries-tree" || req.op.op == "ls" || req.op.op == "version-of"))
         || req.kind == "batch-version"
 
     let attempt: u64 = 0u64

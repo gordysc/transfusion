@@ -7,7 +7,7 @@ let support = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/App
 let chunk = 8 * 1024 * 1024
 let resumeChunk = 64 * 1024 * 1024
 private let deepListSchemes: Set<String> = [
-    "s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box",
+    "sftp", "s3", "azure", "swift", "rackspace", "dropbox", "gdrive", "onedrive", "business", "box",
 ]
 /// Serialize password prompts and initial ControlMaster setup without blocking active transfers.
 private let loginLock = NSLock()
@@ -916,11 +916,22 @@ struct Place: Codable, Hashable {
         return items
     }
 
-    func runSftpBatch(_ ops: [[String: Any]]) throws -> [String] {
+    func runSftpBatch(_ ops: [[String: Any]], register: ((Process) -> Void)? = nil) throws -> [String] {
         guard sftp, !ops.isEmpty else { return [] }
         let password = flags.contains("--password")
+        var holdingLoginLock = false
+        if !fm.fileExists(atPath: socket) {
+            loginLock.lock()
+            if fm.fileExists(atPath: socket) {
+                loginLock.unlock()
+            } else {
+                holdingLoginLock = true
+            }
+        }
+        defer { if holdingLoginLock { loginLock.unlock() } }
         let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
-        try loginLock.withLock { try privateFolder(dir) }
+        if holdingLoginLock { try privateFolder(dir) }
+        else { try loginLock.withLock { try privateFolder(dir) } }
         var payload = Data()
         for op in ops {
             payload.append(try JSONSerialization.data(withJSONObject: op))
@@ -937,10 +948,18 @@ struct Place: Codable, Hashable {
         process.standardOutput = outPipe
         process.standardError = errPipe
         try process.run()
+        register?(process)
         try inPipe.fileHandleForWriting.write(contentsOf: payload)
         try inPipe.fileHandleForWriting.close()
+        var errData = Data()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errGroup.leave()
+        }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        errGroup.wait()
         process.waitUntilExit()
         if let decoded = try? JSONDecoder().decode([String].self, from: outData), decoded.count == ops.count {
             return decoded
