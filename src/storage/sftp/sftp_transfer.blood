@@ -1,0 +1,584 @@
+namespace transfusion
+
+// Transfers of one file with pipelined reads and writes.
+
+// --- Pipelined single-file download & range read ---
+
+@derive(Copy)
+priv struct ReadSlot {
+    offset: u64,
+    len: u32,
+}
+
+priv fn sftp_read_handle_into_fd(
+    mut c: SftpClient,
+    handle: [u8],
+    fd: std.os.Fd,
+    range_start: u64,
+    total_len: u64,
+    exact_len: bool,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    if total_len == 0u64 && exact_len { return 0u64 }
+    let target_end = range_start + total_len
+    let chunk_size: u64 = SFTP_CHUNK_SIZE.to_u64()
+    let next_offset = range_start
+    let in_flight: Map<u32, ReadSlot> = Map.new()
+    let retry_queue: Vec<ReadSlot> = []
+    let bytes_written: u64 = 0u64
+    let saw_eof = false
+    let tx = std.bytes.Bytes.with_capacity(2048u64)
+
+    while !in_flight.is_empty() || !retry_queue.is_empty() || (!saw_eof && next_offset < target_end) {
+        tx.clear()
+        // Drain any short-read retry tails first.
+        while in_flight.len() < SFTP_PIPELINE_DEPTH && !retry_queue.is_empty() {
+            let slot = retry_queue.pop() catch { NotFound {} => break }
+            let id = sftp_next_id(mut c)
+            encode_read(mut tx, id, handle, slot.offset, slot.len)?
+            in_flight.insert(id, slot)
+        }
+        // Issue new sequential chunks up to pipeline depth.
+        while in_flight.len() < SFTP_PIPELINE_DEPTH && !saw_eof && next_offset < target_end {
+            let remain = target_end - next_offset
+            let req_len = if remain < chunk_size { remain } else { chunk_size }
+            let id = sftp_next_id(mut c)
+            let slot = ReadSlot { offset: next_offset, len: req_len.to_u32() }
+            encode_read(mut tx, id, handle, slot.offset, slot.len)?
+            in_flight.insert(id, slot)
+            next_offset += req_len
+        }
+        if !tx.is_empty() {
+            sftp_write_all(mut c, tx.view_of())?
+        }
+        if in_flight.is_empty() { break }
+
+        let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+        if pkt.kind == FXP_DATA {
+            let (rid, dstart, dend) = decode_data_span(pkt.payload.view_of())?
+            let .Some(slot) = in_flight.remove(rid) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP data reply ID" }
+            }
+            let got = dend - dstart
+            if got == 0u64 {
+                saw_eof = true
+                continue
+            }
+            if got > slot.len.to_u64() {
+                c.broken = true
+                fail TransferError { message: "Server returned more bytes than requested" }
+            }
+            let file_off = slot.offset - range_start
+            let slice = pkt.payload.view_of()[dstart..dend]
+            let written: u64 = 0u64
+            while written < got {
+                let n = std.sys.Fs.write_at(fd, file_off + written, slice[written..got])?
+                if n == 0u64 { fail TransferError { message: "Local file write stalled" } }
+                written += n
+            }
+            bytes_written += got
+            // Server short read before EOF (e.g. OpenSSH 64 KB read cap): re-queue tail and adapt chunk size.
+            if got < slot.len.to_u64() {
+                let tail_off = slot.offset + got
+                if tail_off < target_end {
+                    let tail_len = (slot.len.to_u64() - got).to_u32()
+                    retry_queue.push(ReadSlot { offset: tail_off, len: tail_len })
+                    if got >= 16384u64 && got < chunk_size {
+                        chunk_size = got
+                    }
+                }
+            }
+        } else if pkt.kind == FXP_STATUS {
+            let st = decode_status(pkt.payload.view_of())?
+            let .Some(slot) = in_flight.remove(st.id) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP status ID during read" }
+            }
+            if st.code == FX_EOF {
+                saw_eof = true
+                if exact_len && slot.offset < target_end {
+                    // Drain remaining in-flight packets to keep stream synchronized before failing.
+                    while !in_flight.is_empty() {
+                        let extra = sftp_read_packet(mut c, c.io_timeout_ns)?
+                        let eid = packet_request_id(extra)?
+                        let _ = in_flight.remove(eid)
+                    }
+                    fail TransferError { message: "Short read from remote file" }
+                }
+            } else {
+                while !in_flight.is_empty() {
+                    let extra = sftp_read_packet(mut c, c.io_timeout_ns)?
+                    let eid = packet_request_id(extra)?
+                    let _ = in_flight.remove(eid)
+                }
+                fail sftp_status_error(st)
+            }
+        } else {
+            c.broken = true
+            fail TransferError { message: "Unexpected SFTP packet during file download" }
+        }
+    }
+    if exact_len && bytes_written != total_len {
+        fail TransferError { message: "Short read from remote file" }
+    }
+    bytes_written
+}
+
+priv fn sftp_get_file(mut c: SftpClient, remote_path: str, local_path: str) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    check_sftp_path(remote_path)?
+    check_sftp_path(local_path)?
+    let handle = sftp_open_handle(mut c, remote_path, FXF_READ)?
+
+    // Pipeline FSTAT + first READ(0, chunk) in 1 RTT so <= 128 KB files finish in 1 RTT after OPEN.
+    let fstat_id = sftp_next_id(mut c)
+    let first_read_id = sftp_next_id(mut c)
+    let tx = std.bytes.Bytes.with_capacity(96u64)
+    encode_fstat(mut tx, fstat_id, handle.view_of())?
+    encode_read(mut tx, first_read_id, handle.view_of(), 0u64, SFTP_CHUNK_SIZE)?
+    let wr = try sftp_write_all(mut c, tx.view_of())
+    if wr is .Err(e) {
+        sftp_close_handle_quiet(mut c, handle.view_of())
+        fail e
+    }
+
+    let got_fstat = false
+    let got_first = false
+    let file_size: u64 = 0u64
+    let known_size = false
+    let first_eof = false
+    let first_data: Vec<u8> = []
+    let first_err = ""
+
+    while !got_fstat || !got_first {
+        let pkt = sftp_read_packet(mut c, c.io_timeout_ns) catch {
+            TransferError { message } => {
+                sftp_close_handle_quiet(mut c, handle.view_of())
+                fail TransferError { message }
+            },
+        }
+        if pkt.kind == FXP_ATTRS {
+            let (rid, attrs) = decode_attrs_reply(pkt.payload.view_of())?
+            if rid != fstat_id { c.broken = true; fail TransferError { message: "Mismatched SFTP fstat ID" } }
+            got_fstat = true
+            if (attrs.flags & ATTR_SIZE) != 0u32 {
+                file_size = attrs.size
+                known_size = true
+            }
+        } else if pkt.kind == FXP_DATA {
+            let (rid, dstart, dend) = decode_data_span(pkt.payload.view_of())?
+            if rid != first_read_id { c.broken = true; fail TransferError { message: "Mismatched SFTP first read ID" } }
+            got_first = true
+            let view = pkt.payload.view_of()
+            let i = dstart
+            while i < dend { first_data.push(view[i]); i += 1u64 }
+        } else if pkt.kind == FXP_STATUS {
+            let st = decode_status(pkt.payload.view_of())?
+            if st.id == fstat_id {
+                got_fstat = true
+                if st.code != FX_OK && first_err.is_empty() { first_err = sftp_status_error(st).message }
+            } else if st.id == first_read_id {
+                got_first = true
+                if st.code == FX_EOF { first_eof = true }
+                else if first_err.is_empty() { first_err = sftp_status_error(st).message }
+            } else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP status ID" }
+            }
+        } else {
+            c.broken = true
+            fail TransferError { message: "Unexpected SFTP packet during file open" }
+        }
+    }
+
+    if !first_err.is_empty() {
+        sftp_close_handle_quiet(mut c, handle.view_of())
+        fail TransferError { message: first_err }
+    }
+
+    let fd = std.sys.Fs.open(local_path, .Truncate) catch {
+        std.sys.IoError { kind, path } => {
+            sftp_close_handle_quiet(mut c, handle.view_of())
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let res: Result<(), TransferError> = try {
+        let got0 = first_data.len()
+        if got0 > 0u64 {
+            let written: u64 = 0u64
+            let slice = first_data.view_of()
+            while written < got0 {
+                let n = std.sys.Fs.write_at(fd, written, slice[written..got0]) catch {
+                    std.sys.IoError { kind, path } => fail TransferError { message: "Local write error ($kind: $path)" },
+                }
+                if n == 0u64 { fail TransferError { message: "Local write stalled" } }
+                written += n
+            }
+        }
+        if !first_eof {
+            if known_size {
+                if got0 < file_size {
+                    let rem = file_size - got0
+                    try {
+                        let _ = sftp_read_handle_into_fd_at(mut c, handle.view_of(), fd, got0, rem, true)?
+                    } catch {
+                        TransferError { message } => fail TransferError { message },
+                        std.sys.IoError { kind, path } => fail TransferError { message: "Local write error ($kind: $path)" },
+                    }
+                }
+            } else if got0 > 0u64 {
+                // Unknown size fallback: read sequentially until EOF.
+                let off = got0
+                let rbuf = std.bytes.Bytes.with_capacity(64u64)
+                loop {
+                    let rid = sftp_next_id(mut c)
+                    rbuf.clear()
+                    encode_read(mut rbuf, rid, handle.view_of(), off, SFTP_CHUNK_SIZE)?
+                    sftp_write_all(mut c, rbuf.view_of())?
+                    let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                    if pkt.kind == FXP_DATA {
+                        let (id, s, e) = decode_data_span(pkt.payload.view_of())?
+                        if id != rid { c.broken = true; fail TransferError { message: "Mismatched read ID" } }
+                        let n = e - s
+                        if n == 0u64 { break }
+                        let slice = pkt.payload.view_of()[s..e]
+                        let w: u64 = 0u64
+                        while w < n {
+                            let step = std.sys.Fs.write_at(fd, off + w, slice[w..n]) catch {
+                                std.sys.IoError { kind, path } => fail TransferError { message: "Local write error ($kind: $path)" },
+                            }
+                            if step == 0u64 { fail TransferError { message: "Local write stalled" } }
+                            w += step
+                        }
+                        off += n
+                    } else if pkt.kind == FXP_STATUS {
+                        let st = decode_status(pkt.payload.view_of())?
+                        if st.id != rid { c.broken = true; fail TransferError { message: "Mismatched read status ID" } }
+                        if st.code == FX_EOF { break }
+                        fail sftp_status_error(st)
+                    } else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP packet" }
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    sftp_close_handle_quiet(mut c, handle.view_of())
+    if res is .Err(err) { fail err }
+}
+
+// Helper for writing directly at remote offset == local offset (used for full-file downloads after first chunk).
+priv fn sftp_read_handle_into_fd_at(
+    mut c: SftpClient,
+    handle: [u8],
+    fd: std.os.Fd,
+    start_offset: u64,
+    rem_len: u64,
+    exact_len: bool,
+) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    if rem_len == 0u64 { return 0u64 }
+    let target_end = start_offset + rem_len
+    let chunk_size: u64 = SFTP_CHUNK_SIZE.to_u64()
+    let next_offset = start_offset
+    let in_flight: Map<u32, ReadSlot> = Map.new()
+    let retry_queue: Vec<ReadSlot> = []
+    let bytes_written: u64 = 0u64
+    let saw_eof = false
+    let tx = std.bytes.Bytes.with_capacity(2048u64)
+
+    while !in_flight.is_empty() || !retry_queue.is_empty() || (!saw_eof && next_offset < target_end) {
+        tx.clear()
+        while in_flight.len() < SFTP_PIPELINE_DEPTH && !retry_queue.is_empty() {
+            let slot = retry_queue.pop() catch { NotFound {} => break }
+            let id = sftp_next_id(mut c)
+            encode_read(mut tx, id, handle, slot.offset, slot.len)?
+            in_flight.insert(id, slot)
+        }
+        while in_flight.len() < SFTP_PIPELINE_DEPTH && !saw_eof && next_offset < target_end {
+            let remain = target_end - next_offset
+            let req_len = if remain < chunk_size { remain } else { chunk_size }
+            let id = sftp_next_id(mut c)
+            let slot = ReadSlot { offset: next_offset, len: req_len.to_u32() }
+            encode_read(mut tx, id, handle, slot.offset, slot.len)?
+            in_flight.insert(id, slot)
+            next_offset += req_len
+        }
+        if !tx.is_empty() {
+            sftp_write_all(mut c, tx.view_of())?
+        }
+        if in_flight.is_empty() { break }
+
+        let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+        if pkt.kind == FXP_DATA {
+            let (rid, dstart, dend) = decode_data_span(pkt.payload.view_of())?
+            let .Some(slot) = in_flight.remove(rid) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP data reply ID" }
+            }
+            let got = dend - dstart
+            if got == 0u64 { saw_eof = true; continue }
+            if got > slot.len.to_u64() {
+                c.broken = true
+                fail TransferError { message: "Server returned more bytes than requested" }
+            }
+            let slice = pkt.payload.view_of()[dstart..dend]
+            let written: u64 = 0u64
+            while written < got {
+                let n = std.sys.Fs.write_at(fd, slot.offset + written, slice[written..got])?
+                if n == 0u64 { fail TransferError { message: "Local file write stalled" } }
+                written += n
+            }
+            bytes_written += got
+            if got < slot.len.to_u64() {
+                let tail_off = slot.offset + got
+                if tail_off < target_end {
+                    let tail_len = (slot.len.to_u64() - got).to_u32()
+                    retry_queue.push(ReadSlot { offset: tail_off, len: tail_len })
+                    if got >= 16384u64 && got < chunk_size { chunk_size = got }
+                }
+            }
+        } else if pkt.kind == FXP_STATUS {
+            let st = decode_status(pkt.payload.view_of())?
+            let .Some(slot) = in_flight.remove(st.id) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP status ID during read" }
+            }
+            if st.code == FX_EOF {
+                saw_eof = true
+                if exact_len && slot.offset < target_end {
+                    while !in_flight.is_empty() {
+                        let extra = sftp_read_packet(mut c, c.io_timeout_ns)?
+                        let eid = packet_request_id(extra)?
+                        let _ = in_flight.remove(eid)
+                    }
+                    fail TransferError { message: "Short read from remote file" }
+                }
+            } else {
+                while !in_flight.is_empty() {
+                    let extra = sftp_read_packet(mut c, c.io_timeout_ns)?
+                    let eid = packet_request_id(extra)?
+                    let _ = in_flight.remove(eid)
+                }
+                fail sftp_status_error(st)
+            }
+        } else {
+            c.broken = true
+            fail TransferError { message: "Unexpected SFTP packet during file download" }
+        }
+    }
+    if exact_len && bytes_written != rem_len {
+        fail TransferError { message: "Short read from remote file" }
+    }
+    bytes_written
+}
+
+priv struct SftpRangeSpec {
+    remote: str,
+    local: str,
+    span: str,
+    etag: str,
+}
+
+priv fn sftp_read_range(mut c: SftpClient, spec: SftpRangeSpec) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    check_sftp_path(spec.remote)?
+    check_sftp_path(spec.local)?
+    let (start, end) = parse_byte_span(spec.span)?
+    let want_len = end - start + 1u64
+
+    // 1-RTT LSTAT: reject symlinks/dirs and verify etag & bounds before opening.
+    let attrs = sftp_lstat(mut c, spec.remote)?
+    if attrs_is_folder(attrs, "") || attrs_is_link(attrs, "") {
+        fail TransferError { message: "Expected a regular remote file" }
+    }
+    if !spec.etag.is_empty() && attrs_version_tag(attrs, "") != spec.etag {
+        fail TransferError { message: "Remote file changed during transfer" }
+    }
+    if (attrs.flags & ATTR_SIZE) != 0u32 && end >= attrs.size {
+        fail TransferError { message: "Requested byte range exceeds remote file size" }
+    }
+
+    let handle = sftp_open_handle(mut c, spec.remote, FXF_READ)?
+    let fd = std.sys.Fs.open(spec.local, .Truncate) catch {
+        std.sys.IoError { kind, path } => {
+            sftp_close_handle_quiet(mut c, handle.view_of())
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let res: Result<(), TransferError> = try {
+        try {
+            let _ = sftp_read_handle_into_fd(mut c, handle.view_of(), fd, start, want_len, true)?
+        } catch {
+            TransferError { message } => fail TransferError { message },
+            std.sys.IoError { kind, path } => fail TransferError { message: "Local write error ($kind: $path)" },
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    sftp_close_handle_quiet(mut c, handle.view_of())
+    match res {
+        .Ok(_) => (),
+        .Err(err) => {
+            remove_quiet(spec.local)
+            fail err
+        },
+    }
+}
+
+// --- Pipelined single-file upload ---
+
+priv fn sftp_put_file(mut c: SftpClient, local_path: str, remote_path: str) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    check_sftp_path(remote_path)?
+    check_sftp_path(local_path)?
+    let fd = std.sys.Fs.open(local_path, .Read)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    if st.kind == .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        fail Invalid { message: "Use -r to upload a directory" }
+    }
+    let file_size = st.len
+    let handle = sftp_open_handle(mut c, remote_path, FXF_WRITE | FXF_CREAT | FXF_TRUNC) catch {
+        TransferError { message } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail TransferError { message }
+        },
+    }
+
+    let in_flight: Set<u32> = Set.new()
+    let offset: u64 = 0u64
+    let read_buf = std.bytes.Bytes.with_capacity(SFTP_CHUNK_SIZE.to_u64())
+    let tx = std.bytes.Bytes.with_capacity(SFTP_CHUNK_SIZE.to_u64() + 64u64)
+    let first_err = ""
+
+    let put_res: Result<(), TransferError> = try {
+        while offset < file_size || !in_flight.is_empty() {
+            while offset < file_size && in_flight.len() < SFTP_PIPELINE_DEPTH && first_err.is_empty() {
+                let remain = file_size - offset
+                let want = if remain < SFTP_CHUNK_SIZE.to_u64() { remain } else { SFTP_CHUNK_SIZE.to_u64() }
+                read_buf.clear()
+                let got = std.sys.Fs.read_at(fd, offset, want, mut read_buf) catch {
+                    std.sys.IoError { kind, path } => fail TransferError { message: "Local read error ($kind: $path)" },
+                }
+                if got == 0u64 { break }
+                let id = sftp_next_id(mut c)
+                tx.clear()
+                encode_write(mut tx, id, handle.view_of(), offset, read_buf.view_of())?
+                sftp_write_all(mut c, tx.view_of())?
+                let _ = in_flight.insert(id)
+                offset += got
+            }
+            if in_flight.is_empty() { break }
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS {
+                c.broken = true
+                fail TransferError { message: "Expected SFTP status during upload" }
+            }
+            let st_reply = decode_status(pkt.payload.view_of())?
+            if !in_flight.remove(st_reply.id) {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP status ID during upload" }
+            }
+            if st_reply.code != FX_OK && first_err.is_empty() {
+                first_err = sftp_status_error(st_reply).message
+            }
+        }
+        if !first_err.is_empty() { fail TransferError { message: first_err } }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !c.broken {
+        let close_id = sftp_next_id(mut c)
+        tx.clear()
+        let close_res: Result<(), TransferError> = try {
+            encode_close(mut tx, close_id, handle.view_of())?
+            sftp_write_all(mut c, tx.view_of())?
+            sftp_expect_status_ok(mut c, close_id)?
+        }
+        if put_res is .Err(err) { fail err }
+        if close_res is .Err(err) { fail err }
+    } else if put_res is .Err(err) {
+        fail err
+    }
+}
+
+// --- Server-side duplicate (copy-data extension with pipelined read->write fallback) ---
+
+priv fn sftp_duplicate(mut c: SftpClient, src_path: str, dst_path: str) needs { std.sys.Clock } fails { Invalid, TransferError } {
+    check_sftp_safe_modify(src_path)?
+    check_sftp_path(dst_path)?
+    let src_attrs = sftp_lstat(mut c, src_path)?
+    if attrs_is_folder(src_attrs, "") || attrs_is_link(src_attrs, "") {
+        fail TransferError { message: "Expected a regular remote file" }
+    }
+    let total = src_attrs.size
+    let r_handle = sftp_open_handle(mut c, src_path, FXF_READ)?
+    let w_handle = sftp_open_handle(mut c, dst_path, FXF_WRITE | FXF_CREAT | FXF_TRUNC) catch {
+        TransferError { message } => {
+            sftp_close_handle_quiet(mut c, r_handle.view_of())
+            fail TransferError { message }
+        },
+    }
+
+    let copied = false
+    if c.version.copy_data && total > 0u64 {
+        let id = sftp_next_id(mut c)
+        let tx = std.bytes.Bytes.with_capacity(96u64)
+        let try_ext: Result<bool, TransferError> = try {
+            encode_copy_data(mut tx, id, r_handle.view_of(), 0u64, total, w_handle.view_of(), 0u64)?
+            sftp_write_all(mut c, tx.view_of())?
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Unexpected copy-data reply" } }
+            let st = decode_status(pkt.payload.view_of())?
+            if st.id != id { c.broken = true; fail TransferError { message: "Mismatched copy-data ID" } }
+            if st.code == FX_OK { true }
+            else if st.code == FX_OP_UNSUPPORTED { false }
+            else { fail sftp_status_error(st) }
+        }
+        match try_ext {
+            .Ok(ok) => { copied = ok },
+            .Err(err) => {
+                sftp_close_handle_quiet(mut c, w_handle.view_of())
+                sftp_close_handle_quiet(mut c, r_handle.view_of())
+                fail err
+            },
+        }
+    }
+
+    let copy_res: Result<(), TransferError> = try {
+        if !copied && total > 0u64 {
+            let off: u64 = 0u64
+            let tx = std.bytes.Bytes.with_capacity(SFTP_CHUNK_SIZE.to_u64() + 64u64)
+            while off < total {
+                let want = std.num.min(total - off, SFTP_CHUNK_SIZE.to_u64()).to_u32()
+                let rid = sftp_next_id(mut c)
+                tx.clear()
+                encode_read(mut tx, rid, r_handle.view_of(), off, want)?
+                sftp_write_all(mut c, tx.view_of())?
+                let rpkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if rpkt.kind == FXP_STATUS {
+                    let st = decode_status(rpkt.payload.view_of())?
+                    if st.id != rid { c.broken = true; fail TransferError { message: "Mismatched read ID" } }
+                    if st.code == FX_EOF { break }
+                    fail sftp_status_error(st)
+                }
+                if rpkt.kind != FXP_DATA { c.broken = true; fail TransferError { message: "Expected SFTP data" } }
+                let (id, s, e) = decode_data_span(rpkt.payload.view_of())?
+                if id != rid { c.broken = true; fail TransferError { message: "Mismatched read ID" } }
+                let n = e - s
+                if n == 0u64 { break }
+                let wid = sftp_next_id(mut c)
+                tx.clear()
+                encode_write(mut tx, wid, w_handle.view_of(), off, rpkt.payload.view_of()[s..e])?
+                sftp_write_all(mut c, tx.view_of())?
+                sftp_expect_status_ok(mut c, wid)?
+                off += n
+            }
+        }
+    }
+    sftp_close_handle_quiet(mut c, w_handle.view_of())
+    sftp_close_handle_quiet(mut c, r_handle.view_of())
+    if copy_res is .Err(err) { fail err }
+}

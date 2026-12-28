@@ -1,0 +1,381 @@
+namespace transfusion
+
+// Directory trees: listing, recursive upload and recursive download.
+
+// --- Pipelined level-by-level BFS directory walk (`entries-tree` + `-r get`) ---
+
+priv struct OpenDirSlot {
+    idx: u64,
+    handle: Vec<u8> = [],
+    in_flight_reads: u64 = 0u64,
+    eof: bool = false,
+    failed: bool = false,
+    raw: Vec<SftpNameEntry> = [],
+}
+
+priv fn sftp_close_handles_batch(mut c: SftpClient, move handles: Vec<Vec<u8>>) needs { std.sys.Clock } {
+    if c.broken || handles.is_empty() { return }
+    let res: Result<(), TransferError> = try {
+        let tx = std.bytes.Bytes.with_capacity(handles.len() * 32u64)
+        let close_ids: Set<u32> = Set.new()
+        for h in handles {
+            if !h.is_empty() {
+                let id = sftp_next_id(mut c)
+                encode_close(mut tx, id, h.view_of())?
+                let _ = close_ids.insert(id)
+            }
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !close_ids.is_empty() {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS {
+                c.broken = true
+                return
+            }
+            let st = decode_status(pkt.payload.view_of())?
+            if !close_ids.remove(st.id) {
+                c.broken = true
+                return
+            }
+        }
+    }
+    if res is .Err(_) { c.broken = true }
+}
+
+// Pipeline FXP_OPENDIR -> FXP_READDIR across all sibling directories in a single BFS level.
+// Overlaps FXP_CLOSE of `prev_handles` with Wave 1 FXP_OPENDIR so closing the prior level costs 0 extra RTTs.
+priv fn sftp_browse_level(
+    mut c: SftpClient,
+    paths: Vec<str>,
+    move prev_handles: Vec<Vec<u8>>,
+) -> (Vec<Vec<Entry>>, Vec<Vec<u8>>) needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    let pending_close = move prev_handles
+    for i in 0u64..n {
+        let chk = try check_sftp_path(paths[i])
+        if chk is .Err(err) {
+            sftp_close_handles_batch(mut c, move pending_close)
+            fail err
+        }
+    }
+    let level_entries: Vec<Vec<Entry>> = Vec.with_capacity(n)
+    for _ in 0u64..n { level_entries.push([]) }
+    if n == 0u64 { return (move level_entries, move pending_close) }
+
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+    let cursor: u64 = 0u64
+    while cursor < n {
+        let win_end = std.num.min(cursor + SFTP_BATCH_WINDOW, n)
+        let active: Vec<OpenDirSlot> = Vec.with_capacity(win_end - cursor)
+
+        // Wave 1 (1 RTT): flush FXP_CLOSE for previous handles + FXP_OPENDIR for current window together.
+        let close_ids: Set<u32> = Set.new()
+        let open_ids: Map<u32, u64> = Map.new()
+        tx.clear()
+        for h in move pending_close {
+            if !h.is_empty() {
+                let cid = sftp_next_id(mut c)
+                encode_close(mut tx, cid, h.view_of())?
+                let _ = close_ids.insert(cid)
+            }
+        }
+        pending_close = []
+        let i = cursor
+        while i < win_end {
+            let slot_idx = active.len()
+            active.push(OpenDirSlot { idx: i })
+            let oid = sftp_next_id(mut c)
+            encode_opendir(mut tx, oid, paths[i])?
+            open_ids.insert(oid, slot_idx)
+            i += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+
+        let first_err = ""
+        while !close_ids.is_empty() || !open_ids.is_empty() {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind == FXP_HANDLE {
+                let (rid, handle) = decode_handle(pkt.payload.view_of())?
+                let .Some(slot_idx) = open_ids.remove(rid) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP opendir handle ID in batch tree" }
+                }
+                active[slot_idx].handle = move handle
+            } else if pkt.kind == FXP_STATUS {
+                let st = decode_status(pkt.payload.view_of())?
+                if close_ids.remove(st.id) {
+                    // Closed prior-level handle cleanly.
+                } else if open_ids.remove(st.id) is .Some(slot_idx) {
+                    active[slot_idx].failed = true
+                    active[slot_idx].eof = true
+                    if first_err.is_empty() { first_err = sftp_status_error(st).message }
+                } else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP status ID in batch opendir" }
+                }
+            } else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP packet in batch opendir" }
+            }
+        }
+
+        if !first_err.is_empty() {
+            for slot in move active {
+                if !slot.handle.is_empty() { pending_close.push(move slot.handle) }
+            }
+            sftp_close_handles_batch(mut c, move pending_close)
+            fail TransferError { message: first_err }
+        }
+
+        // Wave 2 (1 RTT for typical dirs!): prime 2 pipelined FXP_READDIR packets per open directory handle.
+        let read_ids: Map<u32, u64> = Map.new()
+        tx.clear()
+        for slot_idx in 0u64..active.len() {
+            if !active[slot_idx].failed && !active[slot_idx].handle.is_empty() {
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    let rid = sftp_next_id(mut c)
+                    encode_readdir(mut tx, rid, active[slot_idx].handle.view_of())?
+                    read_ids.insert(rid, slot_idx)
+                    active[slot_idx].in_flight_reads += 1u64
+                    k += 1u64
+                }
+            }
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+
+        while !read_ids.is_empty() {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind == FXP_NAME {
+                let (rid, names) = decode_name_reply(pkt.payload.view_of())?
+                let .Some(slot_idx) = read_ids.remove(rid) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP readdir reply ID in batch tree" }
+                }
+                if active[slot_idx].in_flight_reads > 0u64 {
+                    active[slot_idx].in_flight_reads -= 1u64
+                }
+                for entry in move names { active[slot_idx].raw.push(move entry) }
+                if !active[slot_idx].eof && !active[slot_idx].failed && first_err.is_empty() && active[slot_idx].in_flight_reads == 0u64 {
+                    let live_dirs: u64 = 0u64
+                    for s in 0u64..active.len() {
+                        if !active[s].eof && !active[s].failed { live_dirs += 1u64 }
+                    }
+                    let burst: u64 = if live_dirs <= 4u64 { 8u64 } else { 2u64 }
+                    tx.clear()
+                    let k: u64 = 0u64
+                    while k < burst {
+                        let next_id = sftp_next_id(mut c)
+                        encode_readdir(mut tx, next_id, active[slot_idx].handle.view_of())?
+                        read_ids.insert(next_id, slot_idx)
+                        active[slot_idx].in_flight_reads += 1u64
+                        k += 1u64
+                    }
+                    sftp_write_all(mut c, tx.view_of())?
+                }
+            } else if pkt.kind == FXP_STATUS {
+                let st = decode_status(pkt.payload.view_of())?
+                let .Some(slot_idx) = read_ids.remove(st.id) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP status ID in batch readdir" }
+                }
+                if active[slot_idx].in_flight_reads > 0u64 {
+                    active[slot_idx].in_flight_reads -= 1u64
+                }
+                if st.code == FX_EOF {
+                    active[slot_idx].eof = true
+                } else {
+                    active[slot_idx].eof = true
+                    active[slot_idx].failed = true
+                    if first_err.is_empty() { first_err = sftp_status_error(st).message }
+                }
+            } else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP packet in batch readdir" }
+            }
+        }
+
+        // Convert raw names to validated sorted Entries and queue handles for overlapping close.
+        let parse_err = ""
+        for slot in move active {
+            if !slot.handle.is_empty() { pending_close.push(move slot.handle) }
+            if !first_err.is_empty() || !parse_err.is_empty() { continue }
+            let dir_items: Vec<Entry> = Vec.with_capacity(slot.raw.len())
+            for item in move slot.raw {
+                let conv = try name_entry_to_entry(item)
+                match move conv {
+                    .Ok(.Some(entry)) => dir_items.push(move entry),
+                    .Ok(.None) => (),
+                    .Err(TransferError { message }) => {
+                        parse_err = message
+                        break
+                    },
+                }
+            }
+            if parse_err.is_empty() {
+                order(mut dir_items)
+                level_entries[slot.idx] = move dir_items
+            }
+        }
+
+        if !first_err.is_empty() || !parse_err.is_empty() {
+            sftp_close_handles_batch(mut c, move pending_close)
+            fail TransferError { message: if !first_err.is_empty() { first_err } else { parse_err } }
+        }
+
+        cursor = win_end
+    }
+
+    (move level_entries, move pending_close)
+}
+
+priv fn sftp_browse_tree(mut c: SftpClient, root_path: str) -> Vec<Entry> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    check_sftp_path(root_path)?
+    let cur_remote: Vec<str> = [root_path.clone()]
+    let cur_rel: Vec<str> = [""]
+    let all_items: Vec<Entry> = []
+    let prev_handles: Vec<Vec<u8>> = []
+    let depth: u64 = 0u64
+
+    while !cur_remote.is_empty() {
+        if depth >= 256u64 {
+            sftp_close_handles_batch(mut c, move prev_handles)
+            fail TransferError { message: "Directory tree exceeds maximum depth" }
+        }
+        let (level_entries, tail) = sftp_browse_level(mut c, cur_remote, move prev_handles)?
+        prev_handles = move tail
+        let next_remote: Vec<str> = []
+        let next_rel: Vec<str> = []
+        for i in 0u64..cur_remote.len() {
+            for entry in level_entries[i] {
+                let rel = if cur_rel[i].is_empty() { entry.name.clone() } else { "${cur_rel[i]}/${entry.name}" }
+                all_items.push(Entry {
+                    name: rel.clone(),
+                    folder: entry.folder,
+                    size: entry.size.clone(),
+                    mode: entry.mode.clone(),
+                    link: entry.link,
+                    version: entry.version.clone(),
+                })
+                if entry.folder && !entry.link {
+                    next_remote.push(child_path(cur_remote[i], entry.name))
+                    next_rel.push(move rel)
+                }
+            }
+        }
+        cur_remote = move next_remote
+        cur_rel = move next_rel
+        depth += 1u64
+    }
+
+    sftp_close_handles_batch(mut c, move prev_handles)
+    order(mut all_items)
+    all_items
+}
+
+// --- Recursive upload & download using pipelined batch primitives ---
+
+priv fn sftp_put_recursive(mut c: SftpClient, local_root: str, remote_root: str) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    check_sftp_path(local_root)?
+    check_sftp_path(remote_root)?
+    let st = std.sys.Fs.lstat(local_root)?
+    if st.kind == .File {
+        sftp_put_file(mut c, local_root, remote_root)?
+        return
+    }
+    if st.kind != .Dir {
+        fail Invalid { message: "Expected a local file or folder" }
+    }
+    // BFS local directory tree so directories are created level-by-level (1 RTT per depth!).
+    let cur_local: Vec<str> = [local_root.clone()]
+    let cur_remote: Vec<str> = [remote_root.clone()]
+    let file_locals: Vec<str> = []
+    let file_remotes: Vec<str> = []
+
+    while !cur_local.is_empty() {
+        let errs = sftp_batch_mkdir(mut c, cur_remote, true)?
+        for err in move errs {
+            if !err.is_empty() { fail TransferError { message: err } }
+        }
+        let next_local: Vec<str> = []
+        let next_remote: Vec<str> = []
+        for i in 0u64..cur_local.len() {
+            let entries = std.sys.Fs.list(cur_local[i])?
+            for entry in move entries {
+                if entry.name.is_empty() || entry.name == "." || entry.name == ".." || entry.name.contains("/") { continue }
+                let lp = child_path(cur_local[i], entry.name)
+                let rp = child_path(cur_remote[i], entry.name)
+                if entry.kind == .Dir {
+                    next_local.push(move lp)
+                    next_remote.push(move rp)
+                } else if entry.kind == .File {
+                    file_locals.push(move lp)
+                    file_remotes.push(move rp)
+                }
+            }
+        }
+        cur_local = move next_local
+        cur_remote = move next_remote
+    }
+
+    if !file_locals.is_empty() {
+        let errs = sftp_batch_put(mut c, file_locals, file_remotes)?
+        for err in move errs {
+            if !err.is_empty() { fail TransferError { message: err } }
+        }
+    }
+}
+
+priv fn sftp_get_recursive(mut c: SftpClient, remote_root: str, local_root: str) needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    check_sftp_path(remote_root)?
+    check_sftp_path(local_root)?
+    let attrs = sftp_lstat(mut c, remote_root)?
+    if attrs_is_regular(attrs, "") {
+        sftp_get_file(mut c, remote_root, local_root)?
+        return
+    }
+    if !attrs_is_folder(attrs, "") {
+        fail TransferError { message: "Expected a remote file or folder" }
+    }
+    let cur_remote: Vec<str> = [remote_root.clone()]
+    let cur_local: Vec<str> = [local_root.clone()]
+    let file_remotes: Vec<str> = []
+    let file_locals: Vec<str> = []
+    let prev_handles: Vec<Vec<u8>> = []
+
+    while !cur_remote.is_empty() {
+        let (level_entries, tail) = sftp_browse_level(mut c, cur_remote, move prev_handles)?
+        prev_handles = move tail
+        let next_remote: Vec<str> = []
+        let next_local: Vec<str> = []
+        for i in 0u64..cur_remote.len() {
+            let mk = try std.sys.Fs.make_dir_all(cur_local[i])
+            if mk is .Err(io_err) {
+                sftp_close_handles_batch(mut c, move prev_handles)
+                fail io_err
+            }
+            for entry in level_entries[i] {
+                if entry.link { continue }
+                let rp = child_path(cur_remote[i], entry.name)
+                let lp = child_path(cur_local[i], entry.name)
+                if entry.folder {
+                    next_remote.push(move rp)
+                    next_local.push(move lp)
+                } else {
+                    file_remotes.push(move rp)
+                    file_locals.push(move lp)
+                }
+            }
+        }
+        cur_remote = move next_remote
+        cur_local = move next_local
+    }
+    sftp_close_handles_batch(mut c, move prev_handles)
+
+    if !file_remotes.is_empty() {
+        let errs = sftp_batch_get(mut c, file_remotes, file_locals)?
+        for err in move errs {
+            if !err.is_empty() { fail TransferError { message: err } }
+        }
+    }
+}

@@ -49,7 +49,8 @@ Run `make` to list every target. Start reading here:
 | `macos/workspace/` | macOS window and shared transfer queue |
 | `src/app/window.blood` | Draws the Linux GUI |
 | `src/app/desktop.blood` | Holds app state and handles events |
-| `src/cli/main.blood` | Entry point and command line |
+| `src/cli/main.blood` | Entry point |
+| `src/cli/args.blood` | Turns the command line into a request |
 | `src/storage/storage.blood` | Routes requests to the SFTP, S3, FTP and WebDAV adapters |
 
 ## Learn more

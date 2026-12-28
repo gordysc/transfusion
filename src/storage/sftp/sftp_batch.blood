@@ -1,0 +1,549 @@
+namespace transfusion
+
+// Cross-file pipelined batch primitives (1-3 RTTs for 15-50+ ops!).
+
+priv const SFTP_BATCH_WINDOW: u64 = 64u64
+
+priv fn sftp_batch_version(mut c: SftpClient, paths: Vec<str>) -> Vec<BatchVersion> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    for i in 0u64..n {
+        check_sftp_path(paths[i])?
+        let _ = split_sftp_file(paths[i])?
+    }
+    let out: Vec<BatchVersion> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(BatchVersion { ok: false, error: "Remote file not found" }) }
+    let sent: u64 = 0u64
+    let in_flight: Map<u32, u64> = Map.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while sent < n || !in_flight.is_empty() {
+        tx.clear()
+        while sent < n && in_flight.len() < SFTP_PIPELINE_DEPTH {
+            let id = sftp_next_id(mut c)
+            encode_lstat(mut tx, id, paths[sent])?
+            in_flight.insert(id, sent)
+            sent += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !in_flight.is_empty() && (sent == n || in_flight.len() >= SFTP_PIPELINE_DEPTH) {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind == FXP_ATTRS {
+                let (rid, attrs) = decode_attrs_reply(pkt.payload.view_of())?
+                let .Some(idx) = in_flight.remove(rid) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP reply ID in batch version" }
+                }
+                if attrs_is_folder(attrs, "") || attrs_is_link(attrs, "") {
+                    out[idx] = BatchVersion { ok: false, error: "Expected a regular remote file" }
+                } else {
+                    out[idx] = BatchVersion { ok: true, etag: attrs_version_tag(attrs, ""), size: attrs.size }
+                }
+            } else if pkt.kind == FXP_STATUS {
+                let st = decode_status(pkt.payload.view_of())?
+                let .Some(idx) = in_flight.remove(st.id) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP status ID in batch version" }
+                }
+                out[idx] = BatchVersion { ok: false, error: sftp_status_error(st).message }
+            } else {
+                c.broken = true
+                fail TransferError { message: "Expected SFTP attrs or status in batch version" }
+            }
+        }
+    }
+    out
+}
+
+priv fn sftp_batch_set_mode(mut c: SftpClient, paths: Vec<str>, modes: Vec<str>) -> Vec<str> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    let parsed_modes: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        check_sftp_safe_modify(paths[i])?
+        parsed_modes.push(parse_octal_mode(modes[i])?)
+    }
+    let errors: Vec<str> = Vec.filled(n, "")
+    let sent: u64 = 0u64
+    let in_flight: Map<u32, u64> = Map.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while sent < n || !in_flight.is_empty() {
+        tx.clear()
+        while sent < n && in_flight.len() < SFTP_PIPELINE_DEPTH {
+            let id = sftp_next_id(mut c)
+            encode_setstat_mode(mut tx, id, paths[sent], parsed_modes[sent])?
+            in_flight.insert(id, sent)
+            sent += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !in_flight.is_empty() && (sent == n || in_flight.len() >= SFTP_PIPELINE_DEPTH) {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch set-mode" } }
+            let st = decode_status(pkt.payload.view_of())?
+            let .Some(idx) = in_flight.remove(st.id) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP reply ID in batch set-mode" }
+            }
+            if st.code != FX_OK { errors[idx] = sftp_status_error(st).message }
+        }
+    }
+    errors
+}
+
+priv fn sftp_batch_remove(mut c: SftpClient, paths: Vec<str>, rmdir: bool) -> Vec<str> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    for i in 0u64..n { check_sftp_safe_modify(paths[i])? }
+    let errors: Vec<str> = Vec.filled(n, "")
+    let sent: u64 = 0u64
+    let in_flight: Map<u32, u64> = Map.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while sent < n || !in_flight.is_empty() {
+        tx.clear()
+        while sent < n && in_flight.len() < SFTP_PIPELINE_DEPTH {
+            let id = sftp_next_id(mut c)
+            if rmdir { encode_rmdir(mut tx, id, paths[sent])? }
+            else { encode_remove(mut tx, id, paths[sent])? }
+            in_flight.insert(id, sent)
+            sent += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !in_flight.is_empty() && (sent == n || in_flight.len() >= SFTP_PIPELINE_DEPTH) {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch remove" } }
+            let st = decode_status(pkt.payload.view_of())?
+            let .Some(idx) = in_flight.remove(st.id) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP reply ID in batch remove" }
+            }
+            if st.code != FX_OK { errors[idx] = sftp_status_error(st).message }
+        }
+    }
+    errors
+}
+
+priv fn sftp_batch_mkdir(mut c: SftpClient, paths: Vec<str>, ignore_existing: bool) -> Vec<str> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    for i in 0u64..n { check_sftp_path(paths[i])? }
+    let errors: Vec<str> = Vec.filled(n, "")
+    let sent: u64 = 0u64
+    let in_flight: Map<u32, u64> = Map.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while sent < n || !in_flight.is_empty() {
+        tx.clear()
+        while sent < n && in_flight.len() < SFTP_PIPELINE_DEPTH {
+            let id = sftp_next_id(mut c)
+            encode_mkdir(mut tx, id, paths[sent])?
+            in_flight.insert(id, sent)
+            sent += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !in_flight.is_empty() && (sent == n || in_flight.len() >= SFTP_PIPELINE_DEPTH) {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch mkdir" } }
+            let st = decode_status(pkt.payload.view_of())?
+            let .Some(idx) = in_flight.remove(st.id) else {
+                c.broken = true
+                fail TransferError { message: "Unexpected SFTP reply ID in batch mkdir" }
+            }
+            if st.code != FX_OK && !(ignore_existing && st.code == FX_FAILURE) {
+                errors[idx] = sftp_status_error(st).message
+            }
+        }
+    }
+    errors
+}
+
+priv struct OpenPutFile {
+    idx: u64,
+    local_path: str,
+    handle: Vec<u8> = [],
+    size: u64 = 0u64,
+    offset: u64 = 0u64,
+    failed: bool = false,
+}
+
+priv fn sftp_batch_put(mut c: SftpClient, locals: Vec<str>, remotes: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError } {
+    let n = locals.len()
+    for i in 0u64..n {
+        check_sftp_path(locals[i])?
+        check_sftp_path(remotes[i])?
+    }
+    let errors: Vec<str> = Vec.filled(n, "")
+    let tx = std.bytes.Bytes.with_capacity(131072u64)
+    let read_buf = std.bytes.Bytes.with_capacity(SFTP_CHUNK_SIZE.to_u64())
+
+    let cursor: u64 = 0u64
+    while cursor < n {
+        let win_end = std.num.min(cursor + SFTP_BATCH_WINDOW, n)
+        let win_res: Result<(), TransferError> = try {
+            let active: Vec<OpenPutFile> = []
+
+            // Wave 1 (1 RTT): stat local files & send all FXP_OPEN(WRITE|CREAT|TRUNC) in one flush.
+            let open_ids: Map<u32, u64> = Map.new()
+            tx.clear()
+            let i = cursor
+            while i < win_end {
+                let st_res = try std.sys.Fs.stat(locals[i])
+                match st_res {
+                    .Err(std.sys.IoError { kind, path }) => { errors[i] = "Cannot open $path ($kind)" },
+                    .Ok(st) => {
+                        if st.kind == .Dir {
+                            errors[i] = "Use -r to upload a directory"
+                        } else {
+                            let slot_idx = active.len()
+                            active.push(OpenPutFile { idx: i, local_path: locals[i].clone(), size: st.len })
+                            let id = sftp_next_id(mut c)
+                            encode_open(mut tx, id, remotes[i], FXF_WRITE | FXF_CREAT | FXF_TRUNC)?
+                            open_ids.insert(id, slot_idx)
+                        }
+                    },
+                }
+                i += 1u64
+            }
+            if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+            while !open_ids.is_empty() {
+                let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if pkt.kind == FXP_HANDLE {
+                    let (rid, handle) = decode_handle(pkt.payload.view_of())?
+                    let .Some(slot_idx) = open_ids.remove(rid) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP open handle ID in batch put" }
+                    }
+                    active[slot_idx].handle = move handle
+                } else if pkt.kind == FXP_STATUS {
+                    let st = decode_status(pkt.payload.view_of())?
+                    let .Some(slot_idx) = open_ids.remove(st.id) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP open status ID in batch put" }
+                    }
+                    active[slot_idx].failed = true
+                    errors[active[slot_idx].idx] = sftp_status_error(st).message
+                } else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP packet in batch put open" }
+                }
+            }
+
+            // Wave 2 (1 RTT for small files!): pipeline FXP_WRITE across all open files in this window.
+            let write_ids: Map<u32, u64> = Map.new()
+            let next_file: u64 = 0u64
+            loop {
+                tx.clear()
+                while write_ids.len() < SFTP_PIPELINE_DEPTH && next_file < active.len() {
+                    if active[next_file].failed || active[next_file].handle.is_empty() || active[next_file].offset >= active[next_file].size {
+                        next_file += 1u64
+                        continue
+                    }
+                    let fd_res = try std.sys.Fs.open(active[next_file].local_path, .Read)
+                    match move fd_res {
+                        .Err(std.sys.IoError { kind, path }) => {
+                            active[next_file].failed = true
+                            errors[active[next_file].idx] = "Cannot read $path ($kind)"
+                            next_file += 1u64
+                        },
+                        .Ok(fd) => {
+                            defer std.sys.Fs.close_quiet(move fd)
+                            while write_ids.len() < SFTP_PIPELINE_DEPTH && active[next_file].offset < active[next_file].size {
+                                let remain = active[next_file].size - active[next_file].offset
+                                let want = std.num.min(remain, SFTP_CHUNK_SIZE.to_u64())
+                                read_buf.clear()
+                                let got = std.sys.Fs.read_at(fd, active[next_file].offset, want, mut read_buf) catch {
+                                    std.sys.IoError { kind, path } => {
+                                        active[next_file].failed = true
+                                        errors[active[next_file].idx] = "Cannot read $path ($kind)"
+                                        0u64
+                                    },
+                                }
+                                if got == 0u64 { break }
+                                let id = sftp_next_id(mut c)
+                                encode_write(mut tx, id, active[next_file].handle.view_of(), active[next_file].offset, read_buf.view_of())?
+                                write_ids.insert(id, next_file)
+                                active[next_file].offset += got
+                                // Flush periodically so tx stays bounded (<= 512 KB)
+                                if tx.len() >= 262144u64 {
+                                    sftp_write_all(mut c, tx.view_of())?
+                                    tx.clear()
+                                }
+                            }
+                            if active[next_file].failed || active[next_file].offset >= active[next_file].size {
+                                next_file += 1u64
+                            }
+                        },
+                    }
+                }
+                if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+                if write_ids.is_empty() { break }
+                // Drain at least one (or all if all files dispatched) status replies.
+                while !write_ids.is_empty() && (next_file >= active.len() || write_ids.len() >= SFTP_PIPELINE_DEPTH) {
+                    let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                    if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch put write" } }
+                    let st = decode_status(pkt.payload.view_of())?
+                    let .Some(slot_idx) = write_ids.remove(st.id) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP status ID in batch put write" }
+                    }
+                    if st.code != FX_OK && !active[slot_idx].failed {
+                        active[slot_idx].failed = true
+                        errors[active[slot_idx].idx] = sftp_status_error(st).message
+                    }
+                }
+            }
+
+            // Wave 3 (1 RTT): send all FXP_CLOSE in one flush.
+            let close_ids: Map<u32, u64> = Map.new()
+            tx.clear()
+            for slot_idx in 0u64..active.len() {
+                if !active[slot_idx].handle.is_empty() {
+                    let id = sftp_next_id(mut c)
+                    encode_close(mut tx, id, active[slot_idx].handle.view_of())?
+                    close_ids.insert(id, slot_idx)
+                }
+            }
+            if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+            while !close_ids.is_empty() {
+                let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch put close" } }
+                let st = decode_status(pkt.payload.view_of())?
+                let .Some(slot_idx) = close_ids.remove(st.id) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP close ID in batch put" }
+                }
+                if st.code != FX_OK && !active[slot_idx].failed {
+                    errors[active[slot_idx].idx] = sftp_status_error(st).message
+                }
+            }
+        }
+        if win_res is .Err(TransferError { message }) {
+            if cursor > 0u64 {
+                let j = cursor
+                while j < n {
+                    errors[j] = message.clone()
+                    j += 1u64
+                }
+                return errors
+            }
+            fail TransferError { message }
+        }
+
+        cursor = win_end
+    }
+    errors
+}
+
+priv struct OpenGetFile {
+    idx: u64,
+    local_path: str,
+    handle: Vec<u8> = [],
+    size: u64 = 0u64,
+    known_size: bool = false,
+    got_first: u64 = 0u64,
+    eof: bool = false,
+    failed: bool = false,
+}
+
+priv fn sftp_batch_get(mut c: SftpClient, remotes: Vec<str>, locals: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { Invalid, TransferError } {
+    let n = remotes.len()
+    for i in 0u64..n {
+        check_sftp_path(remotes[i])?
+        check_sftp_path(locals[i])?
+    }
+    let errors: Vec<str> = Vec.filled(n, "")
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    let cursor: u64 = 0u64
+    while cursor < n {
+        let win_end = std.num.min(cursor + SFTP_BATCH_WINDOW, n)
+        let win_res: Result<(), TransferError> = try {
+            let active: Vec<OpenGetFile> = []
+
+            // Wave 1 (1 RTT): FXP_OPEN(READ) for all files in window.
+            let open_ids: Map<u32, u64> = Map.new()
+            tx.clear()
+            let i = cursor
+            while i < win_end {
+                let slot_idx = active.len()
+                active.push(OpenGetFile { idx: i, local_path: locals[i].clone() })
+                let id = sftp_next_id(mut c)
+                encode_open(mut tx, id, remotes[i], FXF_READ)?
+                open_ids.insert(id, slot_idx)
+                i += 1u64
+            }
+            if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+            while !open_ids.is_empty() {
+                let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if pkt.kind == FXP_HANDLE {
+                    let (rid, handle) = decode_handle(pkt.payload.view_of())?
+                    let .Some(slot_idx) = open_ids.remove(rid) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP open handle ID in batch get" }
+                    }
+                    active[slot_idx].handle = move handle
+                } else if pkt.kind == FXP_STATUS {
+                    let st = decode_status(pkt.payload.view_of())?
+                    let .Some(slot_idx) = open_ids.remove(st.id) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP open status ID in batch get" }
+                    }
+                    active[slot_idx].failed = true
+                    errors[active[slot_idx].idx] = sftp_status_error(st).message
+                } else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP packet in batch get open" }
+                }
+            }
+
+            // Wave 2 (1 RTT for <= 128 KB files!): FXP_FSTAT + first FXP_READ(0, 128 KB) in one flush.
+            let fstat_ids: Map<u32, u64> = Map.new()
+            let read0_ids: Map<u32, u64> = Map.new()
+            tx.clear()
+            for slot_idx in 0u64..active.len() {
+                if !active[slot_idx].failed && !active[slot_idx].handle.is_empty() {
+                    let fid = sftp_next_id(mut c)
+                    encode_fstat(mut tx, fid, active[slot_idx].handle.view_of())?
+                    fstat_ids.insert(fid, slot_idx)
+                    let rid = sftp_next_id(mut c)
+                    encode_read(mut tx, rid, active[slot_idx].handle.view_of(), 0u64, SFTP_CHUNK_SIZE)?
+                    read0_ids.insert(rid, slot_idx)
+                }
+            }
+            if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+            while !fstat_ids.is_empty() || !read0_ids.is_empty() {
+                let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if pkt.kind == FXP_ATTRS {
+                    let (rid, attrs) = decode_attrs_reply(pkt.payload.view_of())?
+                    let .Some(slot_idx) = fstat_ids.remove(rid) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP fstat ID in batch get" }
+                    }
+                    if (attrs.flags & ATTR_SIZE) != 0u32 {
+                        active[slot_idx].size = attrs.size
+                        active[slot_idx].known_size = true
+                    }
+                } else if pkt.kind == FXP_DATA {
+                    let (rid, dstart, dend) = decode_data_span(pkt.payload.view_of())?
+                    let .Some(slot_idx) = read0_ids.remove(rid) else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP data ID in batch get" }
+                    }
+                    let got = dend - dstart
+                    active[slot_idx].got_first = got
+                    let wres = try {
+                        let fd = std.sys.Fs.open(active[slot_idx].local_path, .Truncate)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        let slice = pkt.payload.view_of()[dstart..dend]
+                        let w: u64 = 0u64
+                        while w < got {
+                            let step = std.sys.Fs.write_at(fd, w, slice[w..got])?
+                            if step == 0u64 { break }
+                            w += step
+                        }
+                    }
+                    if wres is .Err(std.sys.IoError { kind, path }) {
+                        active[slot_idx].failed = true
+                        errors[active[slot_idx].idx] = "Cannot write $path ($kind)"
+                    }
+                } else if pkt.kind == FXP_STATUS {
+                    let st = decode_status(pkt.payload.view_of())?
+                    if fstat_ids.remove(st.id) is .Some(slot_idx) {
+                        if st.code != FX_OK && !active[slot_idx].failed {
+                            active[slot_idx].failed = true
+                            errors[active[slot_idx].idx] = sftp_status_error(st).message
+                        }
+                    } else if read0_ids.remove(st.id) is .Some(slot_idx) {
+                        if st.code == FX_EOF {
+                            active[slot_idx].eof = true
+                            // Create empty local file for 0-byte remote files.
+                            let wres = try {
+                                let fd = std.sys.Fs.open(active[slot_idx].local_path, .Truncate)?
+                                std.sys.Fs.close_quiet(move fd)
+                            }
+                            if wres is .Err(std.sys.IoError { kind, path }) {
+                                active[slot_idx].failed = true
+                                errors[active[slot_idx].idx] = "Cannot write $path ($kind)"
+                            }
+                        } else if !active[slot_idx].failed {
+                            active[slot_idx].failed = true
+                            errors[active[slot_idx].idx] = sftp_status_error(st).message
+                        }
+                    } else {
+                        c.broken = true
+                        fail TransferError { message: "Unexpected SFTP status ID in batch get" }
+                    }
+                } else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP packet in batch get" }
+                }
+            }
+
+            // Stream remaining bytes for any files > first chunk.
+            for slot_idx in 0u64..active.len() {
+                if active[slot_idx].failed || active[slot_idx].eof || active[slot_idx].handle.is_empty() { continue }
+                if active[slot_idx].known_size && active[slot_idx].got_first >= active[slot_idx].size { continue }
+                let fd_res = try std.sys.Fs.open(active[slot_idx].local_path, .ReadWrite)
+                match move fd_res {
+                    .Err(std.sys.IoError { kind, path }) => {
+                        active[slot_idx].failed = true
+                        errors[active[slot_idx].idx] = "Cannot open $path ($kind)"
+                    },
+                    .Ok(fd) => {
+                        let rem = if active[slot_idx].known_size { active[slot_idx].size - active[slot_idx].got_first } else { 0u64 }
+                        let rres: Result<(), TransferError> = try {
+                            if active[slot_idx].known_size {
+                                try {
+                                    let _ = sftp_read_handle_into_fd_at(mut c, active[slot_idx].handle.view_of(), fd, active[slot_idx].got_first, rem, true)?
+                                } catch {
+                                    TransferError { message } => fail TransferError { message },
+                                    std.sys.IoError { kind, path } => fail TransferError { message: "Local write error ($kind: $path)" },
+                                }
+                            }
+                        }
+                        std.sys.Fs.close_quiet(move fd)
+                        if rres is .Err(TransferError { message }) {
+                            active[slot_idx].failed = true
+                            errors[active[slot_idx].idx] = message
+                        }
+                    },
+                }
+            }
+
+            // Wave 3 (1 RTT): FXP_CLOSE all handles in one flush.
+            let close_ids: Map<u32, u64> = Map.new()
+            tx.clear()
+            for slot_idx in 0u64..active.len() {
+                if !active[slot_idx].handle.is_empty() {
+                    let id = sftp_next_id(mut c)
+                    encode_close(mut tx, id, active[slot_idx].handle.view_of())?
+                    close_ids.insert(id, slot_idx)
+                }
+            }
+            if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+            while !close_ids.is_empty() {
+                let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+                if pkt.kind != FXP_STATUS { c.broken = true; fail TransferError { message: "Expected SFTP status in batch get close" } }
+                let st = decode_status(pkt.payload.view_of())?
+                let .Some(slot_idx) = close_ids.remove(st.id) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP close ID in batch get" }
+                }
+                if st.code != FX_OK && !active[slot_idx].failed {
+                    errors[active[slot_idx].idx] = sftp_status_error(st).message
+                }
+            }
+        }
+        if win_res is .Err(TransferError { message }) {
+            if cursor > 0u64 {
+                let j = cursor
+                while j < n {
+                    errors[j] = message.clone()
+                    j += 1u64
+                }
+                return errors
+            }
+            fail TransferError { message }
+        }
+
+        cursor = win_end
+    }
+    errors
+}

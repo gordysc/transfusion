@@ -1,0 +1,142 @@
+namespace transfusion
+
+// Direct S3 client: signs each request, keeps connections alive and checks the status.
+
+priv const S3_HASH_STREAM_THRESHOLD: u64 = 16777216
+
+@derive(Copy)
+priv struct S3Fallback {}
+
+priv struct S3Client {
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    plain: PlainHttpConn = PlainHttpConn {},
+    https_handle: u64 = 0,
+}
+
+priv fn s3_client_close(move client: S3Client) needs { std.sys.Net, S3Https } {
+    if move client.plain.fd is .Some(f) {
+        std.sys.Net.close_quiet(move f)
+    }
+    if client.https_handle != 0 {
+        if std.os.macos() { S3Https.free(client.https_handle) }
+    }
+}
+
+priv fn s3_check_status(resp: S3Response, allow_206: bool) fails { TransferError, S3Fallback } {
+    let ok = resp.status == 200 || resp.status == 204 || (allow_206 && resp.status == 206)
+    if ok {
+        // S3 CopyObject can return HTTP 200 with an <Error> XML body on server-side failure.
+        if !resp.body.is_empty() && resp.body.contains("<Error>") {
+            let err = parse_s3_error_xml(resp.body)
+            if !err.code.is_empty() {
+                if err.code == "EntityTooLarge" || err.code == "InvalidRequest" { fail S3Fallback {} }
+                if err.code == "InvalidAccessKeyId" || err.code == "AccessDenied" || err.code == "SignatureDoesNotMatch" {
+                    fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
+                }
+                fail TransferError { message: if err.message.is_empty() { err.code } else { "${err.code}: ${err.message}" } }
+            }
+        }
+        return
+    }
+    if resp.status == 301 || resp.status == 307 || resp.status == 308 {
+        fail S3Fallback {}
+    }
+    let err = parse_s3_error_xml(resp.body)
+    if err.code == "PermanentRedirect" || err.code == "AuthorizationHeaderMalformed" || err.code == "EntityTooLarge" {
+        fail S3Fallback {}
+    }
+    if resp.status == 401 || resp.status == 403 ||
+        err.code == "InvalidAccessKeyId" || err.code == "AccessDenied" ||
+        err.code == "SignatureDoesNotMatch" || err.code == "Forbidden" ||
+        err.code == "InvalidToken" || err.code == "ExpiredToken" {
+        fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
+    }
+    if !err.code.is_empty() {
+        fail TransferError { message: if err.message.is_empty() { err.code } else { "${err.code}: ${err.message}" } }
+    }
+    if resp.status == 404 { fail TransferError { message: "S3 object or bucket not found (404)." } }
+    if resp.status == 412 { fail TransferError { message: "PreconditionFailed: The object changed during transfer." } }
+    fail TransferError { message: "S3 operation failed (HTTP ${resp.status})." }
+}
+
+priv fn s3_do_request(
+    mut client: S3Client,
+    method: str,
+    bucket: str,
+    key: str,
+    params: Vec<S3Param>,
+    extra_headers: Vec<S3Header>,
+    upload_path: str,
+    upload_len: u64,
+    req_body: [u8],
+    download_path: str,
+) -> S3Response needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { TransferError, std.sys.IoError, S3Fallback } {
+    let canonical_uri = s3_canonical_uri(client.ep, bucket, key)
+    let canonical_query = sigv4_canonical_query(params)
+    let target = if canonical_query.is_empty() { canonical_uri.clone() } else { "$canonical_uri?$canonical_query" }
+    let amz_date = current_amz_date()
+
+    let payload_hash = if !upload_path.is_empty() {
+        if client.ep.https && upload_len > S3_HASH_STREAM_THRESHOLD { "UNSIGNED-PAYLOAD" }
+        else if upload_len == 0 { S3_EMPTY_SHA256 }
+        else { sha256_file_hex(upload_path)? }
+    } else if req_body.len > 0 {
+        std.enc.hex_32(std.crypto.sha256(req_body))
+    } else {
+        S3_EMPTY_SHA256
+    }
+
+    let sign_headers: Vec<S3Header> = [
+        S3Header { name: "host", value: client.ep.host_header.clone() },
+        S3Header { name: "x-amz-content-sha256", value: payload_hash.clone() },
+        S3Header { name: "x-amz-date", value: amz_date.clone() },
+    ]
+    if !client.cfg.session_token.is_empty() {
+        sign_headers.push(S3Header { name: "x-amz-security-token", value: client.cfg.session_token.clone() })
+    }
+    for h in extra_headers {
+        sign_headers.push(S3Header { name: h.name.clone(), value: h.value.clone() })
+    }
+
+    let sig = sigv4_sign_request(
+        SigV4Input { method: method.clone(), canonical_uri, canonical_query, headers: sign_headers, payload_hash: payload_hash.clone() },
+        SigV4Scope {
+            access_key: client.cfg.access_key.clone(),
+            secret_key: client.cfg.secret_key.clone(),
+            aws_region: client.cfg.aws_region.clone(),
+            service: "s3",
+            amz_date: amz_date.clone(),
+        },
+    )
+
+    let wire_headers: Vec<S3Header> = [
+        S3Header { name: "Host", value: client.ep.host_header.clone() },
+        S3Header { name: "x-amz-date", value: amz_date },
+        S3Header { name: "x-amz-content-sha256", value: payload_hash },
+        S3Header { name: "Authorization", value: sig.authorization },
+    ]
+    if !client.cfg.session_token.is_empty() {
+        wire_headers.push(S3Header { name: "x-amz-security-token", value: client.cfg.session_token.clone() })
+    }
+    for h in extra_headers {
+        wire_headers.push(S3Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    if method == "PUT" || method == "POST" {
+        let len_str = if !upload_path.is_empty() { "$upload_len" } else { "${req_body.len}" }
+        wire_headers.push(S3Header { name: "Content-Length", value: len_str })
+    }
+
+    if client.ep.https {
+        if !std.os.macos() { fail S3Fallback {} }
+        https_exchange(
+            mut client.https_handle, client.ep, client.cfg.ca_bundle,
+            method, target, wire_headers, upload_path, req_body, download_path,
+        )?
+    } else {
+        plain_http_exchange(
+            mut client.plain, client.ep, client.cfg.rustfs,
+            method, target, wire_headers, upload_path, upload_len, req_body, download_path,
+        )?
+    }
+}

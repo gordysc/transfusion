@@ -1,0 +1,371 @@
+namespace transfusion
+
+// AWS config, credentials and environment (AWS CLI v2 compatible), and endpoint routing.
+
+priv struct S3DirectConfig {
+    access_key: str,
+    secret_key: str,
+    session_token: str = "",
+    aws_region: str,
+    endpoint_url: str = "",
+    addressing_style: str = "",
+    ca_bundle: str = "",
+    rustfs: bool = false,
+    expires_at_ns: i64 = 0,
+}
+
+priv struct S3ProfileEntry {
+    found: bool = false,
+    access_key: str = "",
+    secret_key: str = "",
+    session_token: str = "",
+    session_expiration: str = "",
+    aws_region: str = "",
+    endpoint_url: str = "",
+    addressing_style: str = "",
+    ca_bundle: str = "",
+    dynamic_auth: bool = false,
+}
+
+priv fn is_dynamic_auth_key(key: str) -> bool {
+    key == "role_arn" || key == "source_profile" || key == "credential_process" ||
+        key == "sso_start_url" || key == "sso_session" || key == "sso_account_id" ||
+        key == "sso_role_name" || key == "web_identity_token_file" ||
+        key == "credential_source" || key == "services"
+}
+
+priv fn parse_aws_ini_profile(content: str, profile: str, is_config: bool) -> S3ProfileEntry {
+    let entry = S3ProfileEntry {}
+    let want_a = if is_config && profile != "default" { "[profile $profile]" } else { "[$profile]" }
+    let want_b = "[$profile]"
+    let in_section = false
+    let in_s3_sub = false
+    for raw in content.lines() {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") { continue }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            let header = trimmed
+            // Normalize multiple spaces inside "[profile   name]"
+            if is_config && header.starts_with("[profile ") {
+                let inner = header[8..header.len() - 1].trim()
+                in_section = inner == profile
+            } else {
+                in_section = header == want_a || (!is_config && header == want_b) || (is_config && profile == "default" && header == "[default]")
+            }
+            if in_section { entry.found = true }
+            in_s3_sub = false
+            continue
+        }
+        if !in_section { continue }
+        let indented = raw.starts_with(" ") || raw.starts_with("\t")
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq == trimmed.len() { continue }
+        let key = std.text.ascii_lower_str(trimmed[0..eq].trim())
+        let val = trimmed[eq + 1..trimmed.len()].trim()
+        if indented && in_s3_sub {
+            if key == "addressing_style" { entry.addressing_style = std.text.ascii_lower_str(val) }
+            else if key == "use_accelerate_endpoint" && std.text.ascii_lower_str(val) == "true" { entry.dynamic_auth = true }
+            continue
+        }
+        in_s3_sub = false
+        if key == "s3" && val.is_empty() {
+            in_s3_sub = true
+            continue
+        }
+        if is_dynamic_auth_key(key) {
+            entry.dynamic_auth = true
+            continue
+        }
+        if key == "aws_access_key_id" { entry.access_key = val }
+        else if key == "aws_secret_access_key" { entry.secret_key = val }
+        else if key == "aws_session_token" { entry.session_token = val }
+        else if key == "aws_session_expiration" || key == "x_security_token_expires" { entry.session_expiration = val }
+        else if key == "region" { entry.aws_region = val }
+        else if key == "endpoint_url" { entry.endpoint_url = val }
+        else if key == "ca_bundle" { entry.ca_bundle = val }
+    }
+    entry
+}
+
+priv struct S3Env {
+    force_cli: str = "",
+    no_daemon: str = "",
+    idle_secs: str = "",
+    docker_binary: str = "",
+    profile: str = "",
+    default_profile: str = "",
+    config_file: str = "",
+    credentials_file: str = "",
+    access_key: str = "",
+    secret_key: str = "",
+    session_token: str = "",
+    session_expiration: str = "",
+    endpoint_url_s3: str = "",
+    endpoint_url: str = "",
+    aws_region: str = "",
+    default_region: str = "",
+    ca_file: str = "",
+    aws_ca_bundle: str = "",
+    ssl_cert_file: str = "",
+    http_proxy: str = "",
+}
+
+priv fn env_nonempty(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { v } else { "" }
+}
+
+priv fn s3_env_snapshot() -> S3Env needs { std.sys.Env } {
+    let proxy = env_nonempty("HTTP_PROXY")
+    if proxy.is_empty() { proxy = env_nonempty("http_proxy") }
+    S3Env {
+        force_cli: env_nonempty("TRANSFUSION_S3_CLI"),
+        no_daemon: env_nonempty("TF_S3_NO_DAEMON"),
+        idle_secs: env_nonempty("TF_S3_IDLE_SECONDS"),
+        docker_binary: env_nonempty("TRANSFUSION_DOCKER_BINARY"),
+        profile: env_nonempty("AWS_PROFILE"),
+        default_profile: env_nonempty("AWS_DEFAULT_PROFILE"),
+        config_file: env_nonempty("AWS_CONFIG_FILE"),
+        credentials_file: env_nonempty("AWS_SHARED_CREDENTIALS_FILE"),
+        access_key: env_nonempty("AWS_ACCESS_KEY_ID"),
+        secret_key: env_nonempty("AWS_SECRET_ACCESS_KEY"),
+        session_token: env_nonempty("AWS_SESSION_TOKEN"),
+        session_expiration: env_nonempty("AWS_CREDENTIAL_EXPIRATION"),
+        endpoint_url_s3: env_nonempty("AWS_ENDPOINT_URL_S3"),
+        endpoint_url: env_nonempty("AWS_ENDPOINT_URL"),
+        aws_region: env_nonempty("AWS_REGION"),
+        default_region: env_nonempty("AWS_DEFAULT_REGION"),
+        ca_file: env_nonempty("TRANSFUSION_CA_FILE"),
+        aws_ca_bundle: env_nonempty("AWS_CA_BUNDLE"),
+        ssl_cert_file: env_nonempty("SSL_CERT_FILE"),
+        http_proxy: proxy,
+    }
+}
+
+priv fn parse_s3_expiration_ns(raw: str) -> i64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0 }
+    if (try std.time.parse_rfc3339(trimmed)) is .Ok(ts) {
+        return ts.ns
+    }
+    0
+}
+
+priv fn s3_creds_expired(expires_at_ns: i64) -> bool needs { std.sys.Clock } {
+    if expires_at_ns <= 0 { return false }
+    let now_ns = std.sys.Clock.wall().ns
+    now_ns + 30_000_000_000 >= expires_at_ns
+}
+
+priv fn read_file_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path == "/dev/null" { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn resolve_s3_direct(opts: S3Options) -> Option<S3DirectConfig> needs { std.sys.Fs, std.sys.Clock } fails { Invalid } {
+    let env = opts.env
+    let force_cli = std.text.ascii_lower_str(env.force_cli)
+    if force_cli == "1" || force_cli == "true" { return .None }
+
+    let endpoint = opts.endpoint_url.clone()
+    if opts.rustfs {
+        if !endpoint.starts_with("http://127.0.0.1:") {
+            fail Invalid { message: "Run make rustfs/up in the project first." }
+        }
+        return .Some(S3DirectConfig {
+            access_key: "transfusion",
+            secret_key: "transfusion-local",
+            aws_region: "us-east-1",
+            endpoint_url: endpoint,
+            addressing_style: "path",
+            rustfs: true,
+        })
+    }
+
+    if !endpoint.is_empty() && ((!endpoint.starts_with("https://") && !local_endpoint(opts)) ||
+        endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#")) {
+        fail Invalid { message: "Use an HTTPS endpoint without credentials, or select Local RustFS." }
+    }
+
+    let explicit_profile = !opts.profile.is_empty()
+    let profile = if explicit_profile { opts.profile.clone() }
+        else if !env.profile.is_empty() { env.profile.clone() }
+        else if !env.default_profile.is_empty() { env.default_profile.clone() }
+        else { "default" }
+
+    let cfg_path = env.config_file.clone()
+    if cfg_path.is_empty() && !opts.home.is_empty() { cfg_path = "${opts.home}/.aws/config" }
+    let cred_path = env.credentials_file.clone()
+    if cred_path.is_empty() && !opts.home.is_empty() { cred_path = "${opts.home}/.aws/credentials" }
+
+    let cfg_entry = if read_file_optional(cfg_path) is .Some(cfg_text) { parse_aws_ini_profile(cfg_text, profile, true) } else { S3ProfileEntry {} }
+    let cred_entry = if read_file_optional(cred_path) is .Some(cred_text) { parse_aws_ini_profile(cred_text, profile, false) } else { S3ProfileEntry {} }
+
+    let access_key = ""
+    let secret_key = ""
+    let session_token = ""
+    let session_expiration = ""
+
+    if !explicit_profile && !env.access_key.is_empty() && !env.secret_key.is_empty() {
+        access_key = env.access_key.clone()
+        secret_key = env.secret_key.clone()
+        session_token = env.session_token.clone()
+        session_expiration = env.session_expiration.clone()
+    } else {
+        if cfg_entry.dynamic_auth || cred_entry.dynamic_auth { return .None }
+        if !cred_entry.access_key.is_empty() && !cred_entry.secret_key.is_empty() {
+            access_key = cred_entry.access_key.clone()
+            secret_key = cred_entry.secret_key.clone()
+            session_token = cred_entry.session_token.clone()
+            session_expiration = cred_entry.session_expiration.clone()
+        } else if !cfg_entry.access_key.is_empty() && !cfg_entry.secret_key.is_empty() {
+            access_key = cfg_entry.access_key.clone()
+            secret_key = cfg_entry.secret_key.clone()
+            session_token = cfg_entry.session_token.clone()
+            session_expiration = cfg_entry.session_expiration.clone()
+        } else {
+            // No static credentials found: fall back to aws CLI (IMDS, ECS, SSO, or exact error message).
+            return .None
+        }
+    }
+
+    let expires_at_ns = parse_s3_expiration_ns(session_expiration)
+    if s3_creds_expired(expires_at_ns) {
+        return .None
+    }
+
+    if endpoint.is_empty() {
+        if !env.endpoint_url_s3.is_empty() { endpoint = env.endpoint_url_s3.clone() }
+        else if !env.endpoint_url.is_empty() { endpoint = env.endpoint_url.clone() }
+        else if !cfg_entry.endpoint_url.is_empty() { endpoint = cfg_entry.endpoint_url.clone() }
+    }
+
+    let aws_region = opts.aws_region.clone()
+    if aws_region.is_empty() && !explicit_profile {
+        if !env.aws_region.is_empty() { aws_region = env.aws_region.clone() }
+        else if !env.default_region.is_empty() { aws_region = env.default_region.clone() }
+    }
+    if aws_region.is_empty() && !cfg_entry.aws_region.is_empty() { aws_region = cfg_entry.aws_region.clone() }
+    if aws_region.is_empty() && !cred_entry.aws_region.is_empty() { aws_region = cred_entry.aws_region.clone() }
+    if aws_region.is_empty() {
+        if !env.aws_region.is_empty() { aws_region = env.aws_region.clone() }
+        else if !env.default_region.is_empty() { aws_region = env.default_region.clone() }
+    }
+    if aws_region.is_empty() {
+        if !endpoint.is_empty() { aws_region = "us-east-1" } else { return .None }
+    }
+
+    let ca_bundle = env.ca_file.clone()
+    if ca_bundle.is_empty() { ca_bundle = env.aws_ca_bundle.clone() }
+    if ca_bundle.is_empty() { ca_bundle = env.ssl_cert_file.clone() }
+    if ca_bundle.is_empty() { ca_bundle = cfg_entry.ca_bundle.clone() }
+
+    let is_https = endpoint.is_empty() || endpoint.starts_with("https://")
+    if is_https {
+        if !std.os.macos() { return .None }
+    } else if endpoint.starts_with("http://") {
+        if !env.http_proxy.is_empty() { return .None }
+    } else {
+        return .None
+    }
+
+    .Some(S3DirectConfig {
+        access_key,
+        secret_key,
+        session_token,
+        aws_region,
+        endpoint_url: endpoint,
+        addressing_style: cfg_entry.addressing_style.clone(),
+        ca_bundle,
+        rustfs: false,
+        expires_at_ns,
+    })
+}
+
+// --- Endpoint routing (path style, virtual-hosted style and all presets) ---
+
+priv struct S3Endpoint {
+    https: bool,
+    host: str,
+    port: u16,
+    host_header: str,
+    base_path: str,
+    path_style: bool,
+}
+
+priv fn resolve_s3_endpoint(cfg: S3DirectConfig, bucket: str) -> S3Endpoint fails { S3Fallback } {
+    if cfg.endpoint_url.is_empty() {
+        let use_path = if cfg.addressing_style == "path" { true }
+            else if cfg.addressing_style == "virtual" { false }
+            else { bucket.contains(".") }
+        let host = if use_path { "s3.${cfg.aws_region}.amazonaws.com" } else { "$bucket.s3.${cfg.aws_region}.amazonaws.com" }
+        return S3Endpoint {
+            https: true,
+            host: host.clone(),
+            port: 443u16,
+            host_header: host,
+            base_path: "",
+            path_style: use_path,
+        }
+    }
+    let https = cfg.endpoint_url.starts_with("https://")
+    let prefix_len: u64 = if https { 8 } else if cfg.endpoint_url.starts_with("http://") { 7 } else { fail S3Fallback {} }
+    let rest = cfg.endpoint_url[prefix_len..cfg.endpoint_url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let base_path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+    while base_path.ends_with("/") { base_path = base_path[0..base_path.len() - 1].clone() }
+    if authority.is_empty() { fail S3Fallback {} }
+
+    let host = authority.clone()
+    let port: u16 = if https { 443u16 } else { 80u16 }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? 0
+        if close == 0 { fail S3Fallback {} }
+        host = authority[1..close].clone()
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != 58 { fail S3Fallback {} }
+            let p = std.num.parse_u64(authority[close + 2..authority.len()]) ?? 0
+            if p == 0 || p > 65535 { fail S3Fallback {} }
+            port = p.to_u16()
+        }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        if colon < authority.len() {
+            host = authority[0..colon].clone()
+            let p = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 0
+            if p == 0 || p > 65535 { fail S3Fallback {} }
+            port = p.to_u16()
+        }
+    }
+    if host.is_empty() { fail S3Fallback {} }
+
+    let use_path = if cfg.addressing_style == "virtual" && !bucket.contains(".") && !cfg.rustfs { false } else { true }
+    let final_host = if use_path { host.clone() } else { "$bucket.$host" }
+    let default_port = (https && port == 443u16) || (!https && port == 80u16)
+    let host_header = if default_port {
+        if final_host.contains(":") { "[$final_host]" } else { final_host.clone() }
+    } else {
+        if final_host.contains(":") { "[$final_host]:$port" } else { "$final_host:$port" }
+    }
+    S3Endpoint { https, host: final_host, port, host_header, base_path, path_style: use_path }
+}
+
+priv fn s3_canonical_uri(ep: S3Endpoint, bucket: str, key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ep.base_path.len() + bucket.len() + key.len() + 16)
+    if !ep.base_path.is_empty() { out.push_str(ep.base_path) }
+    if ep.path_style {
+        out.push_byte(47u8)
+        out.push_str(sigv4_uri_encode(bucket, true))
+        if !key.is_empty() {
+            out.push_byte(47u8)
+            out.push_str(sigv4_uri_encode(key, false))
+        }
+    } else {
+        out.push_byte(47u8)
+        if !key.is_empty() { out.push_str(sigv4_uri_encode(key, false)) }
+    }
+    out.to_str() ?? "/"
+}

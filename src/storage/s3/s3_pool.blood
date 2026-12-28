@@ -1,0 +1,293 @@
+namespace transfusion
+
+// Worker pool for recursive transfers and batches.
+
+priv const S3_PARALLEL_WORKERS: u64 = 16
+
+priv fn s3_batch_worker_count(job_count: u64) -> u64 needs { std.tasks.Tasks } {
+    let cap = std.num.clamp(std.tasks.Tasks.width(), 8u64, S3_PARALLEL_WORKERS)
+    if job_count < cap { job_count } else { cap }
+}
+
+priv struct S3TransferJob {
+    local: str,
+    key: str,
+    is_marker: bool = false,
+}
+
+priv fn collect_upload_jobs(
+    local: str,
+    key_prefix: str,
+    mut jobs: Vec<S3TransferJob>,
+) needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let empty = true
+    for entry in std.sys.Fs.list(local)? {
+        if entry.kind != .File && entry.kind != .Dir { continue }
+        check_key(entry.name)?
+        empty = false
+        let child = child_path(local, entry.name)
+        if entry.kind == .Dir {
+            collect_upload_jobs(child, "$key_prefix${entry.name}/", mut jobs)?
+        } else {
+            jobs.push(S3TransferJob { local: child, key: "$key_prefix${entry.name}", is_marker: false })
+        }
+    }
+    if empty && !key_prefix.is_empty() {
+        jobs.push(S3TransferJob { local: "", key: key_prefix.clone(), is_marker: true })
+    }
+}
+
+priv fn s3_pool_checkout(pool: std.sync.Channel<S3Client>, cfg: S3DirectConfig, ep: S3Endpoint) -> S3Client {
+    match pool.try_recv() {
+        .Ok(client) => move client,
+        .Err(_) => S3Client { cfg: cfg.clone(), ep: ep.clone() },
+    }
+}
+
+priv fn s3_pool_checkin(pool: std.sync.Channel<S3Client>, move client: S3Client) needs { std.sys.Net, S3Https } {
+    match pool.try_send(move client) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => s3_client_close(move item),
+        .Err(std.sync.SendError.Closed { item }) => s3_client_close(move item),
+    }
+}
+
+priv fn s3_run_pooled_jobs(
+    pool: std.sync.Channel<S3Client>,
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    bucket: str,
+    upload: bool,
+    move jobs: Vec<S3TransferJob>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { TransferError, S3Fallback } {
+    if jobs.is_empty() { return }
+    let workers = s3_batch_worker_count(jobs.len())
+    if workers <= 1 {
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
+        let job = jobs[0]
+        try {
+            if upload {
+                if job.is_marker { s3_direct_put_marker(mut client, bucket, job.key)? }
+                else { s3_direct_put_file(mut client, bucket, job.key, job.local)? }
+            } else {
+                s3_direct_get_file(mut client, bucket, job.key, job.local)?
+            }
+        } catch {
+            Invalid { message } => fail TransferError { message },
+            TransferError { message } => fail TransferError { message },
+            std.sys.IoError { kind, path } => fail TransferError { message: "I/O error $kind ($path)" },
+            S3Fallback {} => fail S3Fallback {},
+        }
+        return
+    }
+    let job_ch = std.sync.Channel.unbounded<S3TransferJob>()
+    let err_ch = std.sync.Channel.new<str>(workers)
+    defer job_ch.release()
+    defer err_ch.release()
+    for job in move jobs {
+        let _ = job_ch.try_send(move job)
+    }
+    job_ch.close()
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0
+        while w < workers {
+            handles.push(fork {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                loop {
+                    let job = job_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    let failed_msg = ""
+                    try {
+                        if upload {
+                            if job.is_marker { s3_direct_put_marker(mut client, bucket, job.key)? }
+                            else { s3_direct_put_file(mut client, bucket, job.key, job.local)? }
+                        } else {
+                            s3_direct_get_file(mut client, bucket, job.key, job.local)?
+                        }
+                    } catch {
+                        Invalid { message } => { failed_msg = message },
+                        TransferError { message } => { failed_msg = message },
+                        std.sys.IoError { kind, path } => { failed_msg = "I/O error $kind ($path)" },
+                        S3Fallback {} => { failed_msg = "__FALLBACK__" },
+                    }
+                    if !failed_msg.is_empty() {
+                        let _ = err_ch.try_send(failed_msg)
+                        job_ch.close()
+                        break
+                    }
+                }
+            })
+            w += 1
+        }
+        for h in move handles { h.join_ok() }
+    }
+    if err_ch.try_recv() is .Ok(err_msg) {
+        if err_msg == "__FALLBACK__" { fail S3Fallback {} }
+        fail TransferError { message: err_msg }
+    }
+}
+
+priv struct S3IndexedBatchJob {
+    index: u64,
+    op: S3DaemonOp,
+}
+
+priv struct S3IndexedBatchOut {
+    index: u64,
+    res: S3BatchItemResult,
+    fallback: bool = false,
+}
+
+priv fn s3_run_pooled_batch_ops(
+    pool: std.sync.Channel<S3Client>,
+    cfg: S3DirectConfig,
+    ep: S3Endpoint,
+    bucket: str,
+    ops: Vec<S3DaemonOp>,
+) -> Vec<S3BatchItemResult> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https, std.tasks.Tasks } fails { Invalid, S3Fallback } {
+    let n = ops.len()
+    if n == 0u64 { return [] }
+    // Pre-validate all keys/locals before running workers.
+    let clean_ops: Vec<S3DaemonOp> = Vec.with_capacity(n)
+    for op in ops {
+        let key = s3_daemon_resolve_key(bucket, op.key, op.remote)?
+        if key.is_empty() || key.ends_with("/") {
+            fail Invalid { message: "Include a file name in the S3 key." }
+        }
+        if op.op == "put" || op.op == "get" {
+            let local = local_operand(op.local)?
+            clean_ops.push(S3DaemonOp { op: op.op.clone(), key, local })
+        } else if op.op == "version-of" {
+            clean_ops.push(S3DaemonOp { op: "version-of", key })
+        } else {
+            fail Invalid { message: "Unsupported S3 batch operation: ${op.op}" }
+        }
+    }
+
+    let results: Vec<S3BatchItemResult> = Vec.filled(n, S3BatchItemResult {})
+    let workers = s3_batch_worker_count(n)
+    if workers <= 1u64 {
+        let client = s3_pool_checkout(pool, cfg, ep)
+        defer s3_pool_checkin(pool, move client)
+        let item = clean_ops[0u64]
+        results[0u64] = s3_exec_single_batch_item(mut client, bucket, item)?
+        return results
+    }
+
+    let job_ch = std.sync.Channel.unbounded<S3IndexedBatchJob>()
+    let out_ch = std.sync.Channel.unbounded<S3IndexedBatchOut>()
+    defer job_ch.release()
+    defer out_ch.release()
+    for i in 0u64..n {
+        let _ = job_ch.try_send(S3IndexedBatchJob { index: i, op: clean_ops[i].clone() })
+    }
+    job_ch.close()
+
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let w: u64 = 0u64
+        while w < workers {
+            handles.push(fork {
+                let client = s3_pool_checkout(pool, cfg, ep)
+                defer s3_pool_checkin(pool, move client)
+                loop {
+                    let job = job_ch.recv() catch { std.sync.ChannelClosed {} => break }
+                    let fb = false
+                    let res = try {
+                        s3_exec_single_batch_item(mut client, bucket, job.op)?
+                    } catch {
+                        S3Fallback {} => { fb = true; S3BatchItemResult {} },
+                    }
+                    let _ = out_ch.try_send(S3IndexedBatchOut { index: job.index, res, fallback: fb })
+                    if fb {
+                        job_ch.close()
+                        break
+                    }
+                }
+            })
+            w += 1u64
+        }
+        for h in move handles { h.join_ok() }
+    }
+    out_ch.close()
+    let had_fallback = false
+    loop {
+        let item = out_ch.recv() catch { std.sync.ChannelClosed {} => break }
+        if item.fallback {
+            had_fallback = true
+        } else if item.index < n {
+            results[item.index] = item.res
+        }
+    }
+    if had_fallback { fail S3Fallback {} }
+    results
+}
+
+priv fn s3_exec_single_batch_item(
+    mut client: S3Client,
+    bucket: str,
+    op: S3DaemonOp,
+) -> S3BatchItemResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, S3Https } fails { S3Fallback } {
+    if op.op == "version-of" {
+        return s3_direct_version_result(mut client, ObjectPath { bucket: bucket.clone(), key: op.key.clone() })?
+    }
+    try {
+        if op.op == "put" {
+            s3_direct_put_file_result(mut client, bucket, op.key, op.local)?
+        } else {
+            s3_direct_get_file_result(mut client, bucket, op.key, op.local)?
+        }
+    } catch {
+        S3Fallback {} => fail S3Fallback {},
+        Invalid { message } => S3BatchItemResult { ok: false, error: message },
+        TransferError { message } => S3BatchItemResult { ok: false, error: message },
+        std.sys.IoError { kind, path } => S3BatchItemResult { ok: false, error: "I/O error $kind ($path)" },
+    }
+}
+
+priv fn s3_batch_steps_to_ops(bucket: str, steps: Vec<BatchStep>) -> Vec<S3DaemonOp> fails { Invalid } {
+    let ops: Vec<S3DaemonOp> = Vec.with_capacity(steps.len())
+    for step in steps {
+        if !step.remote.starts_with("s3://") { fail Invalid { message: "Expected an S3 path." } }
+        let target = object_path(step.remote[5..step.remote.len()])?
+        if target.bucket != bucket { fail Invalid { message: "All batched S3 operations must target the same bucket." } }
+        if target.key.is_empty() || target.key.ends_with("/") { fail Invalid { message: "Choose an S3 file." } }
+        match step.op {
+            .Upload { local, recursive } => {
+                if recursive { fail Invalid { message: "Batched S3 uploads do not support recursive folders." } }
+                ops.push(S3DaemonOp { op: "put", key: target.key, local: local.clone() })
+            },
+            .Download { local, recursive } => {
+                if recursive { fail Invalid { message: "Batched S3 downloads do not support recursive folders." } }
+                ops.push(S3DaemonOp { op: "get", key: target.key, local: local.clone() })
+            },
+            .Version => ops.push(S3DaemonOp { op: "version-of", key: target.key }),
+            .Delete => ops.push(S3DaemonOp { op: "remove-file", key: target.key }),
+            .Permissions { .. } => fail Invalid { message: "S3 does not support POSIX permissions." },
+        }
+    }
+    ops
+}
+
+priv fn s3_batch_results_to_response(results: Vec<S3BatchItemResult>, stop_on_error: bool) -> Response {
+    let completed: u64 = 0u64
+    let failures: Vec<StepError> = []
+    let saw_error = false
+    for i in 0u64..results.len() {
+        if results[i].ok {
+            if !stop_on_error || !saw_error {
+                completed += 1u64
+            }
+        } else {
+            saw_error = true
+            failures.push(StepError {
+                index: i,
+                message: if results[i].error.is_empty() { "S3 operation failed." } else { results[i].error.clone() },
+            })
+            if stop_on_error { break }
+        }
+    }
+    Response { completed, failures }
+}

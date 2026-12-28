@@ -60,7 +60,8 @@ Some tests under `src/storage/` also drive the GUI model.
 
 The GUI in `src/app/window.blood` renders the panes and controls. The model in
 `src/app/desktop.blood` sends requests to a background worker and applies replies
-on the UI thread. The CLI in `src/cli/main.blood` builds the same requests.
+on the UI thread. The CLI builds the same requests: `src/cli/args.blood` parses the
+command line and `src/cli/main.blood` runs the result.
 In `src/storage/storage.blood`, the dispatcher selects a Blood `Storage` layer by scheme
 and passes it the address without the scheme and the operation. A `Request` also has
 a `Command` for actions such as cloud sign-in that are not file operations. The layer
