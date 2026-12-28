@@ -59,8 +59,19 @@ final class PaneModel: ObservableObject, Identifiable {
     var initialized = false
     var token = UUID()
     var selected: [Item] { entries.filter { selection.contains($0.id) } }
-    init(_ p: Place) { place = p; address = p.address }
+    let remoteOnly: Bool
+    var disconnected: Bool { remoteOnly && place.local }
+    init(remoteOnly: Bool = false) {
+        self.remoteOnly = remoteOnly
+        let home = Place(path: fm.homeDirectoryForCurrentUser.path)
+        place = home
+        address = remoteOnly ? "" : home.address
+    }
     func load(_ p: Place, back: Bool = false) {
+        guard !remoteOnly || !p.local else {
+            error = "Enter a remote URL. Choose Mac folders in the left pane."
+            return
+        }
         let current = UUID()
         initialized = true; token = current; loading = true; error = ""
         DispatchQueue.global().async {
@@ -71,7 +82,7 @@ final class PaneModel: ObservableObject, Identifiable {
                 switch result {
                 case let .success(list):
                     if back { _ = self.history.popLast() }
-                    else if p != self.place { self.history.append(self.place) }
+                    else if !self.disconnected && p != self.place { self.history.append(self.place) }
                     if self.place == p { self.selection.formIntersection(list.map(\.id)) }
                     else { self.selection = []; self.query = "" }
                     self.place = p; self.address = p.address; self.entries = list
@@ -82,7 +93,17 @@ final class PaneModel: ObservableObject, Identifiable {
     }
 
     func home() {
-        load(Place(path: fm.homeDirectoryForCurrentUser.path))
+        let home = Place(path: fm.homeDirectoryForCurrentUser.path)
+        if !remoteOnly { load(home); return }
+        token = UUID()
+        loading = false
+        history = []
+        entries = []
+        selection = []
+        query = ""
+        error = ""
+        address = ""
+        place = home
     }
 
     func go() {
@@ -117,8 +138,8 @@ final class PaneModel: ObservableObject, Identifiable {
 
 struct Pair: Identifiable {
     let id = UUID()
-    let left = PaneModel(Place(path: fm.homeDirectoryForCurrentUser.path))
-    let right = PaneModel(Place(path: fm.homeDirectoryForCurrentUser.path))
+    let left = PaneModel()
+    let right = PaneModel(remoteOnly: true)
 }
 
 struct Edit: Codable, Identifiable {
@@ -215,6 +236,7 @@ final class Desk: ObservableObject {
     }
 
     func drop(_ urls: [URL], to dest: Place) {
+        guard !dest.local else { return }
         perform("Checking Finder items…", {
             var p = Plan(title: "Import from Finder")
             let existing = try dest.list()

@@ -1,6 +1,18 @@
 import Foundation
 
 func smokeTest() throws {
+    let tab = Pair()
+    precondition(tab.left.place.local && !tab.left.disconnected)
+    precondition(tab.right.disconnected && tab.right.address.isEmpty)
+    tab.right.address = tab.left.address
+    tab.right.go()
+    precondition(tab.right.disconnected && !tab.right.loading && !tab.right.error.isEmpty)
+    tab.right.place = try Place.parse("sftp://example.org/")
+    precondition(!tab.right.disconnected)
+    tab.right.history.append(tab.right.place)
+    tab.right.home()
+    precondition(tab.right.disconnected && tab.right.history.isEmpty && tab.right.error.isEmpty)
+
     let json = #"{"host":"files/start","username":"","identity":"","known_hosts":"","password_mode":false,"s3":true,"profile":"team","provider":"swift","project":"work","aws_region":"DFW"}"#
     let saved = try JSONDecoder().decode(Saved.self, from: Data(json.utf8)).place()
     precondition(saved.address == "swift://files/start" && saved.virtualFolders)

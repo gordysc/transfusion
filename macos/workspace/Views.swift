@@ -56,11 +56,15 @@ struct PaneView: View {
     var connection: some View {
         Menu {
             Button("New connection…") { connecting = true }
-            Button("Mac home") { pane.home() }
-            Button("Choose Mac folder…") {
-                let picker = NSOpenPanel()
-                picker.canChooseDirectories = true; picker.canChooseFiles = false
-                if picker.runModal() == .OK, let path = picker.url?.path { pane.load(Place(path: path)) }
+            if pane.remoteOnly {
+                Button("Disconnect") { pane.home() }
+            } else {
+                Button("Mac home") { pane.home() }
+                Button("Choose Mac folder…") {
+                    let picker = NSOpenPanel()
+                    picker.canChooseDirectories = true; picker.canChooseFiles = false
+                    if picker.runModal() == .OK, let path = picker.url?.path { pane.load(Place(path: path)) }
+                }
             }
             Button("Local Docker SFTP") { pane.dev() }
             Button("Local RustFS") { pane.load(Place(root: "s3://transfusion", flags: ["--rustfs"])) }
@@ -140,7 +144,7 @@ struct PaneView: View {
         VStack(alignment: .leading, spacing: 10) {
             controls
             HStack {
-                TextField("Local path or remote URL", text: $pane.address).onSubmit { pane.go() }
+                TextField(pane.remoteOnly ? "Remote URL" : "Local path or remote URL", text: $pane.address).onSubmit { pane.go() }
                 Button("Go") { pane.go() }.hand()
             }
             TextField("Filter this folder", text: $pane.query)
@@ -167,9 +171,9 @@ struct PaneView: View {
                     else if pane.entries.isEmpty { Text("Empty folder").foregroundStyle(.secondary) }
                 }
                 .dropDestination(for: URL.self) { urls, _ in
-                    guard !urls.isEmpty, !queue.paused else { return false }
+                    guard !pane.place.local, !urls.isEmpty, !queue.paused else { return false }
                     desk.drop(urls, to: pane.place); return true
-                } isTargeted: { targeted = $0 }
+                } isTargeted: { targeted = !pane.place.local && $0 }
             HStack {
                 Text(pane.selection
                     .isEmpty ? "\(pane.entries.count) items" : "\(pane.selection.count) selected")
@@ -188,7 +192,7 @@ struct PaneView: View {
             }
             .onChange(of: pane.showHidden) { pane.selection.removeAll() }
             .sheet(isPresented: $permissions) { PermissionSheet(pane: pane) }
-            .sheet(isPresented: $connecting) { ConnectionSheet(desk: desk, pane: pane) }
+            .sheet(isPresented: $connecting) { ConnectionForm(desk: desk, pane: pane) { connecting = false } }
             .alert(naming, isPresented: Binding(get: { !naming.isEmpty }, set: { if !$0 { naming = "" } })) {
                 TextField("New name", text: $name)
                 if naming == "New folder" {
@@ -296,7 +300,25 @@ struct Preview: View {
 struct TabTitle: View {
     @ObservedObject var left: PaneModel
     @ObservedObject var right: PaneModel
-    var body: some View { Text(left.place.title + " ⇄ " + right.place.title).lineLimit(1) }
+    var body: some View { Text(right.disconnected ? "New connection" : left.place.title + " ⇄ " + right.place.title).lineLimit(1) }
+}
+
+struct TabContent: View {
+    let left: PaneModel
+    @ObservedObject var right: PaneModel
+    @ObservedObject var desk: Desk
+    let queue: QueueModel
+
+    var body: some View {
+        if right.disconnected {
+            ConnectionStart(desk: desk, pane: right)
+        } else {
+            HStack(spacing: 1) {
+                PaneView(pane: left, other: right, desk: desk, queue: queue, left: true)
+                PaneView(pane: right, other: left, desk: desk, queue: queue, left: false)
+            }.background(Color.gray.opacity(0.3))
+        }
+    }
 }
 
 struct Workspace: View {
@@ -323,10 +345,7 @@ struct Workspace: View {
                 Button { let old = desk.active; desk.active = max(0, old - 1); desk.tabs.remove(at: old)
                 } label: { Image(systemName: "xmark") }.disabled(desk.tabs.count == 1).hand()
             }.padding(12)
-            HStack(spacing: 1) {
-                PaneView(pane: pair.left, other: pair.right, desk: desk, queue: queue, left: true)
-                PaneView(pane: pair.right, other: pair.left, desk: desk, queue: queue, left: false)
-            }.id(pair.id).background(Color.gray.opacity(0.3))
+            TabContent(left: pair.left, right: pair.right, desk: desk, queue: queue).id(pair.id)
             if !desk.busy.isEmpty { HStack { ProgressView().controlSize(.small); Text(desk.busy) }.padding(8) }
             if !desk.error.isEmpty { Text(desk.error).foregroundStyle(red).textSelection(.enabled).padding(8) }
             if !desk.edits.isEmpty {
