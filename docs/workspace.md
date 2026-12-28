@@ -1,16 +1,20 @@
 # Transfusion on macOS
 
-Open Transfusion on macOS 14 or later. Both panes start in your home folder.
-Click **Connect…** in either pane to select a provider and enter the location.
-Choose **Save server** to keep the settings in that pane’s location menu for
-use in any tab. Select a saved server there to connect, or use **Remove saved
-server** to forget it. Passwords are requested separately.
+On macOS 14 or later, each new tab opens with **New connection**. Choose a
+provider and click **Connect**, enter a remote URL, or select a saved server.
+Choose **Save server** to reuse settings across tabs. Passwords are requested
+separately.
+
+Once connected, your home folder appears on the left and the remote location
+on the right. Use **Connect…** on the left for transfers between two remote
+locations. Choose **Disconnect** in the right location menu to return to the
+connection screen.
 
 ## Connect and transfer
 
-- Use the location menu to choose a Mac folder, saved connection, Local
+- Use the left location menu to choose a Mac folder. Both menus offer saved connections, Local
   Docker SFTP or Local RustFS. For local servers run `make docker/up` first.
-- Enter an absolute Mac path or remote URL in the address bar and click
+- Enter an absolute Mac path (left only) or remote URL in the address bar and click
   **Go**. Use **Connect…** for SSH keys, known hosts, profiles, browser
   sign-in or password authentication. Never paste passwords into addresses.
 - Select **Actions → New folder** to create a directory. Right-click a row
@@ -22,7 +26,7 @@ server** to forget it. Passwords are requested separately.
   **Upload**, **Download** or **Copy** button. **Actions** includes move, rename, duplicate and delete.
   The preview includes hidden children. Moves copy first, then check the
   destination again before removing the source. Deletion is permanent.
-- Drag files or folders from Finder onto a list to preview a copy. Drag the
+- Drag files or folders from Finder onto a remote list to preview a copy. Drag the
   share icon beside a remote item to Finder to export it. Finder exports
   use their own system progress and do not join the transfer queue.
 

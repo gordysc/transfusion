@@ -11,10 +11,10 @@ private let providers = [
     ("business", "OneDrive for Business"), ("box", "Box")
 ]
 
-struct ConnectionSheet: View {
+struct ConnectionForm: View {
     @ObservedObject var desk: Desk
     let pane: PaneModel
-    @Environment(\.dismiss) var dismiss
+    var close: (() -> Void)? = nil
     @State private var kind = "sftp"
     @State private var host = ""
     @State private var user = ""
@@ -59,7 +59,7 @@ struct ConnectionSheet: View {
                     else if pane.place.root == place.root { pane.home() }
                 }
             }
-            dismiss()
+            close?()
         } catch { self.error = error.localizedDescription }
     }
 
@@ -94,7 +94,7 @@ struct ConnectionSheet: View {
             }
             if !error.isEmpty { Text(error).foregroundStyle(red) }
             HStack {
-                Button("Cancel", role: .cancel) { dismiss() }
+                if let close { Button("Cancel", role: .cancel, action: close) }
                 Spacer()
                 Group {
                     if drive {
@@ -117,5 +117,59 @@ struct ConnectionSheet: View {
                 if picker.runModal() == .OK, let url = picker.url { path.wrappedValue = url.path }
             }
         }
+    }
+}
+
+struct ConnectionStart: View {
+    @ObservedObject var desk: Desk
+    @ObservedObject var pane: PaneModel
+
+    var body: some View {
+        ScrollView {
+            HStack(alignment: .top, spacing: 0) {
+                if !desk.servers.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Saved servers").font(.headline)
+                        ForEach(Array(desk.servers.enumerated()), id: \.offset) { index, server in
+                            Button {
+                                do { try pane.load(server.place()) }
+                                catch { pane.error = error.localizedDescription }
+                            } label: {
+                                Label(server.label, systemImage: "server.rack")
+                                    .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                            }.hand().contextMenu {
+                                Button("Remove saved server", role: .destructive) {
+                                    var next = desk.servers
+                                    next.remove(at: index)
+                                    do { try desk.save(next) }
+                                    catch { pane.error = error.localizedDescription }
+                                }
+                            }
+                        }
+                    }.padding(24).frame(width: 300)
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    ConnectionForm(desk: desk, pane: pane)
+                    HStack {
+                        TextField("Remote URL", text: $pane.address).onSubmit { pane.go() }
+                        Button("Go") { pane.go() }.disabled(pane.address.isEmpty)
+                        Menu {
+                            Button("Local Docker SFTP") { pane.dev() }
+                            Button("Local RustFS") { pane.load(Place(root: "s3://transfusion", flags: ["--rustfs"])) }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                            .fixedSize().help("Development servers")
+                    }.padding(.horizontal, 24).padding(.bottom, 16)
+                    if pane.loading {
+                        HStack { ProgressView().controlSize(.small); Text("Connecting…") }
+                            .padding(.horizontal, 24)
+                    } else if !pane.error.isEmpty {
+                        Text(pane.error).foregroundStyle(red).textSelection(.enabled)
+                            .padding(.horizontal, 24)
+                    }
+                }.frame(width: 500)
+            }.disabled(pane.loading || !desk.busy.isEmpty)
+                .padding(.vertical, 48).frame(maxWidth: .infinity)
+        }.background(Color.black)
     }
 }
