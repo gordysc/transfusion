@@ -1,0 +1,70 @@
+namespace transfusion
+
+// Blood's ground, source text and title red. Use the brighter highlight
+// for small interactive text and black lettering on filled controls.
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+priv fn ground() -> ui.Color { rgb(9, 9, 9) }
+priv fn panel() -> ui.Color { rgb(17, 17, 17) }
+priv fn raised() -> ui.Color { rgb(31, 30, 30) }
+priv fn rule() -> ui.Color { rgb(53, 51, 51) }
+priv fn ink() -> ui.Color { rgb(227, 225, 221) }
+priv fn muted() -> ui.Color { rgb(166, 163, 163) }
+priv fn crimson() -> ui.Color { rgb(220, 31, 58) }
+priv fn accent() -> ui.Color { rgb(255, 66, 88) }
+priv fn highlight() -> ui.Color { rgb(255, 113, 129) }
+priv fn tint() -> ui.Color { rgb(54, 17, 24) }
+
+// Draw the condensed TRANSFUSION lettering in points, so both the CLI build
+// and Finder bundle can render it without installing or loading a font.
+priv fn band(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, offset: f32) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + offset, y + h)
+    let e = ui.canvas.Pt.new(x + offset + w, y + h)
+    c.tri_solid(a, b, e, crimson(), 0)
+    c.tri_solid(e, d, a, crimson(), 0)
+}
+
+priv fn wordmark(mut v: ui.View<Event>) {
+    icon(mut v, "drop.fill", 29.0, crimson())
+    v.canvas("transfusion", ui.Size { w: 164.0, h: 26.0 }) { mut c, _ =>
+        // T R A
+        band(mut c, 0.0, 0.0, 13.0, 5.0, 0.0)
+        band(mut c, 4.0, 4.0, 5.0, 22.0, 0.0)
+        band(mut c, 15.0, 0.0, 5.0, 26.0, 0.0)
+        band(mut c, 19.0, 0.0, 7.0, 4.5, 2.0)
+        band(mut c, 23.0, 3.0, 5.0, 10.0, 0.0)
+        band(mut c, 19.0, 11.0, 9.0, 4.5, -2.0)
+        band(mut c, 22.0, 14.0, 5.0, 12.0, 1.5)
+        band(mut c, 33.0, 0.0, 5.0, 26.0, -3.0)
+        band(mut c, 37.0, 0.0, 5.0, 26.0, 3.0)
+        band(mut c, 34.0, 17.0, 7.0, 4.0, 0.0)
+        // N and final N
+        for x in [47.0f32, 150.0] {
+            band(mut c, x, 0.0, 4.5, 26.0, 0.0)
+            band(mut c, x + 9.5, 0.0, 4.5, 26.0, 0.0)
+            band(mut c, x, 0.0, 5.0, 26.0, 9.0)
+        }
+        for x in [63.0f32, 109.0] {
+            band(mut c, x + 2.0, 0.0, 9.0, 4.5, 0.0)
+            band(mut c, x, 2.0, 5.0, 10.0, 0.0)
+            band(mut c, x + 8.0, 2.0, 5.0, 6.0, 0.0)
+            band(mut c, x, 9.0, 5.0, 8.0, 8.0)
+            band(mut c, x + 8.0, 14.0, 5.0, 10.0, 0.0)
+            band(mut c, x, 18.0, 5.0, 6.0, 0.0)
+            band(mut c, x + 2.0, 21.5, 9.0, 4.5, 0.0)
+        }
+        // F U I O
+        band(mut c, 78.0, 0.0, 5.0, 26.0, 0.0)
+        band(mut c, 82.0, 0.0, 8.0, 5.0, 0.0)
+        band(mut c, 82.0, 10.5, 7.0, 4.5, 0.0)
+        band(mut c, 92.0, 0.0, 5.0, 24.0, 0.0)
+        band(mut c, 101.0, 0.0, 5.0, 24.0, 0.0)
+        band(mut c, 94.0, 21.0, 10.0, 5.0, 0.0)
+        band(mut c, 125.0, 0.0, 5.0, 26.0, 0.0)
+        band(mut c, 133.0, 2.0, 5.0, 22.0, 0.0)
+        band(mut c, 142.0, 2.0, 5.0, 22.0, 0.0)
+        band(mut c, 135.0, 0.0, 10.0, 5.0, 0.0)
+        band(mut c, 135.0, 21.0, 10.0, 5.0, 0.0)
+    }
+}

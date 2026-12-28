@@ -9,9 +9,9 @@ test "render window" {
     provide { ui.WindowHost, std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("transfusion-render")?
         defer tmp.close_quiet()
-        let sh = ui.Window.open(1060.0, 690.0, "Test", .Dark, .Headless {})
+        let sh = ui.Window.open(808.0, 620.0, "Test", .Dark, .Headless {})
         defer sh.close()
-        let scene = ui.Scene.open<Event>(4096, 1060.0, 690.0)
+        let scene = ui.Scene.open<Event>(4096, 808.0, 620.0)
         defer scene.close()
         let app = Desktop { local: Pane { path: "/Users/test", items: [
             Entry { name: "Documents", folder: true }, Entry { name: "Downloads", folder: true },
