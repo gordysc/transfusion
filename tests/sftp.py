@@ -275,6 +275,90 @@ echo "mock \$ecret ' test"
             for idx in range(10):
                 assert not (remote / "batch-remote" / f"b_{idx}.bin").exists()
 
+            # 7b. Pipelined BFS entries-tree + level-pipelined -r get (nested dirs, empty dirs, symlink safety)
+            walk_root = remote / "walk-tree"
+            (walk_root / "alpha" / "deep").mkdir(parents=True)
+            (walk_root / "alpha" / "empty-sub").mkdir(parents=True)
+            (walk_root / "beta").mkdir(parents=True)
+            (walk_root / "top.txt").write_bytes(b"top-data")
+            (walk_root / "alpha" / "a1.txt").write_bytes(b"alpha-1")
+            (walk_root / "alpha" / "deep" / "d1.txt").write_bytes(b"deep-1")
+            (walk_root / "beta" / "empty.bin").write_bytes(b"")
+            # Symlink pointing back to parent directory (cycle test: must be reported with link=True and NOT descended!)
+            (walk_root / "alpha" / "loop-link").symlink_to(walk_root)
+
+            tree_out, _ = await run("entries-tree", url + "/walk-tree", extra_env=mux_env)
+            tree_items = json.loads(tree_out)
+            by_name = {item["name"]: item for item in tree_items}
+            assert set(by_name.keys()) == {
+                "alpha",
+                "alpha/deep",
+                "alpha/empty-sub",
+                "beta",
+                "top.txt",
+                "alpha/a1.txt",
+                "alpha/deep/d1.txt",
+                "alpha/loop-link",
+                "beta/empty.bin",
+            }, by_name.keys()
+            assert by_name["alpha"]["folder"] and not by_name["alpha"]["link"]
+            assert by_name["alpha/empty-sub"]["folder"] and not by_name["alpha/empty-sub"]["link"]
+            assert by_name["alpha/loop-link"]["link"] and not by_name["alpha/loop-link"]["folder"]
+            assert by_name["alpha/deep/d1.txt"]["size"] == "6" and by_name["alpha/deep/d1.txt"]["version"].startswith("sftp:6:")
+            assert by_name["beta/empty.bin"]["size"] == "0" and by_name["beta/empty.bin"]["version"].startswith("sftp:0:")
+
+            # Missing path fails cleanly and leaves daemon healthy
+            await run("entries-tree", url + "/walk-tree/does-not-exist", expected=1, extra_env=mux_env)
+
+            # Level-pipelined -r get restores all dirs (including empty) and files while skipping symlinks
+            walk_restored = root / "walk-restored"
+            await run("-r", "get", url + "/walk-tree", str(walk_restored), extra_env=mux_env)
+            assert (walk_restored / "top.txt").read_bytes() == b"top-data"
+            assert (walk_restored / "alpha" / "a1.txt").read_bytes() == b"alpha-1"
+            assert (walk_restored / "alpha" / "deep" / "d1.txt").read_bytes() == b"deep-1"
+            assert (walk_restored / "beta" / "empty.bin").read_bytes() == b""
+            assert (walk_restored / "alpha" / "empty-sub").is_dir()
+            assert not (walk_restored / "alpha" / "loop-link").exists()
+
+            # 7c. Multi-window (> 64 files) sftp-batch put & get with 0-byte file and per-file error attribution
+            mw_local = root / "mw-local"
+            mw_local.mkdir()
+            (remote / "mw-remote").mkdir()
+            mw_put, mw_get = [], []
+            for idx in range(70):
+                p = mw_local / f"m_{idx:03d}.bin"
+                p.write_bytes(b"" if idx == 0 else f"mw-{idx:03d}-payload".encode())
+                dst = f"{url}/mw-remote/m_{idx:03d}.bin"
+                mw_put.append(json.dumps({"op": "put", "local": str(p), "remote": dst}))
+                mw_get.append(json.dumps({"op": "get", "remote": dst, "local": str(mw_local / f"dl_{idx:03d}.bin")}))
+            # Insert one bad put (non-existent parent dir) at index 65 (in second window!)
+            mw_put[65] = json.dumps({"op": "put", "local": str(mw_local / "m_065.bin"), "remote": f"{url}/no-such-dir/m_065.bin"})
+            proc_mw = await asyncio.create_subprocess_exec(
+                BINARY, "-i", identity, "--known-hosts", known, "sftp-batch", url,
+                cwd=root, env=dict(os.environ, **mux_env),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            mw_out, _ = await asyncio.wait_for(proc_mw.communicate(("\n".join(mw_put) + "\n").encode()), 15)
+            assert proc_mw.returncode == 1
+            mw_res = json.loads(mw_out)
+            assert len(mw_res) == 70 and mw_res[65] != "", mw_res[65]
+            assert all(mw_res[k] == "" for k in range(70) if k != 65)
+            assert (remote / "mw-remote" / "m_000.bin").read_bytes() == b""
+            assert (remote / "mw-remote" / "m_069.bin").read_bytes() == b"mw-069-payload"
+            # Download all 69 uploaded files + 1 missing at index 65
+            proc_mwg = await asyncio.create_subprocess_exec(
+                BINARY, "-i", identity, "--known-hosts", known, "sftp-batch", url,
+                cwd=root, env=dict(os.environ, **mux_env),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            mwg_out, _ = await asyncio.wait_for(proc_mwg.communicate(("\n".join(mw_get) + "\n").encode()), 15)
+            assert proc_mwg.returncode == 1
+            mwg_res = json.loads(mwg_out)
+            assert len(mwg_res) == 70 and mwg_res[65] != ""
+            assert all(mwg_res[k] == "" for k in range(70) if k != 65)
+            assert (mw_local / "dl_000.bin").read_bytes() == b""
+            assert (mw_local / "dl_069.bin").read_bytes() == b"mw-069-payload"
+
             # All of the above operations reused the single persistent SFTP v3 session!
             assert len(ssh_connections) == before_conns + 1, len(ssh_connections) - before_conns
 
@@ -291,9 +375,10 @@ echo "mock \$ecret ' test"
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
                 )
 
-        # Legacy fallback via TF_SFTP_LEGACY=1 remains functional
+        # Legacy fallback via TF_SFTP_LEGACY=1 remains functional (and rejects entries-tree cleanly for fallback)
         leg_out, _ = await run("ls", url + "/incoming", extra_env={"TF_SFTP_LEGACY": "1"})
         assert b"two words.bin" in leg_out
+        await run("entries-tree", url + "/walk-tree", expected=2, extra_env={"TF_SFTP_LEGACY": "1"})
 
         # Persistent desktop SFTP management uses O(1) lstat check (collision on file/dir + rename).
         big = remote / "big"

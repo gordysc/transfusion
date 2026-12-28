@@ -4,7 +4,7 @@ namespace transfusion
 priv const SFTP_VERSION: u32 = 3u32
 priv const SFTP_MAX_PACKET: u64 = 4_194_304u64
 priv const SFTP_CHUNK_SIZE: u32 = 131_072u32
-priv const SFTP_PIPELINE_DEPTH: u64 = 48u64
+priv const SFTP_PIPELINE_DEPTH: u64 = 64u64
 priv const SFTP_READDIR_PIPELINE: u64 = 16u64
 
 priv const FXP_INIT: u8 = 1u8
@@ -737,4 +737,9 @@ test "sftp daemon session key matching and batch host isolation" {
     assert resolve_batch_remote_path("sftp://alice@host:2222/~/file", "alice@host", "2222")? == "./file"
     assert (try resolve_batch_remote_path("sftp://evil@other:2222/~/file", "alice@host", "2222")).is_err()
     assert (try resolve_batch_remote_path("sftp://alice@host:22/~/file", "alice@host", "2222")).is_err()
+
+    // Daemon op round-trip for pipelined SFTP entries-tree.
+    let tree_dop = operation_to_daemon_op("/work/tree", .BrowseTree)
+    assert tree_dop.op == "entries-tree" && tree_dop.remote == "/work/tree"
+    assert (daemon_op_to_operation(tree_dop)?) is .BrowseTree
 }

@@ -484,8 +484,7 @@ priv fn validate_sftp_operation(operation: Operation, path: str) fails { Invalid
                 }
             }
         },
-        .List | .Browse | .MakeDirectory => (),
-        .BrowseTree => fail Invalid { message: "Tree listing is not supported for SFTP." },
+        .List | .Browse | .BrowseTree | .MakeDirectory => (),
     }
 }
 
@@ -582,6 +581,11 @@ test "sftp version batch uses single-file ls for plain paths and parent fallback
     assert (try sftp_version("")).is_err()
     let move_req = parse(["move-file", "sftp://box/a", "sftp://box/b"])?
     assert batch(move_req.operation, "/a")? == "@rename \"/a\" \"/b\"\n"
+    // SFTP v3 validates entries-tree while legacy sftp batch rejects it cleanly for fallback.
+    let tree_req = parse(["entries-tree", "sftp://box/dir"])?
+    assert tree_req.operation is .BrowseTree
+    validate_sftp_operation(tree_req.operation, "/dir")?
+    assert (try batch(tree_req.operation, "/dir")).is_err()
 }
 
 priv fn sftp_version(text: str) -> FileVersion fails { TransferError } {
