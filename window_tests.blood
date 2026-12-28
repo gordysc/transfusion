@@ -3,6 +3,9 @@ namespace transfusion
 impl ui.App<Event> for Desktop {
     fn draw(s: Desktop, mut v: ui.View<Event>) { draw(s, mut v) }
     fn on(mut s: Desktop, msg: Event, mut cmds: ui.Cmds<Event>) {
+        if msg is .Actions { open_file_menu(mut s, .Header, .None) }
+        if msg is .CloseMenu { s.file_menu = .None }
+        if msg is .Manage { kind } { s.file_menu = .None; begin_management(mut s, kind) }
         if msg is .Dragging { remote, index, over } { s.drag = .Some(Drag { remote, index, over }) }
         if msg is .Press { index, .. } { s.status = "click $index" }
         if msg is .Drop { index, .. } { s.drag = .None; s.status = "drop $index" }
@@ -26,9 +29,9 @@ test "render window" {
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-start.png")
-        let workspace = ui.key("frame").child("header").child("workspace")
+        let workspace = ui.key("window").child("frame").child("header").child("workspace")
         assert scene.rect_of(workspace).is_some() == std.os.macos()
-        let panes = ui.key("frame").child("panes")
+        let panes = ui.key("window").child("frame").child("panes")
         assert cursor_for(scene, panes.child(local_title()).child("filter").child("hidden")) is .Pointer
         let form = panes.child("connection").child("details").child("form")
         let host = form.child("address").child("host")
@@ -86,7 +89,7 @@ test "compact window keeps connection and transfer history reachable" {
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
         assert sh.screenshot("${tmp.path()}/transfusion-small.png")
-        let id = ui.key("frame").child("connection").child("connect")
+        let id = ui.key("window").child("frame").child("connection").child("connect")
         let .Some(go) = scene.rect_of(id) else { assert false; return }
         assert go.y + go.h < 520.0 && go.h >= 38.0
         scene.invalidate()
@@ -109,7 +112,7 @@ test "S3 connection form exposes the RustFS shortcut and AWS fields" {
         act(mut app, .Provider { s3: true })?
         let start = scene.step_host(app, mut sh)
         let _ = sh.present(mut scene, start, true)
-        let form = ui.key("frame").child("panes").child("connection").child("details").child("form")
+        let form = ui.key("window").child("frame").child("panes").child("connection").child("details").child("form")
         assert cursor_for(scene, form.child("dev")) is .Pointer
         assert cursor_for(scene, form.child("bucket").child("uri")) is .Text
         assert scene.rect_of(form.child("account")).is_none()
@@ -129,10 +132,59 @@ test "compact permissions keeps grid and apply reachable" {
         begin_management(mut app, .Permissions)
         toggle_permission(mut app, 6)
         let _ = scene.step_host(app, mut sh)
-        let panel = ui.key("frame").child("Remote server").child("permissions")
+        let panel = ui.key("window").child("frame").child("Remote server").child("permissions")
         assert cursor_for(scene, panel.child("row-2").child("bit-6")) is .Pointer
         let .Some(apply) = scene.rect_of(panel.child("controls").child("apply")) else { assert false; return }
         assert apply.x + apply.w <= 540.0 && apply.y + apply.h < 520.0
         assert omarchy_icon("minus.square") != "•"
+    }
+}
+
+test "remote actions keep rows still and dismiss without clicking through" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(780.0, 570.0, "Test", .Dark, .Headless {})
+        defer sh.close()
+        let scene = ui.Scene.open<Event>(4096, 780.0, 570.0)
+        defer scene.close()
+        let app = Desktop { remote: Pane { path: "sftp://demo/~", items: [
+            Entry { name: "notes.txt", folder: false, mode: "644" },
+            Entry { name: "welcome.txt", folder: false, mode: "644" },
+        ] } }
+        let pane = ui.key("window").child("frame").child("panes").child("Remote server")
+        let row = pane.child("files-sftp://demo/~-").child("file-0")
+        let _ = scene.step_host(app, mut sh)
+        let .Some(before) = scene.rect_of(row) else { assert false; return }
+        app.remote.selected = [1]
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        let .Some(button) = scene.rect_of(pane.child("title").child("actions")) else { assert false; return }
+        let x = button.x + 5.0
+        let y = button.y + 5.0
+        scene.input(mut app, .Down { x, y })
+        scene.input(mut app, .Up { x, y })
+        assert app.file_menu.is_some()
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        assert scene.rect_of(row) == .Some(before)
+        scene.input(mut app, .Down { x: before.x + 50.0, y: before.y + 8.0 })
+        scene.input(mut app, .Up { x: before.x + 50.0, y: before.y + 8.0 })
+        assert app.file_menu.is_none() && app.status != "click 0"
+        app.remote.selected = [0, 1]
+        act(mut app, .ContextMenu { index: 1, x, y })?
+        assert app.remote.selected == [0, 1] && file_actions(app.remote) == [FileAction.Permissions]
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        scene.input(mut app, .Key { key: .Escape })
+        assert app.file_menu.is_none()
+        app.remote.selected = [1]
+        open_file_menu(mut app, .Context { x: 770.0, y: 550.0 }, .Some(0))
+        assert app.remote.selected == [0]
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        let items = ui.key("window").child("file-menu").child("position").child("items")
+        let .Some(rename) = scene.rect_of(items.child("Rename")) else { assert false; return }
+        scene.input(mut app, .Down { x: rename.x + 10.0, y: rename.y + 10.0 })
+        scene.input(mut app, .Up { x: rename.x + 10.0, y: rename.y + 10.0 })
+        assert app.editing_file == .Some(FileAction.Rename) && app.file_value == "notes.txt"
     }
 }

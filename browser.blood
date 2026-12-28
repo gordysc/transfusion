@@ -87,6 +87,14 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
                     }
                 }
             }
+            if remote && idle(s) && !item.folder && !item.link {
+                v.on_input { move ev =>
+                    if ev.kind is .Down { button: .Right, .. } {
+                        return .Send(.ContextMenu { index: i, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })
+                    }
+                    .Pass
+                }
+            }
         }
         if count == 0 {
             v.col("empty", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 22.0) }) { mut v =>
@@ -133,19 +141,22 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
                 strong(mut v, title, 18.0)
                 space(mut v)
                 if !remote { action(mut v, "browse", "Browse…", .LocalFolder) }
-                action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
-                action(mut v, "refresh", "Refresh", .Refresh { remote })
-            }
-            let single = count == 1 && !p.items[p.selected[0]].folder && !p.items[p.selected[0]].link
-            if remote && idle(s) && (single || (modes && count > 1)) {
-                v.row("manage", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
-                    for kind in [FileAction.Rename, FileAction.Move, FileAction.Duplicate, FileAction.Permissions, FileAction.Delete] {
-                        if kind == .Permissions && !modes { continue }
-                        if !single && kind != .Permissions { continue }
-                        let label = if kind == .Permissions && short { "Mode" } else { action_name(kind) }
-                        action(mut v, label, label, .Manage { kind })
+                if remote && width >= 780.0 && width < 1040.0 {
+                    v.row("new", ui.Box { w: .Hug, pad: ui.Insets.all(4.0) }) { mut v =>
+                        v.on_click(.NewFolder)
+                        v.describe(0, "New folder")
+                        icon(mut v, "folder.badge.plus", 15.0, ink())
                     }
+                    v.row("refresh", ui.Box { w: .Hug, pad: ui.Insets.all(4.0) }) { mut v =>
+                        v.on_click(.Refresh { remote })
+                        v.describe(0, "Refresh")
+                        icon(mut v, "arrow.clockwise", 15.0, ink())
+                    }
+                } else {
+                    action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
+                    action(mut v, "refresh", "Refresh", .Refresh { remote })
                 }
+                if remote { actions_button(s, mut v) }
             }
             breadcrumbs(p, remote, s.home, mut v)
             v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
