@@ -203,6 +203,11 @@ os.execv(os.environ['AWS_REAL'], ['aws', *args])
         ("r2", "auto", f"https://{account}.r2.cloudflarestorage.com"),
     ]:
         env.update(ZONE=zone, EXPECTED=host)
+        # Local loopback presets exercise the direct SigV4 HTTP client; cloud hostnames use the AWS CLI shim redirect.
+        if host == endpoint:
+            env.pop("TRANSFUSION_S3_CLI", None)
+        else:
+            env["TRANSFUSION_S3_CLI"] = "1"
         flags = ["--provider", provider, "--profile", "test"]
         if provider == "r2":
             flags += ["--account", account]
