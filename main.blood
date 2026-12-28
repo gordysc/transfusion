@@ -154,6 +154,7 @@ pub fn main() -> u8 {
             }
             let request = parse(args)?
             request.s3.home = std.sys.Env.var("HOME") ?? ""
+            request.s3.rclone_config = rclone_config_env()
             if request.s3.rustfs { request.s3.endpoint_url = rustfs_endpoint(std.sys.Process.self_path()?) }
             if std.sys.Env.var("TF_WORKSPACE_SOCKET") is .Some(socket) {
                 if request.options.password {

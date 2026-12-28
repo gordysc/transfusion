@@ -1,12 +1,12 @@
 """Transfusion-owned OAuth profiles and ID-aware rclone operations."""
 import collections
+import concurrent.futures
 import configparser
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +14,7 @@ import tempfile
 BACKENDS = {"dropbox": "dropbox", "gdrive": "drive", "box": "box",
             "onedrive": "onedrive", "business": "onedrive"}
 TAG = " [drive-id="
+TRANSFER_WORKERS = 8
 
 
 def fail(message):
@@ -23,6 +24,20 @@ def fail(message):
 def valid_name(name):
     if not name or name in (".", "..") or re.search(r"[/\\\x00-\x1f\x7f]", name):
         fail("Unsafe cloud file name.")
+
+
+def is_case_insensitive_dir(directory):
+    """Probe whether the local filesystem treats sibling names case-insensitively."""
+    probe_lower = directory / ".transfusion-case-probe"
+    probe_upper = directory / ".TRANSFUSION-CASE-PROBE"
+    try:
+        probe_lower.touch(exist_ok=False)
+        try:
+            return probe_upper.exists()
+        finally:
+            probe_lower.unlink(missing_ok=True)
+    except OSError:
+        return sys.platform == "darwin"
 
 
 class Drive:
@@ -38,6 +53,7 @@ class Drive:
         self.binary = next((str(p / "rclone") for p in (
             Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")
         ) if (p / "rclone").is_file()), "rclone")
+        self._folder_cache = {}
 
     def run(self, *args, config=None):
         # Ignore global rclone settings, especially backend and token overrides.
@@ -105,14 +121,155 @@ class Drive:
     def folder(self, parts):
         if self.scheme not in ("gdrive", "box"):
             return "/".join(parts), []
-        flags = ["--drive-skip-gdocs", "--drive-skip-shortcuts"] if self.scheme == "gdrive" else []
-        for name in parts:
+        base_flags = ["--drive-skip-gdocs", "--drive-skip-shortcuts"] if self.scheme == "gdrive" else []
+        key = tuple(parts)
+        if key in self._folder_cache:
+            return "", list(self._folder_cache[key])
+        start = 0
+        flags = list(base_flags)
+        for i in range(len(parts) - 1, 0, -1):
+            prefix = key[:i]
+            if prefix in self._folder_cache:
+                flags = list(self._folder_cache[prefix])
+                start = i
+                break
+        for i in range(start, len(parts)):
+            name = parts[i]
             row = self.children("", flags).get(name)
             if not row or not row["IsDir"] or not row.get("ID"):
                 fail("Folder moved or missing. Refresh its parent.")
             flags = [f for f in flags if "-root-folder-id=" not in f]
             flags.append(f"--{self.backend}-root-folder-id=" + row["ID"])
-        return "", flags
+            self._folder_cache[key[:i + 1]] = list(flags)
+        self._folder_cache[key] = list(flags)
+        return "", list(flags)
+
+    def _inspect_remote_tree(self, folder, flags):
+        remote = "account:" + folder
+        data = self.run("lsjson", "--recursive", "--no-mimetype", "--no-modtime", *flags, remote)
+        rows = json.loads(data)
+        counts = collections.Counter()
+        case_seen = set()
+        has_case_collision = False
+        has_gdrive_duplicates = False
+        dirs = []
+        has_files = False
+        for row in rows:
+            rel_path = row.get("Path", "")
+            if not rel_path or rel_path.startswith("/") or rel_path.endswith("/") or "\\" in rel_path:
+                fail("Unsafe cloud file name.")
+            segs = rel_path.split("/")
+            for seg in segs:
+                valid_name(seg)
+            name = row["Name"]
+            valid_name(name)
+            if segs[-1] != name:
+                fail("Unsafe cloud file name.")
+            parent = tuple(segs[:-1])
+            key = (parent, name)
+            counts[key] += 1
+            if counts[key] > 1 or TAG in name:
+                if self.scheme != "gdrive" or not row.get("ID"):
+                    fail("Ambiguous cloud names. Rename duplicates in the provider app.")
+                has_gdrive_duplicates = True
+            cf_key = (tuple(s.casefold() for s in parent), name.casefold())
+            if cf_key in case_seen:
+                has_case_collision = True
+            case_seen.add(cf_key)
+            if row["IsDir"]:
+                dirs.append(segs)
+            else:
+                has_files = True
+        return dirs, has_files, has_case_collision, has_gdrive_duplicates
+
+    def _get_recursive_gdrive_duplicates(self, root_flags, dest):
+        tasks = []
+        case_insensitive = None
+
+        def walk(dir_flags, local_dir):
+            nonlocal case_insensitive
+            seen_cf = set()
+            for label, row in self.children("", dir_flags).items():
+                cf = label.casefold()
+                if cf in seen_cf:
+                    if case_insensitive is None:
+                        case_insensitive = is_case_insensitive_dir(dest)
+                    if case_insensitive:
+                        fail("Conflicting local file names.")
+                seen_cf.add(cf)
+                child = local_dir / label
+                if child.exists() or child.is_symlink():
+                    fail("Conflicting local file names.")
+                if row["IsDir"]:
+                    if not row.get("ID"):
+                        fail("Folder moved or missing. Refresh its parent.")
+                    child.mkdir()
+                    next_flags = [f for f in dir_flags if "-root-folder-id=" not in f]
+                    next_flags.append("--drive-root-folder-id=" + row["ID"])
+                    walk(next_flags, child)
+                else:
+                    if not row.get("ID"):
+                        fail("Google Drive file missing. Refresh its folder.")
+                    tasks.append((row["ID"], str(child.absolute())))
+
+        walk(root_flags, dest)
+        if not tasks:
+            return
+        if len(tasks) == 1:
+            self.run("backend", "copyid", "account:", tasks[0][0], tasks[0][1])
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(TRANSFER_WORKERS, len(tasks))) as pool:
+            futures = [pool.submit(self.run, "backend", "copyid", "account:", fid, local)
+                       for fid, local in tasks]
+            try:
+                for fut in concurrent.futures.as_completed(futures):
+                    fut.result()
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+
+    def _get_recursive(self, parts, value):
+        dest = Path(value)
+        if dest.exists() or dest.is_symlink():
+            raise FileExistsError(str(dest))
+        folder, flags = self.folder(parts)
+        dirs, has_files, has_case_collision, has_gdrive_duplicates = self._inspect_remote_tree(folder, flags)
+        dest.mkdir()
+        if has_gdrive_duplicates:
+            self._get_recursive_gdrive_duplicates(flags, dest)
+            return
+        if has_case_collision and is_case_insensitive_dir(dest):
+            dest.rmdir()
+            fail("Conflicting local file names.")
+        if has_files:
+            remote = "account:" + folder
+            self.run("copy", "--ignore-times", f"--transfers={TRANSFER_WORKERS}",
+                     f"--checkers={TRANSFER_WORKERS}", *flags, remote, str(dest.absolute()))
+        for segs in dirs:
+            (dest / Path(*segs)).mkdir(parents=True, exist_ok=True)
+
+    def _validate_local_tree(self, root_path):
+        has_files = False
+        has_dirs = False
+        stack = [root_path]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    valid_name(entry.name)
+                    if self.scheme == "gdrive" and TAG in entry.name:
+                        fail("Ambiguous or stale Google Drive name. Refresh and select an ID.")
+                    if entry.is_symlink():
+                        fail("Select a regular file or use -r for a folder.")
+                    if entry.is_dir(follow_symlinks=False):
+                        has_dirs = True
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        has_files = True
+                    else:
+                        fail("Select a regular file or use -r for a folder.")
+        return has_files, has_dirs
 
     @staticmethod
     def item_version(row):
@@ -128,13 +285,7 @@ class Drive:
                               for k, v in rows.items()], ensure_ascii=False))
             return
         if action == "get-r":
-            dest = Path(value)
-            dest.mkdir()
-            for label, row in self.children(*self.folder(parts)).items():
-                child = dest / label
-                if child.exists() or child.is_symlink():
-                    fail("Conflicting local file names.")
-                self.execute(parts + [label], "get-r" if row["IsDir"] else "get", str(child))
+            self._get_recursive(parts, value)
             return
         if not parts:
             fail("Choose a path below the drive root.")
@@ -165,17 +316,30 @@ class Drive:
                 self.run("copyto", "--ignore-times", *flags, target, local)
         elif action in ("put", "put-r"):
             recursive = action == "put-r"
-            if Path(local).is_symlink() or not (Path(local).is_dir() if recursive else Path(local).is_file()):
+            local_path = Path(local)
+            if local_path.is_symlink() or not (local_path.is_dir() if recursive else local_path.is_file()):
                 fail("Select a regular file or use -r for a folder.")
             if recursive and self.scheme == "gdrive":
                 if row:
                     fail("Use a new Google Drive folder for recursive uploads.")
+                has_files, has_dirs = self._validate_local_tree(local_path)
                 self.run("mkdir", *flags, target)
-                for child in Path(local).iterdir():
-                    valid_name(child.name)
-                    self.execute(parts + [child.name], "put-r" if child.is_dir() else "put", str(child))
+                if has_files or has_dirs:
+                    created = self.children(folder, flags).get(name)
+                    if not created or not created["IsDir"] or not created.get("ID"):
+                        fail("Folder moved or missing. Refresh its parent.")
+                    dest_flags = [f for f in flags if "-root-folder-id=" not in f]
+                    dest_flags.append("--drive-root-folder-id=" + created["ID"])
+                    self._folder_cache[tuple(parts)] = list(dest_flags)
+                    self.run("copy", "--ignore-times", f"--transfers={TRANSFER_WORKERS}",
+                             f"--checkers={TRANSFER_WORKERS}", "--create-empty-src-dirs",
+                             *dest_flags, local, "account:")
+            elif recursive:
+                self.run("copy", "--ignore-times", f"--transfers={TRANSFER_WORKERS}",
+                         f"--checkers={TRANSFER_WORKERS}", "--create-empty-src-dirs",
+                         *flags, local, target)
             else:
-                self.run("copy" if recursive else "copyto", "--ignore-times", *flags, local, target)
+                self.run("copyto", "--ignore-times", *flags, local, target)
         elif action in ("mkdir", "rmdir", "Delete"):
             self.run("deletefile" if action == "Delete" else action, *flags, target)
         elif action in ("Rename", "Move", "Duplicate"):
