@@ -49,7 +49,7 @@ struct Plan: Identifiable {
 
     mutating func remove(_ p: Place, folder: Bool, version: String? = nil, extra: Bool = false) throws {
         if folder {
-            for entry in try p.list() {
+            for entry in try p.list(sorted: false) {
                 guard !entry.link else { throw Problem("Cannot recursively remove a folder containing links.") }
                 try remove(p.child(entry.name), folder: entry.folder, version: entry.version, extra: extra)
             }
@@ -70,13 +70,15 @@ struct Plan: Identifiable {
         _ dest: Place,
         items: [Item],
         existing: [Item],
-        rename: String? = nil
+        rename: String? = nil,
+        existingByName: [String: [Item]]? = nil
     ) throws {
         var seen = Set<String>(), localNames = Set<String>()
+        let byName = existingByName ?? Dictionary(grouping: existing, by: \.name)
         for item in items {
             let name = rename ?? item.name
             let a = try source.child(item.name), b = try dest.child(name)
-            let matches = existing.filter { $0.name == name }
+            let matches = byName[name] ?? []
             guard !a.includes(b),
                   !b.includes(a) else { throw Problem("Choose separate source and destination folders.") }
             if dest.local, !localNames.insert(name.lowercased()).inserted {
@@ -88,12 +90,12 @@ struct Plan: Identifiable {
                 changes.append(Change(step: .conflict, target: b)); continue
             }
             if item.folder {
-                let children = try a.list()
+                let children = try a.list(sorted: false)
                 if b.virtualFolders && children.isEmpty {
                     throw Problem("Swift cannot represent empty folders. Choose files or a populated folder.")
                 }
                 if matches.isEmpty && !b.virtualFolders { changes.append(Change(step: .mkdir, target: b)) }
-                try compare(a, b, items: children, existing: matches.isEmpty ? [] : b.list())
+                try compare(a, b, items: children, existing: matches.isEmpty ? [] : b.list(sorted: false))
                 if moving && !a.virtualFolders { changes.append(Change(step: .rmdir, target: a)) }
             } else {
                 let old: String? = if matches.isEmpty { nil }
@@ -160,7 +162,7 @@ struct Plan: Identifiable {
         } else {
             if plan.sync,
                a.includes(b) || b.includes(a) { throw Problem("Sync needs two independent folders.") }
-            try plan.compare(a, b, items: plan.sync ? a.list() : items, existing: b.list(), rename: name)
+            try plan.compare(a, b, items: plan.sync ? a.list(sorted: false) : items, existing: b.list(sorted: false), rename: name)
         }
         return plan
     }

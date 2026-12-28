@@ -42,8 +42,35 @@ func hasher(_ url: URL) throws -> SHA256 {
     let f = try FileHandle(forReadingFrom: url)
     defer { try? f.close() }
     var hash = SHA256()
-    while let data = try f.read(upToCount: chunk), !data.isEmpty { hash.update(data: data) }
+    while true {
+        let done = try autoreleasepool { () -> Bool in
+            guard let data = try f.read(upToCount: chunk), !data.isEmpty else { return true }
+            hash.update(data: data)
+            return false
+        }
+        if done { break }
+    }
     return hash
+}
+
+func exactOnDiskLeaf(_ path: String) -> String? {
+    var list = attrlist()
+    list.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+    list.commonattr = attrgroup_t(ATTR_CMN_NAME)
+    var buf = [UInt8](repeating: 0, count: 4096)
+    let rc = buf.withUnsafeMutableBytes { raw in
+        getattrlist(path, &list, raw.baseAddress!, raw.count, UInt32(FSOPT_NOFOLLOW))
+    }
+    guard rc == 0 else { return nil }
+    return buf.withUnsafeBytes { raw in
+        let refOffset = 4
+        let dataOffset = Int(raw.load(fromByteOffset: refOffset, as: Int32.self))
+        let dataLen = Int(raw.load(fromByteOffset: refOffset + 4, as: UInt32.self))
+        let start = refOffset + dataOffset
+        guard start >= 0, dataLen > 0, start + dataLen <= raw.count else { return nil }
+        let len = raw[start + dataLen - 1] == 0 ? dataLen - 1 : dataLen
+        return String(decoding: raw[start ..< start + len], as: UTF8.self)
+    }
 }
 
 func digest(_ url: URL) throws -> String {
@@ -63,10 +90,13 @@ func filesEqual(_ a: URL, _ b: URL) throws -> Bool {
     defer { try? fa.close(); try? fb.close() }
     let block = 1024 * 1024
     while true {
-        let da = try fa.read(upToCount: block) ?? Data()
-        let db = try fb.read(upToCount: block) ?? Data()
-        if da != db { return false }
-        if da.isEmpty { return true }
+        let state = try autoreleasepool { () -> Int in
+            let da = try fa.read(upToCount: block) ?? Data()
+            let db = try fb.read(upToCount: block) ?? Data()
+            if da != db { return -1 }
+            return da.isEmpty ? 1 : 0
+        }
+        if state != 0 { return state == 1 }
     }
 }
 
@@ -180,20 +210,15 @@ struct Place: Codable, Hashable {
         let password = flags.contains("--password")
         let sftp = root.hasPrefix("sftp://")
         let bulk = args.first == "put" || args.first == "get"
-        var sftpLocked = false
         var secret: Data?
         if password && !sftp {
             secret = try loginLock.withLock {
-                try passwords[session] ?? prompt(root, account: passwordAccount)
-            }
-        } else if sftp && (password || !bulk) {
-            // Only serialize while the master socket does not exist yet so active transfers never block browsing.
-            if !fm.fileExists(atPath: socket) {
-                loginLock.lock()
-                sftpLocked = true
+                if let cached = passwords[session] { return cached }
+                let entered = try prompt(root, account: passwordAccount)
+                passwords[session] = entered
+                return entered
             }
         }
-        defer { if sftpLocked { loginLock.unlock() } }
         let process = Process(), pipe = Pipe()
         process.executableURL = binary
         process.arguments = flags + args
@@ -209,7 +234,7 @@ struct Place: Codable, Hashable {
             process.environment = env
         } else if sftp && (password || !bulk) {
             let dir = URL(fileURLWithPath: socket).deletingLastPathComponent()
-            try privateFolder(dir)
+            try loginLock.withLock { try privateFolder(dir) }
             var env = ProcessInfo.processInfo.environment
             if password { env["TF_SAVED_SERVER"] = passwordAccount }
             env["TF_WORKSPACE_SOCKET"] = socket
@@ -223,8 +248,10 @@ struct Place: Codable, Hashable {
         }
         let result = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        if secret != nil {
-            loginLock.withLock { passwords[session] = process.terminationStatus == 0 ? secret : nil }
+        if let secret, process.terminationStatus != 0 {
+            loginLock.withLock {
+                if passwords[session] == secret { passwords[session] = nil }
+            }
         }
         guard process.terminationStatus == 0
         else {
@@ -234,27 +261,78 @@ struct Place: Codable, Hashable {
         return result
     }
 
-    func list() throws -> [Item] {
+    func localItem(named name: String) throws -> Item? {
+        let itemPath = try child(name).path
+        var st = stat()
+        guard Darwin.lstat(itemPath, &st) == 0 else { return nil }
+        if let diskName = exactOnDiskLeaf(itemPath), diskName != name { return nil }
+        let kind = st.st_mode & S_IFMT
+        let folder = kind == S_IFDIR
+        let regular = kind == S_IFREG
+        let ver = regular ? "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)" : nil
+        return Item(
+            name: name,
+            folder: folder,
+            size: regular ? String(st.st_size) : "0",
+            link: !folder && !regular,
+            version: ver
+        )
+    }
+
+    func list(sorted: Bool = true) throws -> [Item] {
         if !local { return try JSONDecoder().decode([Item].self, from: run(["entries", address])) }
-        return try fm.contentsOfDirectory(atPath: path).map { name in
-            let itemPath = try child(name).path
+        guard let dir = Darwin.opendir(path) else {
+            let err = errno
+            throw Problem("Cannot open folder \(path): \(String(cString: strerror(err)))")
+        }
+        defer { Darwin.closedir(dir) }
+        let fd = Darwin.dirfd(dir)
+        var items = [Item]()
+        while let entry = Darwin.readdir(dir) {
+            let nameLen = Int(entry.pointee.d_namlen)
+            let isDot: Bool = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { b in
+                    (nameLen == 1 && b[0] == 0x2E) || (nameLen == 2 && b[0] == 0x2E && b[1] == 0x2E)
+                }
+            }
+            if isDot { continue }
             var st = stat()
-            guard Darwin.lstat(itemPath, &st) == 0 else { throw Problem("Cannot read " + itemPath) }
+            let rc: Int32 = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cstr in
+                    Darwin.fstatat(fd, cstr, &st, AT_SYMLINK_NOFOLLOW)
+                }
+            }
+            guard rc == 0 else {
+                let err = errno
+                throw Problem("Cannot read item in \(path): \(String(cString: strerror(err)))")
+            }
+            let name: String = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { bytes in
+                    String(decoding: UnsafeBufferPointer(start: bytes, count: nameLen), as: UTF8.self)
+                }
+            }
+            guard !name.isEmpty,
+                  !name.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }),
+                  !name.unicodeScalars.contains(where: { $0.value >= 0x80 && CharacterSet.controlCharacters.contains($0) })
+            else { throw Problem("Unsafe filename") }
             let kind = st.st_mode & S_IFMT
             let folder = kind == S_IFDIR
             let regular = kind == S_IFREG
             let ver = regular ? "local:\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)" : nil
-            return Item(
+            items.append(Item(
                 name: name,
                 folder: folder,
                 size: regular ? String(st.st_size) : "0",
                 link: !folder && !regular,
                 version: ver
-            )
+            ))
         }
-        .sorted {
-            $0.folder == $1.folder ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.folder
+        if sorted {
+            items.sort {
+                $0.folder == $1.folder ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.folder
+            }
         }
+        return items
     }
 
     func version() throws -> Version {
@@ -293,7 +371,8 @@ struct Place: Codable, Hashable {
 
     func matches(_ expected: String, size: Int? = nil) throws -> Bool {
         if local && !Self.isMetadataTag(expected) {
-            guard try fm.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeRegular
+            var st = stat()
+            guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG
             else { return false }
             return try digest(url) == expected
         }
@@ -303,25 +382,43 @@ struct Place: Codable, Hashable {
     }
 
     func check(_ expected: String?) throws {
-        if local && parent.url.resolvingSymlinksInPath().path != parent.url.standardizedFileURL.path {
-            throw Problem("Destination contains a symbolic link. Open the real folder instead.")
+        if local {
+            if parent.url.resolvingSymlinksInPath().path != parent.url.standardizedFileURL.path {
+                throw Problem("Destination contains a symbolic link. Open the real folder instead.")
+            }
+            var pst = stat()
+            guard Darwin.lstat(parent.path, &pst) == 0, (pst.st_mode & S_IFMT) == S_IFDIR
+            else { throw Problem("Destination folder is missing: " + parent.address) }
+            var st = stat()
+            if Darwin.lstat(path, &st) != 0 {
+                if errno == ENOENT, expected == nil { return }
+                throw Problem("Destination changed. Preview again: " + address)
+            }
+            if let diskName = exactOnDiskLeaf(path) {
+                if diskName != leaf {
+                    if expected == nil {
+                        throw Problem("A case-insensitive name collision prevents this copy.")
+                    }
+                    throw Problem("Destination changed. Preview again: " + address)
+                }
+                guard let expected, (st.st_mode & S_IFMT) == S_IFREG, (try? matches(expected)) == true
+                else { throw Problem("Destination changed. Preview again: " + address) }
+                return
+            }
+            // Fallback for non-APFS/virtual filesystems where getattrlist(ATTR_CMN_NAME) is unsupported.
         }
         if let expected {
             let ok = (try? matches(expected)) ?? false
             guard ok else { throw Problem("Destination changed. Preview again: " + address) }
             return
         }
-        if local {
-            var st = stat()
-            if Darwin.lstat(path, &st) == 0 {
-                throw Problem("Destination changed. Preview again: " + address)
-            }
-            if fm.fileExists(atPath: path) {
+        let entries = try parent.list(sorted: false).filter { $0.name == leaf }
+        if entries.isEmpty {
+            if local, fm.fileExists(atPath: path) {
                 throw Problem("A case-insensitive name collision prevents this copy.")
             }
             return
         }
-        let entries = try parent.list().filter { $0.name == leaf }
-        guard entries.isEmpty else { throw Problem("Destination changed. Preview again: " + address) }
+        throw Problem("Destination changed. Preview again: " + address)
     }
 }

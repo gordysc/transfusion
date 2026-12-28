@@ -7,6 +7,12 @@ struct Checkpoint: Codable {
     var partial = [String: String]()
 }
 
+private struct JournalRecord: Codable {
+    let op: String // "b" = base snapshot hash, "p" = partial, "v" = verified copy, "f" = finish
+    let id: String?
+    let val: String?
+}
+
 enum Halt: Error { case paused, cancelled }
 
 final class QueueModel: ObservableObject, @unchecked Sendable {
@@ -19,11 +25,22 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     @Published var revision = 0
     let dir: URL
     private let lock = NSLock()
-    private var checkpoint: Checkpoint
+    private var pendingOrder = [UUID]()
+    private var pendingHead = 0
+    private var pendingByID = [UUID: Change]()
+    private var movedByTarget = [Place: [UUID]]()
+    private var partial = [String: String]()
+    private var snapshotHash = ""
+    private var journalHandle: FileHandle?
     private var stop: Halt?
     private var accepting = false
     private var lease: FileHandle?
     private var activeProcesses = Set<Process>()
+
+    deinit {
+        try? journalHandle?.close()
+    }
+
     func claim() throws {
         let file = dir.appendingPathComponent("lock")
         let fd = Darwin.open(file.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
@@ -33,20 +50,133 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     }
 
     private var file: URL { dir.appendingPathComponent("queue.json") }
+    private var journalFile: URL { dir.appendingPathComponent("queue.journal") }
+
     init(_ dir: URL) throws {
         self.dir = dir
         try privateFolder(dir)
-        let file = dir.appendingPathComponent("queue.json")
-        checkpoint = fm.fileExists(atPath: file.path) ? try JSONDecoder().decode(
-            Checkpoint.self,
-            from: Data(contentsOf: file)
-        ) : Checkpoint(pending: [])
+        var checkpoint = Checkpoint(pending: [])
+        if fm.fileExists(atPath: file.path) {
+            let data = try Data(contentsOf: file)
+            snapshotHash = Data(SHA256.hash(data: data)).base64EncodedString()
+            checkpoint = try JSONDecoder().decode(Checkpoint.self, from: data)
+        }
+        var replayed = false
+        if fm.fileExists(atPath: journalFile.path) {
+            let jdata = try Data(contentsOf: journalFile)
+            let lines = jdata.split(separator: 0x0A, omittingEmptySubsequences: true)
+            let decoder = JSONDecoder()
+            var indexByID = [UUID: Int](minimumCapacity: checkpoint.pending.count)
+            for (i, c) in checkpoint.pending.enumerated() { indexByID[c.id] = i }
+            var finished = Set<UUID>()
+            var validBase = true
+            var first = true
+            for slice in lines {
+                guard let rec = try? decoder.decode(JournalRecord.self, from: Data(slice)) else {
+                    // Stop cleanly on a truncated/corrupt trailing record from an interrupted write.
+                    break
+                }
+                if first {
+                    first = false
+                    if rec.op == "b" {
+                        if rec.val != snapshotHash {
+                            validBase = false
+                            break
+                        }
+                        continue
+                    }
+                }
+                switch rec.op {
+                case "p":
+                    if let id = rec.id, let val = rec.val { checkpoint.partial[id] = val }
+                case "v":
+                    if let idStr = rec.id, let uuid = UUID(uuidString: idStr),
+                       let val = rec.val, let idx = indexByID[uuid]
+                    {
+                        checkpoint.pending[idx].verifiedCopy = val
+                    }
+                case "f":
+                    if let idStr = rec.id, let uuid = UUID(uuidString: idStr) {
+                        finished.insert(uuid)
+                        checkpoint.partial.removeValue(forKey: idStr)
+                    }
+                default:
+                    break
+                }
+            }
+            if !validBase {
+                try? fm.removeItem(at: journalFile)
+            } else {
+                replayed = true
+                if !finished.isEmpty {
+                    checkpoint.pending.removeAll { finished.contains($0.id) }
+                }
+            }
+        }
+        loadCheckpointLocked(checkpoint)
+        if replayed {
+            try? saveSnapshotLocked()
+        }
         rows = checkpoint.pending
         if !rows.isEmpty { paused = true; status = "Recovered queue · review before resuming" }
     }
 
-    private func save() throws {
-        try JSONEncoder().encode(checkpoint).write(to: file, options: .atomic)
+    private func loadCheckpointLocked(_ checkpoint: Checkpoint) {
+        pendingOrder = checkpoint.pending.map(\.id)
+        pendingHead = 0
+        pendingByID = Dictionary(minimumCapacity: checkpoint.pending.count)
+        movedByTarget = [:]
+        for c in checkpoint.pending {
+            pendingByID[c.id] = c
+            if let target = c.movedTo {
+                movedByTarget[target, default: []].append(c.id)
+            }
+        }
+        partial = checkpoint.partial
+    }
+
+    private func currentPendingLocked() -> [Change] {
+        var result = [Change]()
+        result.reserveCapacity(pendingByID.count)
+        for i in pendingHead ..< pendingOrder.count {
+            if let c = pendingByID[pendingOrder[i]] { result.append(c) }
+        }
+        return result
+    }
+
+    private func saveSnapshotLocked(appending extra: [Change] = []) throws {
+        let pending = extra.isEmpty ? currentPendingLocked() : currentPendingLocked() + extra
+        let data = try JSONEncoder().encode(Checkpoint(pending: pending, partial: partial))
+        try data.write(to: file, options: .atomic)
+        snapshotHash = Data(SHA256.hash(data: data)).base64EncodedString()
+        try? journalHandle?.close()
+        journalHandle = nil
+        try? fm.removeItem(at: journalFile)
+        if !extra.isEmpty || pendingHead > 0 {
+            loadCheckpointLocked(Checkpoint(pending: pending, partial: partial))
+        }
+    }
+
+    private func appendJournalLocked(_ records: [JournalRecord]) throws {
+        guard !records.isEmpty else { return }
+        var toWrite = records
+        if journalHandle == nil {
+            let fd = Darwin.open(journalFile.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw Problem("Cannot open the transfer journal.") }
+            var st = stat()
+            if fstat(fd, &st) == 0, st.st_size == 0 {
+                toWrite.insert(JournalRecord(op: "b", id: nil, val: snapshotHash), at: 0)
+            }
+            journalHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
+        let encoder = JSONEncoder()
+        var buffer = Data()
+        buffer.reserveCapacity(toWrite.count * 80)
+        for rec in toWrite {
+            buffer.append(try encoder.encode(rec))
+            buffer.append(0x0A)
+        }
+        try journalHandle!.write(contentsOf: buffer)
     }
 
     func start(_ changes: [Change]) throws {
@@ -56,9 +186,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             if paused || (running && (!accepting || stop != nil)) {
                 throw Problem("Wait for the active operation to settle or resume the queue.")
             }
-            let prior = checkpoint
-            checkpoint.pending += group
-            do { try save() } catch { checkpoint = prior; throw error }
+            try saveSnapshotLocked(appending: group)
         }
         if running { rows += group }
         else { progress = [:]; labels = [:]; rows = group; resume() }
@@ -74,12 +202,15 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             catch Halt.cancelled { message = "Cancelled" }
             catch Halt.paused { message = "Paused" }
             catch { message = error.localizedDescription }
-            let cancelled = self.lock.withLock { self.accepting = false; return self.stop == .cancelled }
+            let (cancelled, remaining) = self.lock.withLock { () -> (Bool, Bool) in
+                self.accepting = false
+                return (self.stop == .cancelled, !self.pendingByID.isEmpty)
+            }
             if cancelled {
                 self.discard()
                 message = "Cancelled"
             }
-            let remaining = !self.checkpoint.pending.isEmpty
+            let stillRemaining = cancelled ? false : remaining
             let result = message
             DispatchQueue.main.async {
                 if cancelled {
@@ -88,7 +219,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
                     for row in self.rows where labels[row.id] != "Done" { labels[row.id] = result }
                     self.labels = labels
                 }
-                self.status = result; self.running = false; self.paused = remaining; self.revision += 1
+                self.status = result; self.running = false; self.paused = stillRemaining; self.revision += 1
             }
         }
     }
@@ -147,9 +278,21 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     }
 
     func discard() {
-        for c in checkpoint.pending { try? fm.removeItem(at: dir.appendingPathComponent(c.id.uuidString)) }
-        checkpoint = Checkpoint(pending: [])
-        try? fm.removeItem(at: file)
+        let ids: [UUID] = lock.withLock {
+            try? journalHandle?.close()
+            journalHandle = nil
+            let pendingIDs = Array(pendingByID.keys)
+            pendingOrder = []
+            pendingHead = 0
+            pendingByID = [:]
+            movedByTarget = [:]
+            partial = [:]
+            snapshotHash = ""
+            try? fm.removeItem(at: file)
+            try? fm.removeItem(at: journalFile)
+            return pendingIDs
+        }
+        for id in ids { try? fm.removeItem(at: dir.appendingPathComponent(id.uuidString)) }
     }
 
     private func check() throws { if let halt = lock.withLock({ stop }) { throw halt } }
@@ -186,26 +329,61 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
     }
 
     private func finish(_ c: Change) throws {
-        let move = lock.withLock { checkpoint.pending.contains { $0.movedTo == c.target } }
-        let stamp = move ? try c.target.fingerprint() : nil
+        let movedIDs = lock.withLock { movedByTarget[c.target] ?? [] }
+        let stamp = movedIDs.isEmpty ? nil : try c.target.fingerprint()
         try lock.withLock {
-            if let stamp, let index = checkpoint.pending.firstIndex(where: { $0.movedTo == c.target }) {
-                checkpoint.pending[index].verifiedCopy = stamp
+            var records = [JournalRecord]()
+            if let stamp {
+                for mid in movedIDs where pendingByID[mid] != nil {
+                    pendingByID[mid]?.verifiedCopy = stamp
+                    records.append(JournalRecord(op: "v", id: mid.uuidString, val: stamp))
+                }
             }
-            checkpoint.pending.removeAll { $0.id == c.id }
-            checkpoint.partial[c.id.uuidString] = nil
-            try save()
+            pendingByID.removeValue(forKey: c.id)
+            if let target = c.movedTo {
+                movedByTarget[target]?.removeAll { $0 == c.id }
+                if movedByTarget[target]?.isEmpty == true { movedByTarget.removeValue(forKey: target) }
+            }
+            partial.removeValue(forKey: c.id.uuidString)
+            if pendingByID.isEmpty {
+                pendingOrder = []
+                pendingHead = 0
+                movedByTarget = [:]
+                try saveSnapshotLocked()
+            } else {
+                records.append(JournalRecord(op: "f", id: c.id.uuidString, val: nil))
+                try appendJournalLocked(records)
+            }
         }
         try? fm.removeItem(at: dir.appendingPathComponent(c.id.uuidString))
         label(c, "Done")
     }
 
+    private func nextBatchLocked() -> [Change] {
+        while pendingHead < pendingOrder.count, pendingByID[pendingOrder[pendingHead]] == nil {
+            pendingHead += 1
+        }
+        guard pendingHead < pendingOrder.count,
+              let first = pendingByID[pendingOrder[pendingHead]]
+        else {
+            accepting = false
+            return []
+        }
+        var group = [Change]()
+        var idx = pendingHead
+        while idx < pendingOrder.count {
+            let id = pendingOrder[idx]
+            idx += 1
+            guard let c = pendingByID[id] else { continue }
+            if c.batch != first.batch { break }
+            group.append(c)
+        }
+        return group
+    }
+
     func execute() throws {
         while true {
-            let group: [Change] = lock.withLock {
-                guard let first = checkpoint.pending.first else { accepting = false; return [] }
-                return Array(checkpoint.pending.prefix { $0.batch == first.batch })
-            }
+            let group = lock.withLock { nextBatchLocked() }
             if group.isEmpty { return }
             try executeGroup(group)
         }
@@ -218,26 +396,44 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             try finish(c)
         }
         let copies = all.filter { $0.source != nil }
-        // Only independent writes run together. Deletions wait for every copy.
-        for i in stride(from: 0, to: copies.count, by: 2) {
-            try check()
-            let pair = Array(copies[i ..< min(i + 2, copies.count)])
+        if !copies.isEmpty {
+            // Only independent writes run together. Deletions wait for every copy.
+            let workers = min(4, copies.count)
+            let cursorLock = NSLock()
+            var nextIndex = 0
             let errors = Failures()
-            DispatchQueue.concurrentPerform(iterations: pair.count) { j in
-                let c = pair[j]
-                do { try self.transfer(c); try self.finish(c) }
-                catch { self.label(c, error is Halt ? "Paused" : "Failed"); errors.record(error) }
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while true {
+                    if errors.hasError || self.lock.withLock({ self.stop != nil }) { return }
+                    let idx: Int? = cursorLock.withLock {
+                        guard nextIndex < copies.count else { return nil }
+                        let i = nextIndex
+                        nextIndex += 1
+                        return i
+                    }
+                    guard let i = idx else { return }
+                    let c = copies[i]
+                    do {
+                        try self.check()
+                        try self.transfer(c)
+                        try self.finish(c)
+                    } catch {
+                        self.label(c, error is Halt ? "Paused" : "Failed")
+                        errors.record(error)
+                        return
+                    }
+                }
             }
             if let error = errors.first { throw error }
+            try check()
         }
         for c in all where c.destructive {
             try check()
             if !c.target.local, c.target.path == "/" { throw Problem("Cannot delete root") }
             if c.step == .delete {
                 if let copy = c.movedTo {
-                    guard let stamp = lock
-                        .withLock({ checkpoint.pending.first { $0.id == c.id }?.verifiedCopy }),
-                        try copy.fingerprint() == stamp
+                    guard let stamp = lock.withLock({ pendingByID[c.id]?.verifiedCopy }),
+                          try copy.fingerprint() == stamp
                     else { throw Problem("Moved copy changed or is missing. Kept the original.") }
                 }
                 try c.target.check(c.before)
@@ -279,7 +475,7 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         let id = c.id.uuidString
         let tmp = dir.appendingPathComponent(id)
         let part = tmp.appendingPathComponent("partial")
-        let savedStamp = lock.withLock { checkpoint.partial[id] }
+        let savedStamp = lock.withLock { partial[id] }
         let hasSavedPartial = savedStamp != nil && fm.fileExists(atPath: part.path)
         // Fast path: APFS copy-on-write clone for fresh local-to-local copies on the same volume.
         if a.local && b.local && !hasSavedPartial {
@@ -313,14 +509,23 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
         }
         if (a.local || (a.s3 && hasSavedPartial)), c.size > chunk {
             var offset = 0
+            var hash = SHA256()
             if let stamp = savedStamp, fm.fileExists(atPath: part.path) {
                 phase(c, "Checking saved progress")
-                if try digest(part) == stamp {
-                    offset = try fm.attributesOfItem(atPath: part.path)[.size] as? Int ?? 0
+                var st = stat()
+                let savedSize = Darwin.lstat(part.path, &st) == 0 ? Int(st.st_size) : 0
+                if savedSize > 0, savedSize <= c.size {
+                    let savedHash = try hasher(part)
+                    if Data(savedHash.finalize()).base64EncodedString() == stamp {
+                        offset = savedSize
+                        hash = savedHash
+                    }
                 }
             }
-            if offset == 0 { try Data().write(to: part) }
-            var hash = try hasher(part)
+            if offset == 0 {
+                try Data().write(to: part)
+                hash = SHA256()
+            }
             let out = try FileHandle(forWritingTo: part)
             defer { try? out.close() }
             try out.seekToEnd()
@@ -330,33 +535,53 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
             let report = phase(c, a.s3 ? "Downloading" : "Copying", offset: offset)
             let stepSize = a.s3 ? resumeChunk : chunk
             var sinceCheckpoint = 0
-            while offset < c.size {
-                try check()
-                let end = min(offset + stepSize, c.size)
-                let data: Data
-                if a.s3 {
-                    let range = tmp.appendingPathComponent("range")
-                    defer { try? fm.removeItem(at: range) }
-                    try runMonitored {
-                        try a.run(["read-range", a.address, range.path, "\(offset)-\(end - 1)", c.original ?? ""], register: $0)
+            var unsynced = 0
+            do {
+                while offset < c.size {
+                    try check()
+                    let end = min(offset + stepSize, c.size)
+                    let expectedLen = end - offset
+                    try autoreleasepool {
+                        let data: Data
+                        if a.s3 {
+                            let range = tmp.appendingPathComponent("range")
+                            defer { try? fm.removeItem(at: range) }
+                            try runMonitored {
+                                try a.run(["read-range", a.address, range.path, "\(offset)-\(end - 1)", c.original ?? ""], register: $0)
+                            }
+                            data = try Data(contentsOf: range)
+                        } else {
+                            data = try input?.read(upToCount: expectedLen) ?? Data()
+                        }
+                        guard data.count == expectedLen else { throw Problem("Short read. Retry transfer.") }
+                        try out.write(contentsOf: data)
+                        hash.update(data: data)
                     }
-                    data = try Data(contentsOf: range)
-                } else {
-                    data = try input?.read(upToCount: end - offset) ?? Data()
+                    offset = end
+                    sinceCheckpoint += expectedLen
+                    unsynced += expectedLen
+                    if sinceCheckpoint >= resumeChunk || offset == c.size || lock.withLock({ stop != nil }) {
+                        if unsynced > 0 {
+                            try out.synchronize()
+                            unsynced = 0
+                        }
+                        sinceCheckpoint = 0
+                        let stamp = Data(hash.finalize()).base64EncodedString()
+                        try lock.withLock {
+                            partial[id] = stamp
+                            try appendJournalLocked([JournalRecord(op: "p", id: id, val: stamp)])
+                        }
+                    }
+                    report(offset)
                 }
-                guard data.count == end - offset else { throw Problem("Short read. Retry transfer.") }
-                try out.write(contentsOf: data)
-                offset = end
-                hash.update(data: data)
-                sinceCheckpoint += data.count
-                if sinceCheckpoint >= resumeChunk || offset == c.size || lock.withLock({ stop != nil }) {
-                    sinceCheckpoint = 0
-                    let stamp = Data(hash.finalize()).base64EncodedString()
-                    try lock.withLock { checkpoint.partial[id] = stamp; try save() }
+                if unsynced > 0 {
+                    try out.synchronize()
+                    unsynced = 0
                 }
-                report(offset)
+            } catch {
+                if unsynced > 0 { try? out.synchronize() }
+                throw error
             }
-            try out.synchronize()
             try check()
             if !a.s3, let original = c.original, !original.hasPrefix("local:") {
                 let finalDigest = Data(hash.finalize()).base64EncodedString()
@@ -390,5 +615,6 @@ final class QueueModel: ObservableObject, @unchecked Sendable {
 private final class Failures: @unchecked Sendable {
     private let lock = NSLock()
     var first: Error?
+    var hasError: Bool { lock.withLock { first != nil } }
     func record(_ e: Error) { lock.withLock { if first == nil { first = e } } }
 }
