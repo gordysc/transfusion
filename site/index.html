@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transfusion, a file transfer app for macOS and Omarchy Linux</title>
+<meta name="description" content="A native file transfer app for macOS and Omarchy Linux. Connect to SFTP, FTP, WebDAV, S3, other object storage and cloud drives.">
+<meta name="theme-color" content="#c3142f">
+<meta property="og:title" content="Transfusion">
+<meta property="og:description" content="A native file transfer app for macOS and Omarchy Linux.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://gordysc.github.io/transfusion/">
+<meta property="og:image" content="https://gordysc.github.io/transfusion/shots/social.png">
+<link rel="canonical" href="https://gordysc.github.io/transfusion/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/sofia-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <h1>
+      <!-- Same lettering as the app draws in brand.blood. -->
+      <svg class="wordmark" viewBox="0 0 164 26" role="img" aria-label="Transfusion"><path d="M0 0H13L13 5H0ZM4 4H9L9 26H4ZM15 0H20L20 26H15ZM19 0H26L28 4.5H21ZM23 3H28L28 13H23ZM19 11H28L26 15.5H17ZM22 14H27L28.5 26H23.5ZM33 0H38L35 26H30ZM37 0H42L45 26H40ZM34 17H41L41 21H34ZM47 0H51.5L51.5 26H47ZM56.5 0H61L61 26H56.5ZM47 0H52L61 26H56ZM150 0H154.5L154.5 26H150ZM159.5 0H164L164 26H159.5ZM150 0H155L164 26H159ZM65 0H74L74 4.5H65ZM63 2H68L68 12H63ZM71 2H76L76 8H71ZM63 9H68L76 17H71ZM71 14H76L76 24H71ZM63 18H68L68 24H63ZM65 21.5H74L74 26H65ZM111 0H120L120 4.5H111ZM109 2H114L114 12H109ZM117 2H122L122 8H117ZM109 9H114L122 17H117ZM117 14H122L122 24H117ZM109 18H114L114 24H109ZM111 21.5H120L120 26H111ZM78 0H83L83 26H78ZM82 0H90L90 5H82ZM82 10.5H89L89 15H82ZM92 0H97L97 24H92ZM101 0H106L106 24H101ZM94 21H104L104 26H94ZM125 0H130L130 26H125ZM133 2H138L138 24H133ZM142 2H147L147 24H142ZM135 0H145L145 5H135ZM135 21H145L145 26H135Z"/></svg>
+    </h1>
+    <div class="intro">
+      <p>Move files between your computer and your servers, buckets and cloud drives. A native app for macOS and Omarchy Linux.</p>
+      <nav class="actions" aria-label="Get started">
+        <a class="button" href="#install">Build it</a>
+        <a class="plain" href="https://github.com/gordysc/transfusion">View source on GitHub</a>
+      </nav>
+    </div>
+  </div>
+</header>
+
+<main>
+  <figure class="wrap lead">
+    <img class="window" src="shots/browse.webp" srcset="shots/browse-small.webp 1180w, shots/browse.webp 2360w" sizes="(min-width: 1264px) 1200px, 95vw" width="2360" height="1480" fetchpriority="high" alt="Transfusion on macOS. A local folder of field recordings on the left, an SFTP archive on the right, with three local items selected to upload.">
+    <figcaption>Your files on the left, the server on the right. Select and upload, or drag straight from Finder.</figcaption>
+  </figure>
+
+  <section class="wrap reach" aria-labelledby="reach">
+    <h2 id="reach">Where it connects</h2>
+    <dl>
+      <div><dt>Servers</dt><dd>SFTP, FTP, FTPS, WebDAV</dd></div>
+      <div><dt>Object storage</dt><dd>Amazon S3, Azure Blob, Backblaze B2, Cloudflare R2, DigitalOcean Spaces, DreamObjects, MinIO, OpenStack Swift, Rackspace Cloud Files, RustFS, Wasabi</dd></div>
+      <div><dt>Cloud drives</dt><dd>Box, Dropbox, Google Drive, OneDrive, OneDrive for Business</dd></div>
+    </dl>
+  </section>
+
+  <section class="wrap wide" aria-labelledby="transfers">
+    <div class="copy">
+      <h2 id="transfers">Quit now, finish later</h2>
+      <p>On macOS, every tab feeds one queue that is saved to disk. Pause it, quit, reopen and click Resume. Large S3 downloads pick up from the last 8&nbsp;MB saved. SFTP transfers restart the file they were on.</p>
+    </div>
+    <img class="window" loading="lazy" src="shots/transfer.webp" srcset="shots/transfer-small.webp 1180w, shots/transfer.webp 2360w" sizes="(min-width: 1264px) 1200px, 95vw" width="2360" height="1480" alt="Two 440 MB recordings downloading from an S3 bucket, each showing percent complete, speed and time left.">
+  </section>
+
+  <section class="wrap side" aria-labelledby="sync">
+    <div class="copy">
+      <h2 id="sync">See a sync before it runs</h2>
+      <p>On macOS, Transfusion compares both folders and lists every copy, replacement and new folder first. Files that exist only at the destination stay there unless you choose to delete them.</p>
+    </div>
+    <img class="window" loading="lazy" src="shots/sync.webp" width="1440" height="960" alt="Sync preview listing one new folder, seven copies and one replacement, with a button to apply nine changes.">
+  </section>
+
+  <section class="wrap side flip" aria-labelledby="saved">
+    <div class="copy">
+      <h2 id="saved">Name a server once</h2>
+      <p>Save connections and open them in a click. Passwords can stay in macOS Keychain or your Linux system keyring. SSH keys and AWS profiles work as they are.</p>
+    </div>
+    <img class="window" loading="lazy" src="shots/connect.webp" width="1680" height="840" alt="The new connection screen, with three saved servers beside a form for SFTP, S3, WebDAV and more.">
+  </section>
+
+  <section class="linux" aria-labelledby="omarchy">
+    <div class="wrap wide">
+      <div class="copy">
+        <h2 id="omarchy">On Omarchy</h2>
+        <p>The Linux window is drawn by Blood itself on Vulkan. It adapts from a full screen down to a narrow tile.</p>
+      </div>
+      <img class="window" loading="lazy" src="shots/omarchy.webp" srcset="shots/omarchy-small.webp 1180w, shots/omarchy.webp 2360w" sizes="(min-width: 1264px) 1200px, 95vw" width="2360" height="1480" alt="The Omarchy interface with a local folder and a remote archive side by side, and three files ticked for upload.">
+      <p class="note">Rendered offscreen on a Mac, so fonts and icons differ slightly from an Omarchy desktop.</p>
+    </div>
+  </section>
+
+  <section class="wrap install" id="install" aria-labelledby="build">
+    <div class="copy">
+      <h2 id="build">Build it</h2>
+      <p>There are no downloads yet. Install <a href="https://blood-lang.org/">Blood</a> 0.0.25, then build from source.</p>
+    </div>
+    <div class="steps">
+      <h3>macOS 14 or later</h3>
+      <pre tabindex="0"><code>xcode-select --install
+git clone https://github.com/gordysc/transfusion.git
+cd transfusion
+make app/install</code></pre>
+      <p>This puts Transfusion in your Applications folder.</p>
+    </div>
+    <div class="steps">
+      <h3>Omarchy</h3>
+      <pre tabindex="0"><code>sudo pacman -S --needed git make clang curl unzip \
+  bubblewrap wayland libxkbcommon libxcb freetype2 \
+  harfbuzz fontconfig openssh python zenity xdg-utils
+git clone https://github.com/gordysc/transfusion.git
+cd transfusion
+make app/open</code></pre>
+      <p>You need a working Vulkan driver. The first build downloads its renderer.</p>
+    </div>
+    <p class="extra">S3 and compatible storage also need AWS CLI v2. Cloud drives need rclone.</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <nav aria-label="Documentation">
+      <a href="https://github.com/gordysc/transfusion/blob/main/docs/workspace.md">macOS guide</a>
+      <a href="https://github.com/gordysc/transfusion/blob/main/docs/using-the-app.md">Using the app</a>
+      <a href="https://github.com/gordysc/transfusion/blob/main/docs/object-storage.md">Object storage</a>
+      <a href="https://github.com/gordysc/transfusion/blob/main/docs/drives.md">Cloud drives</a>
+      <a href="https://github.com/gordysc/transfusion/blob/main/docs/command-line.md">Command line</a>
+      <a href="https://github.com/gordysc/transfusion/blob/main/ROADMAP.md">Roadmap</a>
+    </nav>
+    <p>Open source under the <a href="https://github.com/gordysc/transfusion/blob/main/LICENSE">MIT license</a>. Written in <a href="https://blood-lang.org/">Blood</a>.</p>
+  </div>
+</footer>
+</body>
+</html>
