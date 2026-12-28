@@ -267,6 +267,13 @@ test/integration: app/build
 	uv run --script tests/sftp.py
 
 ifdef WORKSPACE_TEST
+## test/workspace-click: check macOS file selection in a temporary window
+.PHONY: test/workspace-click
+test/workspace-click:
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	swiftc -swift-version 5 -parse-as-library $(filter-out macos/workspace/App.swift,$(wildcard macos/workspace/*.swift)) tests/workspace-click.swift -o "$$dir/click"; \
+	"$$dir/click" "$$dir/queue"
+
 ## test/workspace: exercise local sync, conflict handling and transfer recovery without Docker
 .PHONY: test/workspace
 test/workspace: app/workspace

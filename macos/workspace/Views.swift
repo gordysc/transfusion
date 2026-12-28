@@ -179,7 +179,7 @@ struct FileRowView: View, Equatable {
     }
 
     var body: some View {
-        let line = HStack {
+        HStack {
             Image(systemName: item.folder ? "folder.fill" : "doc")
                 .foregroundStyle(item.folder ? red : .secondary)
             Text(item.name).lineLimit(1).truncationMode(.middle)
@@ -202,13 +202,10 @@ struct FileRowView: View, Equatable {
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 if item.folder, let p = try? place.child(item.name) { onOpenFolder(p) }
             })
-        if place.local {
-            line.draggable(place.url.appendingPathComponent(item.name))
-        } else { line }
     }
 }
 
-private struct PaneListView: View {
+struct PaneListView: View {
     @Bindable var pane: PaneModel
     let other: PaneModel
     let desk: Desk
@@ -224,6 +221,13 @@ private struct PaneListView: View {
         List(pane.visible, selection: $pane.selection) { item in
             FileRowView(item: item, place: currentPlace, onOpenFolder: openFolder)
                 .equatable()
+                // Let List own drag tracking. A nested .draggable can consume the
+                // mouse-up on a slight movement and leave NSTableView tracking forever.
+                .itemProvider {
+                    guard currentPlace.local else { return nil }
+                    let url = currentPlace.url.appendingPathComponent(item.name)
+                    return NSItemProvider(object: url as NSURL)
+                }
         }
         .id(pane.listIdentity)
         .listStyle(.plain)
