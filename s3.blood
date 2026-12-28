@@ -5,6 +5,7 @@ priv struct S3Options {
     account: str = "",
     project: str = "",
     home: str = "",
+    rclone_config: str = "",
     profile: str = "",
     aws_region: str = "",
     endpoint_url: str = "",

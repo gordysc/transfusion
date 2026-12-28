@@ -44,3 +44,47 @@ test "drive sign-in controls render" {
         assert scene.rect_of(form.child("config")).is_none()
     }
 }
+
+test "rclone config fast-path detects remotes and falls back on missing or encrypted configs" {
+    let conf = "# comment\r\n; another\r\n[demo]\r\ntype = swift\r\nuser = test\r\n\r\n[az]\ntype=azureblob\n[dup]\ntype = s3\ntype = swift\n"
+    assert rclone_conf_has_remote(conf, "demo", "swift")
+    assert !rclone_conf_has_remote(conf, "demo", "azureblob")
+    assert rclone_conf_has_remote(conf, "az", "azureblob")
+    assert !rclone_conf_has_remote(conf, "az", "swift")
+    assert rclone_conf_has_remote(conf, "dup", "swift")
+    assert !rclone_conf_has_remote(conf, "missing", "swift")
+    let encrypted = "# Encrypted rclone configuration File\nRCLONE_ENCRYPT_V0:\nYWJjZGVm\n"
+    assert !rclone_conf_has_remote(encrypted, "demo", "swift")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("transfusion-rclone-conf")?
+        defer tmp.close_quiet()
+        let conf_path = "${tmp.path()}/rclone.conf"
+        std.sys.write_text(conf_path, conf)?
+
+        let swift_opts = S3Options { profile: "demo", aws_region: "DFW", project: "team", rclone_config: conf_path.clone() }
+        // Passing a nonexistent rclone binary proves cloud_flags skips spawning `rclone listremotes`.
+        let sflags = cloud_flags("/nonexistent/rclone-must-not-run", "swift", swift_opts)?
+        assert sflags.len() == 2 && sflags[0] == "--swift-region=DFW" && sflags[1] == "--swift-tenant=team"
+
+        let az_opts = S3Options { profile: "az", rclone_config: conf_path.clone() }
+        let aflags = cloud_flags("/nonexistent/rclone-must-not-run", "azure", az_opts)?
+        assert aflags.len() == 2 && aflags[0] == "--azureblob-directory-markers"
+
+        // Missing or wrong-backend remote must fall back to rclone (which fails with the nonexistent binary).
+        let wrong_opts = S3Options { profile: "demo", rclone_config: conf_path.clone() }
+        let wrong: Option<Vec<str>> = try cloud_flags("/nonexistent/rclone-must-not-run", "azure", wrong_opts)
+        assert wrong.is_none()
+
+        let missing_file = S3Options { profile: "demo", rclone_config: "${tmp.path()}/does-not-exist.conf" }
+        let missing: Option<Vec<str>> = try cloud_flags("/nonexistent/rclone-must-not-run", "swift", missing_file)
+        assert missing.is_none()
+
+        // Default path under $home/.config/rclone/rclone.conf works when rclone_config is unset.
+        std.sys.Fs.make_dir_all("${tmp.path()}/.config/rclone")?
+        std.sys.write_text("${tmp.path()}/.config/rclone/rclone.conf", "[work]\ntype = azureblob\n")?
+        let default_opts = S3Options { profile: "work", home: tmp.path().clone() }
+        let dflags = cloud_flags("/nonexistent/rclone-must-not-run", "azure", default_opts)?
+        assert dflags.len() == 2 && dflags[0] == "--azureblob-directory-markers"
+    }
+}

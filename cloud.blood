@@ -44,7 +44,51 @@ priv fn cloud_run(program: str, move args: Vec<str>) -> str needs { std.sys.Proc
     result.stdout
 }
 
-priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> needs { std.sys.Process } fails { TransferError, Invalid } {
+priv fn rclone_conf_has_remote(content: str, profile: str, backend: str) -> bool {
+    let target = "[$profile]"
+    let in_section = false
+    let matched = false
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            if in_section { return matched }
+            in_section = line == target
+            continue
+        }
+        if !in_section { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        if line[0..eq].trim() == "type" {
+            matched = line[eq + 1..line.len()].trim() == backend
+        }
+    }
+    matched
+}
+
+priv fn rclone_config_env() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("RCLONE_CONFIG") is .Some(path) && !path.is_empty() { return path }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() { return "$xdg/rclone/rclone.conf" }
+    ""
+}
+
+priv fn rclone_config_path(opts: S3Options) -> str {
+    if !opts.rclone_config.is_empty() { return opts.rclone_config.clone() }
+    if !opts.home.is_empty() { return "${opts.home}/.config/rclone/rclone.conf" }
+    ""
+}
+
+priv fn has_rclone_remote(opts: S3Options, profile: str, backend: str) -> bool needs { std.sys.Fs } {
+    let path = rclone_config_path(opts)
+    if path.is_empty() { return false }
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    rclone_conf_has_remote(content, profile, backend)
+}
+
+priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { TransferError, Invalid } {
     if opts.profile.is_empty() { fail Invalid { message: "Select a named rclone remote with --profile." } }
     for c in opts.profile.chars() {
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
@@ -52,14 +96,16 @@ priv fn cloud_flags(program: str, scheme: str, opts: S3Options) -> Vec<str> need
         }
     }
     if opts.profile.starts_with("-") { fail Invalid { message: "Invalid rclone profile." } }
-    let data = cloud_run(program, ["listremotes", "--json"])?
-    let remotes = std.json.decode<Vec<CloudRemote>>(data) catch {
-        std.json.Bad { .. } => fail TransferError { message: "Cannot read rclone remotes. Update rclone." },
-    }
     let backend = if scheme == "azure" { "azureblob" } else { "swift" }
-    let found = false
-    for item in remotes {
-        if item.name == opts.profile && item.r#type == backend { found = true }
+    let found = has_rclone_remote(opts, opts.profile, backend)
+    if !found {
+        let data = cloud_run(program, ["listremotes", "--json"])?
+        let remotes = std.json.decode<Vec<CloudRemote>>(data) catch {
+            std.json.Bad { .. } => fail TransferError { message: "Cannot read rclone remotes. Update rclone." },
+        }
+        for item in remotes {
+            if item.name == opts.profile && item.r#type == backend { found = true }
+        }
     }
     if !found { fail Invalid { message: "Configure a $backend remote named ${opts.profile} with rclone config." } }
     if scheme == "azure" {
@@ -90,14 +136,22 @@ priv layer OpenCloud(scheme: str, opts: S3Options): Storage needs { std.sys.Proc
                 let rows = std.json.decode<Vec<CloudItem>>(data) catch {
                     std.json.Bad { .. } => fail TransferError { message: "Invalid container listing from rclone." },
                 }
-                let objects = Objects { folders: [], files: [] }
+                let items: Vec<Entry> = Vec.with_capacity(rows.len())
                 for row in rows {
                     if row.Name.is_empty() || row.Name.contains("/") { fail Invalid { message: "Invalid object name." } }
                     check_key(row.Name)?
-                    if row.IsDir { objects.folders.push("${row.Name}/") }
-                    else { objects.files.push([row.Name.clone(), "${row.Size}", "cloud:${row.Size}:${row.ModTime}"]) }
+                    if row.IsDir { items.push(Entry { name: row.Name.clone(), folder: true }) }
+                    else { items.push(Entry { name: row.Name.clone(), size: "${row.Size}", folder: false, version: "cloud:${row.Size}:${row.ModTime}" }) }
                 }
-                return object_listing(objects, "")?
+                order(mut items)
+                let text = ""
+                if operation is .List {
+                    for item in items {
+                        if item.folder { text.push("${item.name}/\n") }
+                        else { text.push("${item.size}\t${item.name}\n") }
+                    }
+                }
+                return Response { items, text }
             },
             .Version => {
                 if path.key.is_empty() || path.key.ends_with("/") { fail Invalid { message: "Select an object." } }

@@ -72,6 +72,7 @@ priv struct Desktop {
     path_input: str = "",
     create_local: bool = false,
     home: str = "",
+    rclone_config: str = "",
     dev: DevServer = DevServer {},
     shortcut: bool = false,
     batch: Batch = Batch {},
@@ -207,6 +208,7 @@ priv fn storage_request(s: Desktop, remote: str, move operation: Operation) -> R
         let s3 = if s.shortcut { S3Options { rustfs: true, endpoint_url: s.rustfs.clone() } } else { s.aws_options.clone() }
         if cloud_scheme(s3.provider) { s3.provider = "" }
         s3.home = s.home.clone()
+        s3.rclone_config = s.rclone_config.clone()
         return Request { remote: remote.clone(), operation, options: SftpOptions {}, s3 }
     }
     if !s.scheme.is_empty() {
@@ -651,6 +653,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
 
 priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, Dock, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
     let home = std.sys.Env.var("HOME") ?? "/"
+    let rclone_config = rclone_config_env()
     let executable = std.sys.Process.self_path() ?? ""
     let dev = dev_server(executable)
     let initial = local_pane(home) ?? Pane { path: home.clone() }
@@ -658,7 +661,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     defer remove_session_directory(directory)
     let socket = if directory.is_empty() { "" } else { "$directory/ssh" }
     let options = SftpOptions { socket: socket.clone(), askpass: askpass_path() ?? "", prompt_env: prompt_environment() }
-    let model = Desktop { local: initial, options, home, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
+    let model = Desktop { local: initial, options, home, rclone_config, dev, rustfs: rustfs_endpoint(executable), use_s3: rustfs }
     model.servers = try { load_servers(model.home)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => { model.saved_unavailable = true; [] },
     }
