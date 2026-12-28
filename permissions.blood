@@ -1,0 +1,235 @@
+namespace transfusion
+
+@derive(Copy, Eq)
+priv enum Access { Off, On, Mixed }
+
+priv struct Permissions {
+    original: Vec<Access> = [],
+    bits: Vec<Access> = [],
+    skipped: u64 = 0,
+    changes: Vec<u64> = [],
+    cursor: u64 = 0,
+    failed: Vec<u64> = [],
+    reason: str = "",
+}
+
+priv fn editing_permissions(s: Desktop) -> bool { s.editing_file == .Some(FileAction.Permissions) }
+priv fn editable_mode(file: Entry) -> bool { !file.folder && !file.link && valid_mode(file.mode) }
+
+priv fn mode_bit(mode: str, i: u64) -> Access {
+    let weight: u64 = if i % 3 == 0 { 4 } else if i % 3 == 1 { 2 } else { 1 }
+    if (mode.byte(i / 3).to_u64() - 48) / weight % 2 == 1 { .On } else { .Off }
+}
+
+// Mixed bits inherit each file's value. An empty base asks for a shared mode.
+priv fn permission_mode(bits: Vec<Access>, base: str) -> str {
+    let mode = ""
+    let digit: u64 = 0
+    for i in 0..9 {
+        let bit = bits[i]
+        if bit == .Mixed {
+            if base.is_empty() { return "" }
+            bit = mode_bit(base, i)
+        }
+        digit = digit * 2
+        if bit == .On { digit += 1 }
+        if i % 3 == 2 { mode = "$mode$digit"; digit = 0 }
+    }
+    mode
+}
+
+priv fn begin_permissions(mut s: Desktop) {
+    if s.use_s3 || !s.scheme.is_empty() || !s.remote.path.starts_with("sftp://") { return }
+    let edit = Permissions {}
+    for index in s.remote.selected {
+        let file = s.remote.items[index]
+        if !editable_mode(file) { edit.skipped += 1; continue }
+        let first = edit.original.is_empty()
+        for i in 0..9 {
+            let bit = mode_bit(file.mode, i)
+            if first { edit.original.push(bit) }
+            else if edit.original[i] != bit { edit.original[i] = .Mixed }
+        }
+    }
+    if edit.original.is_empty() {
+        s.error = true
+        s.status = "Select regular files with readable three-digit modes."
+        return
+    }
+    edit.bits = edit.original.clone()
+    s.permissions = move edit
+    s.editing_file = .Some(.Permissions)
+    s.drawer = false
+    s.local_tab = false
+    sync_mode(mut s)
+}
+
+priv fn sync_mode(mut s: Desktop) {
+    s.file_value = permission_mode(s.permissions.bits, "")
+    s.error = false
+    s.status = if s.permissions.skipped > 0 { "Skipping folders, links and unsupported modes." }
+        else if s.permissions.original.contains(Access.Mixed) { "A dash keeps each file’s setting. Type a mode to set all files." }
+        else { "Only changed files will be updated." }
+}
+
+priv fn toggle_permission(mut s: Desktop, i: u64) {
+    if !editing_permissions(s) || i >= 9 { return }
+    s.permissions.bits[i] = match s.permissions.bits[i] {
+        .Mixed => .On,
+        .On => .Off,
+        .Off => if s.permissions.original[i] == .Mixed { .Mixed } else { .On },
+    }
+    sync_mode(mut s)
+}
+
+priv fn type_mode(mut s: Desktop, value: str) {
+    s.file_value = value.clone()
+    s.error = !value.is_empty() && !valid_mode(value)
+    if s.error { s.status = "Use three digits from 0 to 7."; return }
+    if value.is_empty() {
+        s.permissions.bits = s.permissions.original.clone()
+        s.status = "Enter a three-digit mode or use the grid."
+        return
+    }
+    for i in 0..9 { s.permissions.bits[i] = mode_bit(value, i) }
+    sync_mode(mut s)
+}
+
+priv fn changed_files(s: Desktop) -> Vec<u64> {
+    let changes: Vec<u64> = []
+    if !s.file_value.is_empty() && !valid_mode(s.file_value) { return changes }
+    for index in s.remote.selected {
+        let file = s.remote.items[index]
+        if editable_mode(file) && permission_mode(s.permissions.bits, file.mode) != file.mode { changes.push(index) }
+    }
+    changes
+}
+
+priv fn apply_permissions(mut s: Desktop) {
+    if !s.file_value.is_empty() && !valid_mode(s.file_value) {
+        s.error = true
+        s.status = "Use three digits from 0 to 7."
+        return
+    }
+    let changes = changed_files(s)
+    if changes.is_empty() { return }
+    s.permissions.changes = move changes
+    s.editing_file = .None
+    s.resume = .None
+    s.error = false
+    next_permission(mut s)
+}
+
+priv fn next_permission(mut s: Desktop) {
+    let n = s.permissions.cursor
+    let total = s.permissions.changes.len()
+    if n == total {
+        s.remote.selected = s.permissions.failed.clone()
+        let failed = s.remote.selected.len()
+        s.error = failed > 0
+        if s.error {
+            let message = "$failed of $total failed · ${s.permissions.reason}"
+            let bits = s.permissions.bits.clone()
+            begin_permissions(mut s)
+            for i in 0..9 {
+                if bits[i] != .Mixed { s.permissions.bits[i] = bits[i] }
+            }
+            sync_mode(mut s)
+            s.error = true
+            s.status = message
+        } else {
+            s.permissions = Permissions {}
+            s.status = "Permissions updated"
+            let current = s.remote.path.clone()
+            browse(mut s, current)
+        }
+        return
+    }
+    let file = s.remote.items[s.permissions.changes[n]]
+    let source = child_path(s.remote.path, file.name)
+    let value = permission_mode(s.permissions.bits, file.mode)
+    s.pending = .Some(storage_request(s, source, .Manage { kind: .Permissions, value }))
+    s.status = "Updating permissions · ${n + 1} of $total"
+}
+
+priv fn finish_permission(mut s: Desktop, value: str, error: str) {
+    let index = s.permissions.changes[s.permissions.cursor]
+    if error.is_empty() { s.remote.items[index].mode = value.clone() }
+    else {
+        s.permissions.failed.push(index)
+        if s.permissions.reason.is_empty() { s.permissions.reason = "${s.remote.items[index].name} · $error" }
+    }
+    s.permissions.cursor += 1
+    next_permission(mut s)
+}
+
+priv fn permission_preview(s: Desktop, file: Entry, mut v: ui.View<Event>) {
+    if !editable_mode(file) { caption(mut v, "Skipped"); return }
+    let mode = permission_mode(s.permissions.bits, file.mode)
+    if !s.file_value.is_empty() && !valid_mode(s.file_value) { caption(mut v, file.mode) }
+    else if mode == file.mode { caption(mut v, "${file.mode}  no change") }
+    else {
+        caption(mut v, "${file.mode} →")
+        text_line(mut v, mode, 13.0, ui.FACE_MONO, highlight())
+    }
+}
+
+priv fn permission_editor(s: Desktop, mut v: ui.View<Event>) {
+    let count = changed_files(s).len()
+    let skipped = s.permissions.skipped
+    let total = s.remote.selected.len() - skipped
+    let width = if v.width() < 780.0 { v.width() } else { v.width() * 0.5 }
+    let cell = ui.Box { w: .Fixed { pt: if width < 460.0 { 58.0 } else { 74.0 } }, min_h: 30.0, align: .Center, justify: .Center }
+    let changed = v.style(ui.Style { bg: .Some(tint()), radius: 4.0, hover_bg: .Some(rule()) })
+    let plain = v.style(ui.Style { hover_bg: .Some(panel()), radius: 4.0 })
+    v.col("permissions", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            strong(mut v, "Permissions", 16.0)
+            if s.remote.selected.len() == 1 {
+                let name = fit(mut v, s.remote.items[s.remote.selected[0]].name, width - 175.0, 13.0)
+                caption(mut v, name)
+            } else {
+                caption(mut v, if total == 1 { "1 file" } else { "$total files" })
+                if skipped > 0 { caption(mut v, "· $skipped skipped") }
+            }
+        }
+        v.row("labels", ui.Box { align: .Center }) { mut v =>
+            if s.permissions.original.contains(Access.Mixed) { caption(mut v, "− = keep each") }
+            space(mut v)
+            for label in ["Read", "Write", "Run"] {
+                v.row(label, cell) { mut v => caption(mut v, label) }
+            }
+        }
+        for row in 0..3 {
+            v.row("row-$row", ui.Box { align: .Center }) { mut v =>
+                strong(mut v, if row == 0 { "Owner" } else if row == 1 { "Group" } else { "Others" }, 14.0)
+                space(mut v)
+                for col in 0..3 {
+                    let index = row * 3 + col
+                    let bit = s.permissions.bits[index]
+                    let box = cell
+                    box.style = if bit != s.permissions.original[index] { changed } else { plain }
+                    v.row("bit-$index", box) { mut v =>
+                        v.on_click(.TogglePermission { index })
+                        let symbol = match bit { .On => "checkmark.square.fill", .Off => "square", .Mixed => "minus.square" }
+                        icon(mut v, symbol, 17.0, if bit == .On { accent() } else { ink() })
+                    }
+                }
+            }
+        }
+        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            caption(mut v, "Mode")
+            let field = field_style(mut v)
+            v.row("octal", ui.Box { w: .Fixed { pt: 77.0 } }) { mut v =>
+                v.field("mode", if s.permissions.bits.contains(Access.Mixed) { "Mixed" } else { "000" }, s.file_value, field) { move value => Event.FileValue { value } }
+            }
+            space(mut v)
+            button(mut v, "cancel", "Cancel", .Cancel, false)
+            if count == 0 { caption(mut v, if s.error { "Invalid mode" } else { "No changes" }) }
+            else {
+                let label = if width < 440.0 { "Apply ($count)" } else if count == 1 { "Apply to 1 file" } else { "Apply to $count files" }
+                button(mut v, "apply", label, .ApplyFile, true)
+            }
+        }
+    }
+}

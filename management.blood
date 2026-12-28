@@ -20,28 +20,28 @@ priv fn valid_mode(value: str) -> bool {
 }
 
 priv fn begin_management(mut s: Desktop, kind: FileAction) {
-    if !idle(s) || s.remote.selected.len() != 1 { return }
+    if !idle(s) { return }
+    if kind == .Permissions { begin_permissions(mut s); return }
+    if s.remote.selected.len() != 1 { return }
     let file = s.remote.items[s.remote.selected[0]]
-    if file.folder || file.link || ((s.use_s3 || !s.scheme.is_empty()) && kind == .Permissions) { return }
+    if file.folder || file.link { return }
     s.editing_file = .Some(kind)
     s.file_value = match kind {
         .Rename => file.name.clone(),
         .Duplicate => "Copy of ${file.name}",
         .Move => location(s.remote.path, true),
-        .Permissions => file.mode.clone(),
-        .Delete => "",
+        .Permissions | .Delete => "",
     }
 }
 
 priv fn submit_management(mut s: Desktop) {
     let .Some(kind) = s.editing_file else { return }
+    if kind == .Permissions { apply_permissions(mut s); return }
     let file = s.remote.items[s.remote.selected[0]]
     let source = child_path(s.remote.path, file.name)
     let value = s.file_value.clone()
     s.error = true
-    if kind == .Permissions {
-        if !valid_mode(value) { s.status = "Use three digits from 0 to 7."; return }
-    } else if kind == .Move {
+    if kind == .Move {
         let root = source[0..remote_start(source)].clone()
         if !value.starts_with("/") && !(value == "~" || value.starts_with("~/")) {
             s.status = "Enter a destination folder starting with / or ~."
@@ -87,10 +87,10 @@ priv fn manage_editor(s: Desktop, kind: FileAction, mut v: ui.View<Event>) {
         space(mut v)
     } else {
         let field = field_style(mut v)
-        let title = if kind == .Move { "Move to folder" } else if kind == .Permissions { "Mode (octal)" } else { label.clone() }
+        let title = if kind == .Move { "Move to folder" } else { label.clone() }
         strong(mut v, title, 13.0)
-        v.field("name", if kind == .Permissions { "644" } else { "Destination" }, s.file_value, field) { move value => Event.FileValue { value } }
+        v.field("name", "Destination", s.file_value, field) { move value => Event.FileValue { value } }
     }
     button(mut v, "cancel", "Cancel", .Cancel, false)
-    button(mut v, "apply", if kind == .Permissions { "Apply" } else { label }, .ApplyFile, true)
+    button(mut v, "apply", label, .ApplyFile, true)
 }

@@ -42,6 +42,8 @@ priv fn file_symbol(name: str, folder: bool, mut v: ui.View<Event>) {
 }
 
 priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
+    let modes = remote && p.path.starts_with("sftp://")
+    let editing = modes && editing_permissions(s)
     let hidden = s.hidden
     let viewport = v.width()
     let bottom = v.height() - history_height(s, v.height()) - 55.0
@@ -59,21 +61,30 @@ priv fn file_rows(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
             let style = if chosen { selected } else { plain }
             v.row("file-$i", ui.Box { style, align: .Center, gap: 6.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
                 v.row("check", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
-                    v.on_click(.Select { remote, index: i })
+                    if !editing { v.on_click(.Select { remote, index: i }) }
                     icon(mut v, if chosen { "checkmark.square.fill" } else { "square" }, 15.0,
                         if chosen { accent() } else { muted() })
                 }
                 v.row("entry", ui.Box { align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 7.0) }) { mut v =>
-                    v.on_click(.Press { remote, index: i })
+                    if !editing { v.on_click(.Press { remote, index: i }) }
                     if draggable {
                         v.on_drag { ev => drag_message(ev, remote, i, viewport, bottom) }
                     }
                     file_symbol(item.name, item.folder, mut v)
-                    let name = fit(mut v, item.name, width - 198.0, 14.0)
+                    let name = fit(mut v, item.name, width - (if editing { 235.0 } else if modes { 241.0 } else { 198.0 }), 14.0)
                     text_line(mut v, name, 14.0, ui.FACE_MONO, if chosen { highlight() } else { ink() })
                     space(mut v)
-                    if item.folder { icon(mut v, "chevron.right", 11.0, muted()) }
-                    else { caption(mut v, readable_size(item.size)) }
+                    if editing && chosen {
+                        permission_preview(s, item, mut v)
+                    } else if modes && editable_mode(item) {
+                        caption(mut v, item.mode)
+                    }
+                    if !editing {
+                        v.row("size", ui.Box { w: .Fixed { pt: 76.0 }, justify: .End }) { mut v =>
+                            if item.folder { icon(mut v, "chevron.right", 11.0, muted()) }
+                            else { caption(mut v, readable_size(item.size)) }
+                        }
+                    }
                 }
             }
         }
@@ -106,46 +117,61 @@ priv fn browser(p: Pane, remote: bool, s: Desktop, mut v: ui.View<Event>) {
     let title = if remote && s.use_s3 { if s.shortcut || s.aws_options.provider.is_empty() { "S3 bucket" } else { provider_title(s.aws_options.provider) } } else if remote { "Remote server" } else { local_title() }
     let count = p.selected.len()
     let online = !s.remote.path.is_empty()
+    let editing = remote && editing_permissions(s)
+    let modes = remote && p.path.starts_with("sftp://")
     let ready = online && count > 0 && idle(s)
     let field = field_style(mut v)
     let pad = if short { 10.0 } else { 20.0 }
     v.col(title, ui.Box { h: .Fill, style: bg, gap: if short { 5.0 } else { 12.0 }, pad: ui.Insets.xy(pad, pad) }) { mut v =>
-        if !idle(s) { v.describe(ui.DISABLED, "") }
-        v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            icon(mut v, if remote && s.use_s3 { "externaldrive.fill" } else if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
-            strong(mut v, title, 18.0)
-            space(mut v)
-            if !remote { action(mut v, "browse", "Browse…", .LocalFolder) }
-            action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
-            action(mut v, "refresh", "Refresh", .Refresh { remote })
-        }
-        if remote && count == 1 && !p.items[p.selected[0]].folder && idle(s) {
-            v.row("manage", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
-                for kind in [FileAction.Rename, FileAction.Move, FileAction.Duplicate, FileAction.Permissions, FileAction.Delete] {
-                    if kind == .Permissions && (s.use_s3 || !s.scheme.is_empty()) { continue }
-                    let label = if kind == .Permissions && short { "Mode" } else { action_name(kind) }
-                    action(mut v, label, label, .Manage { kind })
+        if !idle(s) && !editing { v.describe(ui.DISABLED, "") }
+        if editing {
+            let folder = fit(mut v, location(p.path, true), (if width < 780.0 { width } else { width * 0.5 }) - 52.0, 13.0)
+            caption(mut v, folder)
+        } else {
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon(mut v, if remote && s.use_s3 { "externaldrive.fill" } else if remote { "server.rack" } else { "desktopcomputer" }, 18.0, ink())
+                strong(mut v, title, 18.0)
+                space(mut v)
+                if !remote { action(mut v, "browse", "Browse…", .LocalFolder) }
+                action(mut v, "new", "New folder", if remote { .NewFolder } else { .NewLocal })
+                action(mut v, "refresh", "Refresh", .Refresh { remote })
+            }
+            let single = count == 1 && !p.items[p.selected[0]].folder && !p.items[p.selected[0]].link
+            if remote && idle(s) && (single || (modes && count > 1)) {
+                v.row("manage", ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                    for kind in [FileAction.Rename, FileAction.Move, FileAction.Duplicate, FileAction.Permissions, FileAction.Delete] {
+                        if kind == .Permissions && !modes { continue }
+                        if !single && kind != .Permissions { continue }
+                        let label = if kind == .Permissions && short { "Mode" } else { action_name(kind) }
+                        action(mut v, label, label, .Manage { kind })
+                    }
                 }
             }
-        }
-        breadcrumbs(p, remote, s.home, mut v)
-        v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
-            if !remote {
-                hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
+            breadcrumbs(p, remote, s.home, mut v)
+            v.row("filter", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.field("search", "Search this folder", p.query, field) { move value => Event.Filter { remote, value } }
+                if !remote {
+                    hidden_toggle(s.hidden, if width < 780.0 { width } else { width * 0.5 }, mut v)
+                }
+                if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
+                if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
+                action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
             }
-            if !remote && p.query.is_empty() { action(mut v, "finder", reveal_title(), .Reveal) }
-            if !p.query.is_empty() { action(mut v, "clear", "Clear", .Filter { remote, value: "" }) }
-            action(mut v, "all", if count == 0 { "Select all" } else { "Deselect" }, .All { remote })
         }
         let arrow = if p.descending { "↓" } else { "↑" }
         v.row("columns", ui.Box { align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             action(mut v, "name", if p.by_size { "Name" } else { "Name $arrow" }, .Sort { remote, size: false })
             space(mut v)
-            action(mut v, "size", if p.by_size { "Size $arrow" } else { "Size" }, .Sort { remote, size: true })
+            if modes { caption(mut v, if editing { "Mode → Preview" } else { "Mode" }) }
+            if !editing {
+                v.row("size-heading", ui.Box { w: .Fixed { pt: 82.0 }, justify: .End }) { mut v =>
+                    action(mut v, "size", if p.by_size { "Size $arrow" } else { "Size" }, .Sort { remote, size: true })
+                }
+            }
         }
         file_rows(p, remote, s, mut v)
         hairline(mut v, "divider")
+        if editing { permission_editor(s, mut v); return }
         v.row("actions", ui.Box { min_h: 32.0, gap: 8.0, align: .Center }) { mut v =>
             if over { strong(mut v, if remote { "Release to upload here" } else { "Release to download here" }, 14.0) }
             else if count > 0 { strong(mut v, files_summary(p), 13.0) }

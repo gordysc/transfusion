@@ -22,6 +22,7 @@ priv fn omarchy_icon(name: str) -> str {
         "chevron.up" => "",
         "chevron.down" => "",
         "square" => "",
+        "minus.square" => "",
         "checkmark.square.fill" => "",
         "magnifyingglass" => "",
         "eye" => "",

@@ -99,8 +99,16 @@ The app checks for an existing destination before writing. Another client
 could still create a file between the check and the write. S3 moves and
 renames copy the object within its bucket and then delete the source.
 SFTP duplication requires server support for OpenSSH's copy-data extension.
-SFTP **Permissions** (shown as **Mode** in compact windows) accepts three
-octal digits such as `644`. Special permission bits are not preserved.
+
+On SFTP, select one or more files and choose **Permissions** (**Mode** in
+compact windows). A dash means the files differ. Leave it alone to keep each
+file’s setting, or click to cycle through on, off and mixed. You can also
+enter a three-digit mode such as `640` to set all selected files alike.
+
+Review each file’s preview before applying. The count includes only files
+that will change. Folders, links and files with unreadable or special modes
+are skipped. If some updates fail, the editor keeps just those files selected
+with the proposed changes ready to retry.
 
 On Omarchy, **Files** or **Ctrl+Shift+R** opens the current folder in the
 default file manager. On macOS, click **Finder** or press **⇧⌘R** to reveal selected local items. With no
