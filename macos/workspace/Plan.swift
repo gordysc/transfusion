@@ -381,6 +381,10 @@ struct Plan: Identifiable {
                         let localPlace = a.local ? a : b
                         if isSinglePartETag(etag) {
                             if try md5ETag(localPlace.url) == etag { continue }
+                        } else if let srcDate = itemDate(item, place: a),
+                                  let dstDate = itemDate(matches[0], place: b) {
+                            let tol = max(srcDate.tolerance, dstDate.tolerance)
+                            if dstDate.date.timeIntervalSince(srcDate.date) >= -tol { continue }
                         } else if fileSize <= chunk {
                             let localHash = try digest(localPlace.url)
                             let remote = a.s3 ? a : b

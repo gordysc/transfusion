@@ -263,16 +263,28 @@ test "S3 ListObjectsV2 XML parser handles entities, Unicode, pagination and erro
     assert page.folders[0] == "docs/sub 'dir'/"
     assert page.folders[1] == "docs/nested folder/"
     assert page.files.len() == 2
-    assert page.files[0][0] == "docs/" && page.files[0][1] == "0"
+    assert page.files[0][0] == "docs/" && page.files[0][1] == "0" && page.files[0].len() == 4 && page.files[0][3].is_empty()
     assert page.files[1][0] == "docs/a & b <1> ☃.txt"
     assert page.files[1][1] == "42"
     assert page.files[1][2] == "\"abc123\""
+    assert page.files[1][3] == "2026-01-01T00:00:00.000Z"
 
     let listing = object_listing(Objects { folders: page.folders, files: page.files }, "docs/")?
     assert listing.items.len() == 3
     assert listing.items[0].folder && listing.items[0].name == "nested folder"
     assert listing.items[1].folder && listing.items[1].name == "sub 'dir'"
-    assert !listing.items[2].folder && listing.items[2].name == "a & b <1> ☃.txt" && listing.items[2].version == "\"abc123\""
+    assert !listing.items[2].folder && listing.items[2].name == "a & b <1> ☃.txt" && listing.items[2].version == "\"abc123\"" && listing.items[2].modified == "2026-01-01T00:00:00.000Z"
+
+    // Tree listing and AWS CLI query also propagate LastModified, and Entry JSON stays backward compatible
+    let tree_mod = object_tree_listing(Objects {
+        folders: [],
+        files: [["docs/video.bin", "9437184", "\"0123456789abcdef0123456789abcdef-2\"", "2026-12-28T04:15:30.000Z"]],
+    }, "docs/")?.items
+    assert tree_mod.len() == 1 && tree_mod[0].modified == "2026-12-28T04:15:30.000Z"
+    let cli_args = list_objects_args(object_path("demo/docs")?, true, 0)
+    assert std.text.join(cli_args, " ").contains("LastModified")
+    let legacy_entry = std.json.decode<Entry>("{\"name\":\"old\",\"folder\":false,\"size\":\"1\"}")?
+    assert legacy_entry.modified.is_empty()
 
     // Reject DOCTYPE and non-ListBucketResult documents
     assert (try parse_list_objects_xml("<!DOCTYPE foo><ListBucketResult/>")).is_err()
@@ -496,7 +508,7 @@ test "S3 O(1) version probe detects files, folder markers, virtual prefixes and 
     let found = resolve_s3_version_probe(VersionProbe {
         truncated: false,
         folders: [],
-        files: [["dir/a", "42", "\"e1\""], ["dir/a.txt", "10", "\"e2\""]],
+        files: [["dir/a", "42", "\"e1\"", "2026-12-28T04:15:30.000Z"], ["dir/a.txt", "10", "\"e2\""]],
     }, "dir/a")?
     assert found is .File { version } && version.etag == "\"e1\"" && version.size == 42
 

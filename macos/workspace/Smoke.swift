@@ -388,6 +388,127 @@ func smokeTest() throws {
     try s3Sync.compare(a, fakeS3, items: localItems, existing: [s3SameItem])
     precondition(s3Sync.changes.isEmpty)
 
+    // Regression: SFTP v3 Unix epoch timestamps in itemDate() + Local -> SFTP Sync (small & >8 MB)
+    do {
+        let epItem = Item(name: "f", folder: false, size: "4096", version: "sftp:4096:644:1700000123")
+        guard let epDate = itemDate(epItem, place: fakeRemote) else { fatalError("SFTP epoch not parsed") }
+        precondition(epDate.date.timeIntervalSince1970 == 1_700_000_123 && epDate.tolerance == 2)
+        let suidEp = Item(name: "s", folder: false, size: "100", version: "sftp:100::1700000123")
+        precondition(itemDate(suidEp, place: fakeRemote)?.date.timeIntervalSince1970 == 1_700_000_123)
+        let zeroEp = Item(name: "z", folder: false, size: "100", version: "sftp:100:644:0")
+        precondition(itemDate(zeroEp, place: fakeRemote) == nil)
+
+        let nowSec = Int(Date().timeIntervalSince1970)
+        let epochMatchRemote = Item(name: "a file", folder: false, size: firstSize, version: "sftp:\(firstSize):644:\(nowSec)")
+        var epochUnchanged = Plan(title: "Sync", sync: true)
+        try epochUnchanged.compare(a, fakeRemote, items: localItems, existing: [epochMatchRemote])
+        precondition(epochUnchanged.changes.isEmpty)
+
+        // >8 MB unchanged file with SFTP v3 epoch timestamp must NOT be marked .replace
+        let bigLocalItem = Item(
+            name: "big.bin",
+            folder: false,
+            size: "\(chunk + 1024)",
+            version: "local:\(chunk + 1024):\(nowSec).0:1",
+            modified: Date(timeIntervalSince1970: Double(nowSec))
+        )
+        let bigRemoteEpoch = Item(
+            name: "big.bin",
+            folder: false,
+            size: "\(chunk + 1024)",
+            version: "sftp:\(chunk + 1024):644:\(nowSec)"
+        )
+        var bigEpochSync = Plan(title: "Sync", sync: true)
+        try bigEpochSync.compare(a, fakeRemote, items: [bigLocalItem], existing: [bigRemoteEpoch])
+        precondition(bigEpochSync.changes.isEmpty)
+
+        // Modified local file (same size, newer mtime by +10s) MUST still produce .replace
+        let olderRemoteEpoch = Item(name: "a file", folder: false, size: firstSize, version: "sftp:\(firstSize):644:\(nowSec - 10)")
+        var epochModified = Plan(title: "Sync", sync: true)
+        try epochModified.compare(a, fakeRemote, items: localItems, existing: [olderRemoteEpoch])
+        precondition(epochModified.changes.count == 1 && epochModified.changes[0].step == .replace)
+    }
+
+    // Regression: S3 LastModified ISO-8601 parsing, Item Codable + buildTree forwarding, and multipart >8 MB Sync
+    do {
+        let isoSamples = [
+            "1970-01-01T00:00:00Z",
+            "2024-02-29T23:59:59.500Z",
+            "2026-01-01T00:00:00.000Z",
+            "2026-12-28T04:15:30.123456Z",
+            "2026-06-15T12:34:56+00:00",
+            "2026-06-15T12:34:56-05:30",
+        ]
+        let refFmtFrac = ISO8601DateFormatter()
+        refFmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let refFmtPlain = ISO8601DateFormatter()
+        refFmtPlain.formatOptions = [.withInternetDateTime]
+        for s in isoSamples {
+            let parsed = parseISO8601Date(s)
+            let expected = refFmtFrac.date(from: s) ?? refFmtPlain.date(from: s)
+            precondition(parsed != nil && expected != nil && abs(parsed!.timeIntervalSince1970 - expected!.timeIntervalSince1970) < 0.001, "ISO-8601 mismatch for \(s)")
+        }
+        precondition(parseISO8601Date("") == nil)
+
+        // JSON decoding of Entry with and without "modified" + buildTree forwarding
+        let s3Json = #"{"name":"sub/video.bin","folder":false,"size":"9437184","version":"\"0123456789abcdef0123456789abcdef-2\"","modified":"2026-12-28T04:15:30.000Z"}"#
+        let decodedS3 = try JSONDecoder().decode(Item.self, from: Data(s3Json.utf8))
+        precondition(decodedS3.modified != nil)
+        let roundTripS3 = try JSONDecoder().decode(Item.self, from: JSONEncoder().encode(decodedS3))
+        precondition(roundTripS3.modified != nil && abs(roundTripS3.modified!.timeIntervalSince1970 - decodedS3.modified!.timeIntervalSince1970) < 0.01)
+        let treeBuilt = Place.buildTree(from: [decodedS3])
+        precondition(treeBuilt?["sub"]?.first?.modified == decodedS3.modified)
+
+        // Multipart >8 MB S3 Sync: unchanged skips in both directions; modified triggers .replace
+        let nowDate = Date()
+        let bigSize = "\(chunk + 2048)"
+        let localBig = Item(name: "video.bin", folder: false, size: bigSize, version: "local:\(bigSize):1.0:1", modified: nowDate)
+        let s3MultipartSame = Item(
+            name: "video.bin",
+            folder: false,
+            size: bigSize,
+            version: "\"0123456789abcdef0123456789abcdef-2\"",
+            modified: nowDate
+        )
+        var s3UpUnchanged = Plan(title: "Sync", sync: true)
+        try s3UpUnchanged.compare(a, fakeS3, items: [localBig], existing: [s3MultipartSame])
+        precondition(s3UpUnchanged.changes.isEmpty)
+
+        var s3DownUnchanged = Plan(title: "Sync", sync: true)
+        try s3DownUnchanged.compare(fakeS3, a, items: [s3MultipartSame], existing: [localBig])
+        precondition(s3DownUnchanged.changes.isEmpty)
+
+        // Local modified (+10s) -> Upload Sync must replace
+        let localBigNewer = Item(name: "video.bin", folder: false, size: bigSize, version: "local:\(bigSize):2.0:1", modified: nowDate.addingTimeInterval(10))
+        var s3UpModified = Plan(title: "Sync", sync: true)
+        try s3UpModified.compare(a, fakeS3, items: [localBigNewer], existing: [s3MultipartSame])
+        precondition(s3UpModified.changes.count == 1 && s3UpModified.changes[0].step == .replace)
+
+        // Remote modified (+10s) -> Download Sync must replace
+        let s3MultipartNewer = Item(
+            name: "video.bin",
+            folder: false,
+            size: bigSize,
+            version: "\"fedcba9876543210fedcba9876543210-2\"",
+            modified: nowDate.addingTimeInterval(10)
+        )
+        var s3DownModified = Plan(title: "Sync", sync: true)
+        try s3DownModified.compare(fakeS3, a, items: [s3MultipartNewer], existing: [localBig])
+        precondition(s3DownModified.changes.count == 1 && s3DownModified.changes[0].step == .replace)
+
+        // Single-part S3 object with mismatched MD5 ETag MUST still replace even when LastModified matches
+        let s3SingleMismatch = Item(
+            name: "a file",
+            folder: false,
+            size: firstSize,
+            version: "\"00000000000000000000000000000000\"",
+            modified: nowDate.addingTimeInterval(60)
+        )
+        var s3SingleSync = Plan(title: "Sync", sync: true)
+        try s3SingleSync.compare(a, fakeS3, items: localItems, existing: [s3SingleMismatch])
+        precondition(s3SingleSync.changes.count == 1 && s3SingleSync.changes[0].step == .replace)
+    }
+
     // Regression: cached sorting, filtering, precomputed Item fields, and listIdentity on PaneModel
     do {
         let pane = PaneModel()
