@@ -6,6 +6,9 @@ priv enum Operation {
     List,
     Browse,
     MakeDirectory,
+    RemoveEmpty,
+    Version,
+    Range { local: str, span: str, etag: str },
     Manage { kind: FileAction, value: str },
 }
 
@@ -38,6 +41,7 @@ priv fn dispatch(request: Request) -> Response needs { std.sys.Process, std.sys.
     }
 }
 
+@derive(std.Json)
 priv struct Entry { name: str, folder: bool, size: str = "", mode: str = "", link: bool = false }
 priv struct Response { text: str = "", items: Vec<Entry> = [] }
 

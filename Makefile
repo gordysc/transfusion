@@ -48,14 +48,19 @@ $(SECTIONS:%=%/help): %/help:
 app/deps:
 	blood pkg fetch
 
+## app/workspace: build the native multi-connection window
+.PHONY: app/workspace
+app/workspace:
+	sh macos/workspace/build.sh
+
 ## app/build: build ./transfusion
 .PHONY: app/build
-app/build: app/deps
+app/build: app/deps app/workspace
 	blood build
 
 ## app/release: build an optimized ./transfusion
 .PHONY: app/release
-app/release: app/deps
+app/release: app/deps app/workspace
 	blood build --release
 
 ## app/bundle: build a double-clickable Transfusion.app for macOS
@@ -77,7 +82,7 @@ app/run: app/build
 .PHONY: app/clean
 app/clean:
 	rm -f ./transfusion
-	rm -rf ./Transfusion.app
+	rm -rf ./Transfusion.app ./Workspace.app
 
 # ==================================================================================== #
 # DOCKER
@@ -121,6 +126,11 @@ docker/rustfs-test: docker/rustfs-up app/build
 .PHONY: docker/manage-test
 docker/manage-test: docker/up docker/rustfs-up app/build
 	sh docker/test-management.sh
+
+## docker/workspace-test: check sync, transfers, editing and recovery on both servers
+.PHONY: docker/workspace-test
+docker/workspace-test: docker/up docker/rustfs-up app/build
+	TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace
 
 ## docker/down: stop both servers and preserve data and host keys
 .PHONY: docker/down

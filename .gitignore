@@ -11,3 +11,4 @@
 /.dev/sftp/
 /.dev/rustfs/
 .DS_Store
+/Workspace.app/

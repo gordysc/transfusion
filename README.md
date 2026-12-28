@@ -36,6 +36,8 @@ Run `make` to list every target. Start reading here:
 
 ## Learn more
 
+- [Workspace](docs/workspace.md) for tabs, sync, remote editing, Finder and resumable transfers. The native workspace requires macOS 14 and Swift.
+
 - [Using the app](docs/using-the-app.md): connecting, transferring and managing files
 - [Command line](docs/command-line.md): scripting transfers
 - [Development](docs/development.md): local servers, tests and adding a storage provider

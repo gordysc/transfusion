@@ -57,6 +57,13 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
         },
         .List => "ls -la $remote",
         .Browse => "cd $remote\n@ls -lan",
+        .Version | .Range { .. } => fail Invalid { message: "Range reads require S3" },
+        .RemoveEmpty => {
+            if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
+                fail Invalid { message: "Unsafe directory path" }
+            }
+            "rmdir $remote"
+        },
         .MakeDirectory => "mkdir $remote",
         .Manage { kind, value } => {
             if path == "/" || path == "." || path.contains("*") || path.contains("?") || path.contains("[") || path.contains("\\") {
