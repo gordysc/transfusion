@@ -10,7 +10,7 @@ endef
 
 # $(call print_targets,<prefix>): print matching ## descriptions with target names in cyan
 define print_targets
-	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|app/install|test/workspace|test/workspace-build):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
+	@sed -n 's/^## //p' $(MAKEFILE_LIST) | grep '^$(1)' | grep -Ev '$(if $(WGPU),^(app/workspace|app/bundle|app/dmg|app/install|test/dmg|test/workspace|test/workspace-build):,^$$)' | awk -F': ' '{ printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2 }'
 endef
 
 # ==================================================================================== #
@@ -104,6 +104,11 @@ app/bundle: app/release
 	sh macos/bundle.sh
 
 INSTALL_DIR ?= /Applications
+
+## app/dmg: build and verify a universal macOS disk image in dist/
+.PHONY: app/dmg
+app/dmg: app/deps
+	sh macos/dmg.sh
 
 ## app/install: build and install Transfusion.app on macOS (INSTALL_DIR defaults to /Applications)
 .PHONY: app/install
@@ -268,6 +273,11 @@ test/integration: app/build
 	uv run --script tests/sftp.py
 
 ifdef WORKSPACE_TEST
+## test/dmg: mount the existing disk image and test packaged SFTP and WebDAV (requires uv)
+.PHONY: test/dmg
+test/dmg: app/deps
+	sh tests/dmg.sh
+
 ## test/workspace-click: check macOS file selection in a temporary window
 .PHONY: test/workspace-click
 test/workspace-click:

@@ -1,6 +1,25 @@
 # Transfusion on macOS
 
-On macOS 14 or later, each new tab opens with **New connection**. Choose
+## Install on macOS 14.4 or later
+
+Download **Transfusion-universal.dmg** from [GitHub Releases](https://github.com/gordysc/transfusion/releases).
+Open it, drag Transfusion onto Applications, eject the disk image and open the app
+from Applications. The same build runs on Apple silicon and Intel Macs.
+
+These builds are ad hoc signed and **not notarized by Apple**. If macOS cannot
+verify the developer, follow [Apple’s guidance](https://support.apple.com/en-us/102445).
+Only use **System Settings → Privacy & Security → Open Anyway** if you trust the download.
+
+SFTP works with the SSH tools included in macOS. Install other tools as needed.
+
+- FTP, FTPS and WebDAV use [Python 3](https://www.python.org/downloads/macos/).
+  The app looks in Homebrew’s standard locations and supports Apple’s developer tools.
+- [Cloud drives](drives.md) use Python 3 and rclone.
+- [S3-compatible storage](object-storage.md) uses AWS CLI v2. Azure Blob and Swift use rclone.
+
+## Connect
+
+Each new tab opens with **New connection**. Choose
 **SFTP**, **S3** (Amazon S3), or **WebDAV** (HTTPS). Open **More** for
 FTP, FTPS, WebDAV over HTTP, cloud drives, and other object storage providers.
 Enter the connection details and click **Connect**. You can also enter a

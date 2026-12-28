@@ -1,5 +1,24 @@
 namespace transfusion
 
+// Finder launches apps without the user's shell PATH. Avoid invoking the
+// /usr/bin/python3 developer tools installer stub on a clean Mac.
+priv fn helper_python(helper: str) -> str needs { std.sys.Fs, std.sys.Process } fails { TransferError } {
+    if helper.contains("/Contents/Resources/") {
+        for path in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+            if std.sys.Fs.exists(path) ?? false { return path.clone() }
+        }
+        let cmd = std.sys.command("/usr/bin/xcode-select")
+        cmd.args = ["-p"]
+        let tools = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail TransferError { message: "Install Python 3 from python.org and try again." },
+        }
+        if tools.status != (std.sys.Exit.Code { code: 0 }) {
+            fail TransferError { message: "Install Python 3 from python.org or run brew install python, then try again." }
+        }
+    }
+    "/usr/bin/python3"
+}
+
 priv enum BatchOp {
     Upload { local: str, recursive: bool },
     Download { local: str, recursive: bool },

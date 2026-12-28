@@ -726,10 +726,10 @@ priv struct DriveFallbackCall {
     value: str,
 }
 
-priv fn drive_python_fallback(call: DriveFallbackCall) -> Response needs { std.sys.Process } fails { TransferError, std.sys.IoError } {
+priv fn drive_python_fallback(call: DriveFallbackCall) -> Response needs { std.sys.Process, std.sys.Fs } fails { TransferError, std.sys.IoError } {
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? ""
     let helper = if dir.ends_with("/Contents/MacOS") { "$dir/../Resources/drives.py" } else { "$dir/helpers/drives.py" }
-    let cmd = std.sys.command("/usr/bin/python3")
+    let cmd = std.sys.command(helper_python(helper)?)
     cmd.args = ["-I", helper, call.scheme.clone(), call.bucket.clone(), call.key.clone(), call.action.clone(), call.value.clone()]
     let result = std.sys.Process.run_status(cmd)?
     if result.status != (std.sys.Exit.Code { code: 0 }) { fail TransferError { message: result.stderr.trim() } }

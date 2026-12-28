@@ -15,6 +15,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/sofia-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<script src="download.js" defer></script>
 <script src="copy.js" defer></script>
 </head>
 <body>
@@ -27,7 +28,7 @@
     <div class="intro">
       <p>Move files between your computer and your servers, buckets and cloud drives. A native app for macOS and Omarchy Linux.</p>
       <nav class="actions" aria-label="Get started">
-        <a class="button" href="#install">Build it</a>
+        <a class="button" href="#install">Get Transfusion</a>
         <a class="plain" href="https://github.com/gordysc/transfusion">View source on GitHub</a>
       </nav>
     </div>
@@ -86,11 +87,17 @@
 
   <section class="wrap install" id="install" aria-labelledby="build">
     <div class="copy">
-      <h2 id="build">Build it</h2>
-      <p>There are no downloads yet. Install <a href="https://blood-lang.org/">Blood</a> 0.0.25, then build from source.</p>
+      <h2 id="build">Install Transfusion</h2>
+      <nav class="actions" aria-label="Mac download">
+        <a class="button" id="download" href="https://github.com/gordysc/transfusion/releases">Check GitHub releases</a>
+        <span>Intel and Apple silicon · macOS 14.4 or later</span>
+      </nav>
+      <p>Open the DMG and drag Transfusion to Applications. These builds aren’t notarized by Apple.
+        Read the <a href="https://github.com/gordysc/transfusion/blob/main/docs/workspace.md">Mac setup guide</a> before opening the app.</p>
+      <p>To build from source, install <a href="https://blood-lang.org/">Blood</a> 0.0.25 and follow the steps below.</p>
     </div>
     <div class="steps">
-      <h3>macOS 14 or later</h3>
+      <h3>Build on Apple silicon</h3>
       <div class="commands">
         <div class="commands-head">
           <p id="macos-tools">Install Apple's command line tools, if you don't have them.</p>
@@ -110,7 +117,7 @@ make app/install</code></pre>
       <p>This puts Transfusion in your Applications folder.</p>
     </div>
     <div class="steps">
-      <h3>Omarchy</h3>
+      <h3>Build on Omarchy</h3>
       <div class="commands">
         <div class="commands-head">
           <p id="omarchy-build">Install the packages and build the app.</p>
@@ -125,7 +132,7 @@ make app/open</code></pre>
       </div>
       <p>You need a working Vulkan driver. The first build downloads its renderer.</p>
     </div>
-    <p class="extra">S3 and compatible storage also need AWS CLI v2. Cloud drives need rclone.</p>
+    <p class="extra">FTP, FTPS and WebDAV use Python 3. Cloud drives use Python 3 and rclone. S3 and compatible storage use AWS CLI v2.</p>
   </section>
 </main>
 

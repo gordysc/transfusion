@@ -1,0 +1,43 @@
+name: macOS release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.25
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=blood-0.0.25-macos-arm64.tar.gz
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive" -o "$archive"
+          echo "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  $archive" | shasum -a 256 -c -
+          mkdir blood-tools
+          tar -xzf "$archive" -C blood-tools
+          echo "$PWD/blood-tools" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          make check/types test/unit test/workspace
+      - name: Build universal disk image
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: make app/dmg
+      - name: Test packaged SFTP and WebDAV
+        run: |
+          if ! command -v uv >/dev/null; then brew install uv; fi
+          make test/dmg
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/Transfusion-universal.dmg dist/SHA256SUMS \
+            --verify-tag --title "Transfusion $GITHUB_REF_NAME" --generate-notes \
+            --notes-file macos/release-notes.md

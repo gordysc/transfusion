@@ -112,6 +112,7 @@ figcaption { margin-top: 1.5rem; color: var(--soft); max-width: 60ch; }
   scroll-margin-top: 3rem;
 }
 .install .copy, .install .extra { grid-column: 1 / -1; }
+.install .actions { margin-top: 1rem; }
 .commands { margin-top: 1rem; }
 .commands + .commands { margin-top: 1.75rem; }
 .commands-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
