@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Every push to main runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system packages
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends \
+            bubblewrap clang lld unzip openssh-client \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev
+      - name: Allow Bubblewrap to create user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --bind / / true
+      - name: Install Blood
+        timeout-minutes: 5
+        run: sh .github/scripts/install-blood.sh
+      - name: Fetch Blood packages
+        timeout-minutes: 5
+        run: make app/deps
+      - name: Check types
+        run: make check/types
+      - name: Lint
+        run: make check/lint
+      - name: Unit tests
+        run: make test/unit
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Integration tests
+        run: make test/integration
+
+  macos:
+    name: macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        timeout-minutes: 5
+        run: sh .github/scripts/install-blood.sh
+      - name: Fetch Blood packages
+        timeout-minutes: 5
+        run: make app/deps
+      - name: Build the Swift workspace
+        run: make app/workspace
+      - name: Build the app
+        run: make app/bundle
+      - name: Test the workspace
+        run: make test/workspace
