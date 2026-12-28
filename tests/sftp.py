@@ -12,7 +12,8 @@ from tempfile import TemporaryDirectory
 
 import asyncssh
 
-BINARY = Path(__file__).resolve().parents[1] / "transfusion"
+PROJECT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("TRANSFUSION_DOCKER_BINARY", PROJECT / "transfusion")).resolve()
 
 
 async def exercise(root):
@@ -94,7 +95,7 @@ echo "mock \$ecret ' test"
         helper.chmod(0o700)
         gui = await asyncio.create_subprocess_exec(
             "blood", "test", "-k", "desktop SFTP round trip", "--show-output",
-            cwd=BINARY.parent, env=dict(os.environ, TRANSFUSION_TEST_DIR=str(root),
+            cwd=PROJECT, env=dict(os.environ, TRANSFUSION_TEST_DIR=str(root),
                 TRANSFUSION_TEST_PORT=str(port), BLOOD_NO_VERDICT_CACHE="1"),
         )
         assert await gui.wait() == 0
@@ -391,7 +392,7 @@ echo "mock \$ecret ' test"
         key_copy.chmod(0o600)
         mgmt = await asyncio.create_subprocess_exec(
             "blood", "test", "-k", "persistent desktop SFTP management", "--show-output",
-            cwd=BINARY.parent,
+            cwd=PROJECT,
             env=dict(
                 os.environ,
                 TF_PERSISTENT_SFTP_DIR=str(root),

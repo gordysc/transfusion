@@ -1,12 +1,14 @@
 #!/bin/sh
 set -eu
 
-contents=Transfusion.app/Contents
+bin=${1:-.}
+app=${2:-Transfusion.app}
+contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 rm -rf "$contents/MacOS/Workspace.app"
-install -m 755 transfusion-ui "$contents/MacOS/transfusion-ui"
+install -m 755 "$bin/transfusion-ui" "$contents/MacOS/transfusion-ui"
 cp macos/Info.plist "$contents/"
-install -m 755 transfusion "$contents/MacOS/transfusion"
+install -m 755 "$bin/transfusion" "$contents/MacOS/transfusion"
 install -m 755 macos/askpass "$contents/Resources/askpass"
 
 install -m 644 helpers/drives.py "$contents/Resources/drives.py"
@@ -20,7 +22,8 @@ mkdir "$icons"
 sips -z 512 512 assets/icon.png --out "$icons/icon_512x512.png" >/dev/null
 sips -z 1024 1024 assets/icon.png --out "$icons/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$icons" -o "$contents/Resources/Transfusion.icns"
-codesign --force --sign - Transfusion.app
-codesign --verify --strict Transfusion.app
+codesign --force --sign - "$contents/MacOS/transfusion"
+codesign --force --sign - "$app"
+codesign --verify --strict --deep "$app"
 # macOS caches icons by the bundle's modification date, which changes inside it leave alone.
-touch Transfusion.app
+touch "$app"

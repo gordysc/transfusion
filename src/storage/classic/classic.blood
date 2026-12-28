@@ -115,8 +115,9 @@ priv fn classic_dir_private(sock_path: str) -> bool needs { std.sys.Fs } {
     st.kind == .Dir && st.mode != 0u16 && (st.mode & 63u16) == 0u16
 }
 
-priv fn classic_start_daemon(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/python3")
+priv fn classic_start_daemon(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let python = helper_python(helper) catch { TransferError { .. } => return false }
+    let cmd = std.sys.command(python)
     cmd.args = ["-I", helper.clone(), "--daemon", sock_path.clone(), scheme.clone(),
         server.host.clone(), server.port.clone(), server.user.clone()]
     cmd.timeout_ns = 10_000_000_000
@@ -131,7 +132,7 @@ priv fn classic_unlink_if_dead(sock_path: str) needs { std.sys.Unix, std.sys.Net
     }
 }
 
-priv fn classic_connect_or_start(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> Option<std.os.Fd> needs { std.sys.Process, std.sys.Unix } {
+priv fn classic_connect_or_start(helper: str, sock_path: str, scheme: str, server: ClassicAddress) -> Option<std.os.Fd> needs { std.sys.Process, std.sys.Fs, std.sys.Unix } {
     match try std.sys.Unix.connect(sock_path) {
         .Ok { value } => return .Some(move value),
         .Err { .. } => (),
@@ -243,8 +244,8 @@ priv fn classic_oneshot(
     operation: Operation,
     action: str,
     value: str,
-) -> Response needs { std.sys.Process } fails { TransferError, std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/python3")
+) -> Response needs { std.sys.Process, std.sys.Fs } fails { TransferError, std.sys.IoError } {
+    let cmd = std.sys.command(helper_python(helper)?)
     cmd.args = ["-I", helper.clone(), scheme.clone(), server.host.clone(), server.port.clone(), server.user.clone(),
         server.path.clone(), action.clone(), value.clone(), if prompt { "prompt" } else { "pipe" }]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
