@@ -48,6 +48,21 @@ func smokeTest() throws {
             .write(to: dir.appendingPathComponent("queue.json"))
         try QueueModel(dir).execute()
     }
+    let copies = try QueueModel(root.appendingPathComponent("copies"))
+    let desk = Desk(queue: copies)
+    let destination = try local.child("copies-target")
+    try destination.makeFolder()
+    desk.submitCopy(try Plan.build(a, destination, items: a.list(), mode: "Copy"))
+    precondition(desk.preview == nil && copies.running)
+    let copyDeadline = Date().addingTimeInterval(10)
+    while copies.running, Date() < copyDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    guard !copies.running, !copies.paused,
+          try destination.child("nested").child("two").fingerprint() == second.child("two").fingerprint()
+    else { throw Problem("Folder copy did not finish") }
+    try fm.removeItem(at: destination.child("a file").url)
+    desk.submitCopy(try Plan.build(a, destination, items: a.list(), mode: "Copy"))
+    precondition(desk.preview?.changes.count == 2 && !copies.running)
+
     let preview = try Plan.build(a, b, items: [], mode: "Sync")
     precondition(preview.approved(mirror: false).count == 3)
     try execute(preview.approved(mirror: false))

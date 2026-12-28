@@ -30,11 +30,14 @@ connection screen.
 - **⌘T** opens a tab. Each pane remembers its connection, selection, and
   history. Closing a tab leaves its queued work intact.
 - Select files or folders using Command or Shift and click the directional
-  **Upload**, **Download** or **Copy** button. **Actions** includes move, rename, duplicate and delete.
-  The preview includes hidden children. Moves copy first, then check the
+  **Upload**, **Download** or **Copy** button. You can also drag files
+  or folders from Finder onto a remote list. Both methods queue copies
+  immediately after checking the destination, including hidden files in
+  selected folders. A replacement or conflict opens a preview of the entire
+  selection before anything is queued.
+- **Actions** includes move, rename, duplicate and delete. Moves copy first, then check the
   destination again before removing the source. Deletion is permanent.
-- Drag files or folders from Finder onto a remote list to preview a copy. Drag the
-  share icon beside a remote item to Finder to export it. Finder exports
+- Drag the share icon beside a remote item to Finder to export it. Finder exports
   use their own system progress and do not join the transfer queue.
 
 ## Synchronize
