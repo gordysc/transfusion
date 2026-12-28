@@ -111,6 +111,7 @@ priv fn batch_steps_to_daemon_ops(steps: Vec<BatchStep>) -> Vec<DaemonOp> fails 
             .Download { local, recursive } => DaemonOp { op: "get", remote: step.remote.clone(), local: local.clone(), recursive },
             .Delete => DaemonOp { op: "remove-file", remote: step.remote.clone() },
             .Permissions { mode } => DaemonOp { op: "set-mode", remote: step.remote.clone(), mode: mode.clone() },
+            .Version => DaemonOp { op: "version-of", remote: step.remote.clone() },
         }
         ops.push(move dop)
     }
@@ -316,7 +317,8 @@ priv fn daemon_handle_request(
         return DaemonResponse { ok: false, error: "SFTP session mismatch for socket" }
     }
     let (ep, opts) = daemon_start_options(start)
-    let idempotent = req.kind == "op" && (req.op.op == "entries" || req.op.op == "ls" || req.op.op == "version-of")
+    let idempotent = (req.kind == "op" && (req.op.op == "entries" || req.op.op == "ls" || req.op.op == "version-of"))
+        || req.kind == "batch-version"
 
     let attempt: u64 = 0u64
     while attempt < 2u64 {
@@ -336,7 +338,14 @@ priv fn daemon_handle_request(
             return DaemonResponse { ok: false, error: "SFTP session unavailable" }
         }
         let outcome = try {
-            if req.kind == "batch" {
+            if req.kind == "batch-version" {
+                let paths: Vec<str> = Vec.with_capacity(req.batch.len())
+                for bop in req.batch {
+                    paths.push(resolve_batch_remote_path(bop.remote, start.target, start.port)?)
+                }
+                let versions = sftp_batch_version(mut client, paths)?
+                DaemonResponse { ok: true, text: std.json.encode(versions) }
+            } else if req.kind == "batch" {
                 let results = sftp_execute_batch_on(mut client, req.batch, start.target, start.port)?
                 DaemonResponse { ok: true, results }
             } else {
@@ -617,6 +626,32 @@ priv fn daemon_roundtrip(fd: std.os.Fd, req: DaemonRequest) -> DaemonResponse ne
 
 priv fn daemon_execute(server: Endpoint, options: SftpOptions, operation: Operation) -> Response needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env } fails { Invalid, TransferError, std.sys.IoError } {
     if operation is .Batch { steps, stop_on_error } {
+        if !steps.is_empty() && steps[0].op is .Version {
+            for step in steps {
+                if !(step.op is .Version) {
+                    fail Invalid { message: "Cannot mix version checks with other batch operations." }
+                }
+            }
+            let ops = batch_steps_to_daemon_ops(steps)?
+            let fd = daemon_connect_or_start(server, options)?
+            defer std.sys.Net.close_quiet(move fd)
+            let req = DaemonRequest {
+                kind: "batch-version",
+                target: server.target.clone(),
+                port: server.port.clone(),
+                password: options.password,
+                identity: options.identity.clone(),
+                known_hosts: options.known_hosts.clone(),
+                askpass: options.askpass.clone(),
+                batch: ops,
+            }
+            let resp = daemon_roundtrip(fd, req)?
+            if !resp.ok {
+                if resp.invalid { fail Invalid { message: resp.error } }
+                fail TransferError { message: if resp.error.is_empty() { "SFTP batch version check failed" } else { resp.error } }
+            }
+            return Response { text: resp.text, completed: steps.len() }
+        }
         let ops = batch_steps_to_daemon_ops(steps)?
         let results = daemon_execute_batch(server, options, ops)?
         return batch_results_to_response(results, stop_on_error)

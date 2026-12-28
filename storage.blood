@@ -5,6 +5,7 @@ priv enum BatchOp {
     Download { local: str, recursive: bool },
     Delete,
     Permissions { mode: str },
+    Version,
 }
 
 priv struct BatchStep {
@@ -12,9 +13,24 @@ priv struct BatchStep {
     op: BatchOp,
 }
 
+@derive(std.Json)
 priv struct StepError {
     index: u64,
     message: str,
+}
+
+@derive(std.Json)
+priv struct BatchReport {
+    completed: u64,
+    failures: Vec<StepError>,
+}
+
+@derive(std.Json)
+priv struct BatchVersion {
+    ok: bool,
+    etag: str = "",
+    size: u64 = 0,
+    error: str = "",
 }
 
 priv enum Operation {

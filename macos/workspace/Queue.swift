@@ -15,6 +15,10 @@ private struct JournalRecord: Codable {
 
 enum Halt: Error { case paused, cancelled }
 
+func pathDepth(_ path: String) -> Int {
+    path.split(separator: "/").count
+}
+
 @Observable
 final class TransferRowState: Identifiable {
     let change: Change
@@ -502,57 +506,463 @@ final class QueueModel: @unchecked Sendable {
         }
     }
 
-    private func executeGroup(_ all: [Change]) throws {
-        for c in all where c.step == .mkdir {
-            try check()
-            try c.target.makeFolder()
-            try finish(c)
+    private struct StoreKey: Hashable {
+        let root: String
+        let flags: [String]
+        let session: UUID
+    }
+
+    private func runParallel(
+        _ items: [Change],
+        maxWorkers: Int = 4,
+        errors: Failures? = nil,
+        work: @escaping (Change) throws -> Void
+    ) throws {
+        guard !items.isEmpty else { return }
+        if items.count == 1 {
+            let c = items[0]
+            do {
+                try check()
+                try work(c)
+            } catch {
+                label(c, error is Halt ? "Paused" : "Failed")
+                if let errors { errors.record(error); return }
+                throw error
+            }
+            return
         }
-        let copies = all.filter { $0.source != nil }
-        if !copies.isEmpty {
-            // Only independent writes run together. Deletions wait for every copy.
-            let workers = min(4, copies.count)
+        let workers = min(maxWorkers, items.count)
+        let cursorLock = NSLock()
+        var nextIndex = 0
+        let localErrors = errors ?? Failures()
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            while true {
+                if localErrors.hasError || self.lock.withLock({ self.stop != nil }) { return }
+                let idx: Int? = cursorLock.withLock {
+                    guard nextIndex < items.count else { return nil }
+                    let i = nextIndex
+                    nextIndex += 1
+                    return i
+                }
+                guard let i = idx else { return }
+                let c = items[i]
+                do {
+                    try self.check()
+                    try work(c)
+                } catch {
+                    self.label(c, error is Halt ? "Paused" : "Failed")
+                    localErrors.record(error)
+                    return
+                }
+            }
+        }
+        if errors == nil {
+            if let error = localErrors.first { throw error }
+            try check()
+        }
+    }
+
+    private func verifyMoveCopy(_ c: Change) throws {
+        if let copy = c.movedTo {
+            guard let stamp = lock.withLock({ pendingByID[c.id]?.verifiedCopy }),
+                  try copy.fingerprint() == stamp
+            else { throw Problem("Moved copy changed or is missing. Kept the original.") }
+        }
+    }
+
+    private func executeS3DeleteBatch(_ items: [Change], errors: Failures) throws {
+        guard let anchor = items.first?.target else { return }
+        try check()
+
+        // Step 1: verify move copies and filter out any stale/modified targets BEFORE batch delete.
+        let byParent = Dictionary(grouping: items, by: { $0.target.parent })
+        let parentOrder = byParent.keys.sorted { $0.path < $1.path }
+        let verifiedLock = NSLock()
+        var verifiedByID = [UUID: Change]()
+
+        let bulkParents = parentOrder.filter { (byParent[$0]?.count ?? 0) >= 4 }
+        let smallItems = parentOrder.filter { (byParent[$0]?.count ?? 0) < 4 }.flatMap { byParent[$0] ?? [] }
+
+        if !bulkParents.isEmpty {
+            let workers = min(4, bulkParents.count)
             let cursorLock = NSLock()
-            var nextIndex = 0
-            let errors = Failures()
+            var nextParent = 0
             DispatchQueue.concurrentPerform(iterations: workers) { _ in
                 while true {
-                    if errors.hasError || self.lock.withLock({ self.stop != nil }) { return }
+                    if self.lock.withLock({ self.stop != nil }) { return }
                     let idx: Int? = cursorLock.withLock {
-                        guard nextIndex < copies.count else { return nil }
-                        let i = nextIndex
-                        nextIndex += 1
+                        guard nextParent < bulkParents.count else { return nil }
+                        let i = nextParent
+                        nextParent += 1
                         return i
                     }
                     guard let i = idx else { return }
-                    let c = copies[i]
+                    let parent = bulkParents[i]
+                    let children = byParent[parent] ?? []
                     do {
                         try self.check()
-                        try self.transfer(c)
-                        try self.finish(c)
+                        let listed = try parent.list(sorted: false)
+                        var byName = [String: Item](minimumCapacity: listed.count)
+                        for entry in listed { byName[entry.name] = entry }
+                        for c in children {
+                            do {
+                                try self.check()
+                                try self.verifyMoveCopy(c)
+                                if let expected = c.before {
+                                    guard let item = byName[c.target.leaf],
+                                          !item.folder, !item.link,
+                                          item.versionToken == expected
+                                    else { throw Problem("Destination changed. Preview again: " + c.target.address) }
+                                } else {
+                                    try c.target.check(nil)
+                                }
+                                verifiedLock.withLock { verifiedByID[c.id] = c }
+                            } catch {
+                                self.label(c, error is Halt ? "Paused" : "Failed")
+                                errors.record(error)
+                                if error is Halt { return }
+                            }
+                        }
                     } catch {
-                        self.label(c, error is Halt ? "Paused" : "Failed")
+                        for c in children {
+                            self.label(c, error is Halt ? "Paused" : "Failed")
+                        }
                         errors.record(error)
-                        return
+                        if error is Halt { return }
                     }
                 }
             }
-            if let error = errors.first { throw error }
             try check()
         }
-        for c in all where c.destructive {
-            try check()
-            if !c.target.local, c.target.path == "/" { throw Problem("Cannot delete root") }
-            if c.step == .delete {
-                if let copy = c.movedTo {
-                    guard let stamp = lock.withLock({ pendingByID[c.id]?.verifiedCopy }),
-                          try copy.fingerprint() == stamp
-                    else { throw Problem("Moved copy changed or is missing. Kept the original.") }
+
+        if !smallItems.isEmpty {
+            let workers = min(4, smallItems.count)
+            let cursorLock = NSLock()
+            var nextItem = 0
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while true {
+                    if self.lock.withLock({ self.stop != nil }) { return }
+                    let idx: Int? = cursorLock.withLock {
+                        guard nextItem < smallItems.count else { return nil }
+                        let i = nextItem
+                        nextItem += 1
+                        return i
+                    }
+                    guard let i = idx else { return }
+                    let c = smallItems[i]
+                    do {
+                        try self.check()
+                        try self.verifyMoveCopy(c)
+                        try c.target.check(c.before)
+                        verifiedLock.withLock { verifiedByID[c.id] = c }
+                    } catch {
+                        self.label(c, error is Halt ? "Paused" : "Failed")
+                        errors.record(error)
+                        if error is Halt { return }
+                    }
                 }
-                try c.target.check(c.before)
             }
-            try c.target.remove(folder: c.step == .rmdir)
-            try finish(c)
+            try check()
+        }
+
+        let verified = items.filter { verifiedByID[$0.id] != nil }
+        guard !verified.isEmpty else { return }
+
+        // Step 2: delete only verified objects in <=1,000-key batches.
+        var cursor = 0
+        while cursor < verified.count {
+            try check()
+            let start = cursor
+            var argBytes = 32
+            while cursor < verified.count && (cursor - start) < 1000 {
+                let itemBytes = verified[cursor].target.address.utf8.count + 2
+                if cursor > start && argBytes + itemBytes > 200_000 { break }
+                argBytes += itemBytes
+                cursor += 1
+            }
+            let chunk = Array(verified[start ..< cursor])
+            if chunk.count == 1 {
+                let c = chunk[0]
+                do {
+                    try runMonitored { try c.target.run(["remove-file", c.target.address], register: $0) }
+                    try check()
+                    try finish(c)
+                } catch {
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    label(c, "Failed")
+                    errors.record(error)
+                }
+                continue
+            }
+            do {
+                var report = BatchReport(completed: 0, failures: [])
+                try runMonitored { track in
+                    report = try anchor.runBatch(["remove-file"] + chunk.map(\.target.address), register: track)
+                }
+                if let halt = lock.withLock({ stop }) { throw halt }
+                var failedByIdx = [Int: String]()
+                for f in report.failures { failedByIdx[f.index] = f.message }
+                for (idx, c) in chunk.enumerated() {
+                    if let msg = failedByIdx[idx] {
+                        label(c, "Failed")
+                        errors.record(Problem(msg))
+                    } else {
+                        try finish(c)
+                    }
+                }
+            } catch let halt as Halt {
+                throw halt
+            } catch {
+                if let halt = lock.withLock({ stop }) { throw halt }
+                for c in chunk { label(c, "Failed") }
+                errors.record(error)
+                break
+            }
+        }
+    }
+
+    private func executeSftpDeleteBatch(_ items: [Change], errors: Failures) throws {
+        guard let anchor = items.first?.target else { return }
+        try check()
+
+        // Step 1: check move copies first so unverified move sources are never touched.
+        var candidates = [Change]()
+        candidates.reserveCapacity(items.count)
+        for c in items {
+            try check()
+            do {
+                try verifyMoveCopy(c)
+                candidates.append(c)
+            } catch {
+                label(c, "Failed")
+                errors.record(error)
+            }
+        }
+        guard !candidates.isEmpty else { return }
+
+        // Step 2: batch-verify `before` tokens via O(k) SFTP `version-of` over the warm ControlMaster.
+        var verified = [Change]()
+        verified.reserveCapacity(candidates.count)
+        var vCursor = 0
+        while vCursor < candidates.count {
+            try check()
+            let start = vCursor
+            var argBytes = 32
+            while vCursor < candidates.count && (vCursor - start) < 200 {
+                let itemBytes = candidates[vCursor].target.address.utf8.count + 2
+                if vCursor > start && argBytes + itemBytes > 128_000 { break }
+                argBytes += itemBytes
+                vCursor += 1
+            }
+            let slice = Array(candidates[start ..< vCursor])
+            let withExpected = slice.filter { $0.before != nil }
+            let withoutExpected = slice.filter { $0.before == nil }
+
+            for c in withoutExpected {
+                do {
+                    try check()
+                    try c.target.check(nil)
+                    verified.append(c)
+                } catch {
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    label(c, "Failed")
+                    errors.record(error)
+                }
+            }
+
+            if withExpected.count == 1 {
+                let c = withExpected[0]
+                do {
+                    try check()
+                    try c.target.check(c.before)
+                    verified.append(c)
+                } catch {
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    label(c, "Failed")
+                    errors.record(error)
+                }
+            } else if withExpected.count >= 2 {
+                do {
+                    var versions = [BatchVersion]()
+                    try runMonitored { track in
+                        versions = try anchor.versionsBatch(withExpected.map(\.target), register: track)
+                    }
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    for (idx, c) in withExpected.enumerated() {
+                        let v = versions[idx]
+                        if v.ok, let expected = c.before, v.etag == expected,
+                           (c.size <= 0 || v.size == c.size)
+                        {
+                            verified.append(c)
+                        } else {
+                            label(c, "Failed")
+                            errors.record(Problem("Destination changed. Preview again: " + c.target.address))
+                        }
+                    }
+                } catch let halt as Halt {
+                    throw halt
+                } catch {
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    for c in withExpected { label(c, "Failed") }
+                    errors.record(error)
+                    break
+                }
+            }
+        }
+        guard !verified.isEmpty else { return }
+
+        // Step 3: batch-remove verified SFTP files and attribute any partial failures accurately.
+        var dCursor = 0
+        while dCursor < verified.count {
+            try check()
+            let start = dCursor
+            var argBytes = 32
+            while dCursor < verified.count && (dCursor - start) < 200 {
+                let itemBytes = verified[dCursor].target.address.utf8.count + 2
+                if dCursor > start && argBytes + itemBytes > 128_000 { break }
+                argBytes += itemBytes
+                dCursor += 1
+            }
+            let chunk = Array(verified[start ..< dCursor])
+            if chunk.count == 1 {
+                let c = chunk[0]
+                do {
+                    try runMonitored { try c.target.run(["remove-file", c.target.address], register: $0) }
+                    try check()
+                    try finish(c)
+                } catch {
+                    if let halt = lock.withLock({ stop }) { throw halt }
+                    label(c, "Failed")
+                    errors.record(error)
+                }
+                continue
+            }
+            do {
+                var report = BatchReport(completed: 0, failures: [])
+                try runMonitored { track in
+                    report = try anchor.runBatch(["remove-file"] + chunk.map(\.target.address), register: track)
+                }
+                if let halt = lock.withLock({ stop }) { throw halt }
+                var failedByIdx = [Int: String]()
+                for f in report.failures { failedByIdx[f.index] = f.message }
+                for (idx, c) in chunk.enumerated() {
+                    if let msg = failedByIdx[idx] {
+                        label(c, "Failed")
+                        errors.record(Problem(msg))
+                    } else {
+                        try finish(c)
+                    }
+                }
+            } catch let halt as Halt {
+                throw halt
+            } catch {
+                if let halt = lock.withLock({ stop }) { throw halt }
+                for c in chunk { label(c, "Failed") }
+                errors.record(error)
+                break
+            }
+        }
+    }
+
+    private func executeGroup(_ all: [Change]) throws {
+        // Phase 1: create directories in depth order (shallower first), parallel within each depth for remotes.
+        let mkdirs = all.filter { $0.step == .mkdir }
+        if !mkdirs.isEmpty {
+            let byDepth = Dictionary(grouping: mkdirs) { pathDepth($0.target.path) }
+            for depth in byDepth.keys.sorted() {
+                let level = byDepth[depth] ?? []
+                let workers = level.allSatisfy(\.target.local) ? 1 : 4
+                try runParallel(level, maxWorkers: workers) { c in
+                    try c.target.makeFolder()
+                    try self.finish(c)
+                }
+            }
+        }
+
+        // Phase 2: independent writes run together; all deletions wait for every copy.
+        let copies = all.filter { $0.source != nil }
+        if !copies.isEmpty {
+            try runParallel(copies) { c in
+                try self.transfer(c)
+                try self.finish(c)
+            }
+        }
+
+        // Phase 3: file deletions (batched for S3 & SFTP, parallel 4 workers for others).
+        let deletes = all.filter { $0.step == .delete }
+        if !deletes.isEmpty {
+            for c in deletes {
+                if !c.target.local, c.target.path == "/" || c.target.path == "/~" {
+                    throw Problem("Cannot delete root")
+                }
+            }
+            var s3Groups = [StoreKey: [Change]]()
+            var s3Order = [StoreKey]()
+            var sftpGroups = [StoreKey: [Change]]()
+            var sftpOrder = [StoreKey]()
+            var nonBatched = [Change]()
+
+            for c in deletes {
+                if c.target.s3 {
+                    let key = StoreKey(root: c.target.root, flags: c.target.flags, session: c.target.session)
+                    if s3Groups[key] == nil { s3Order.append(key) }
+                    s3Groups[key, default: []].append(c)
+                } else if c.target.sftp && !c.target.hasSftpGlob && c.target.address.utf8.count <= 1900 {
+                    let key = StoreKey(root: c.target.root, flags: c.target.flags, session: c.target.session)
+                    if sftpGroups[key] == nil { sftpOrder.append(key) }
+                    sftpGroups[key, default: []].append(c)
+                } else {
+                    nonBatched.append(c)
+                }
+            }
+
+            let deleteErrors = Failures()
+            for key in s3Order {
+                let group = s3Groups[key] ?? []
+                if group.count >= 2 {
+                    try executeS3DeleteBatch(group, errors: deleteErrors)
+                } else {
+                    nonBatched.append(contentsOf: group)
+                }
+            }
+            for key in sftpOrder {
+                let group = sftpGroups[key] ?? []
+                if group.count >= 2 {
+                    try executeSftpDeleteBatch(group, errors: deleteErrors)
+                } else {
+                    nonBatched.append(contentsOf: group)
+                }
+            }
+            if !nonBatched.isEmpty {
+                let workers = nonBatched.allSatisfy(\.target.local) ? 1 : 4
+                try runParallel(nonBatched, maxWorkers: workers, errors: deleteErrors) { c in
+                    try self.verifyMoveCopy(c)
+                    try c.target.check(c.before)
+                    try c.target.remove(folder: false)
+                    try self.finish(c)
+                }
+            }
+            if let error = deleteErrors.first { throw error }
+            try check()
+        }
+
+        // Phase 4: remove empty folders in reverse depth order (deepest first), parallel within each depth for remotes.
+        let rmdirs = all.filter { $0.step == .rmdir }
+        if !rmdirs.isEmpty {
+            for c in rmdirs {
+                if !c.target.local, c.target.path == "/" || c.target.path == "/~" {
+                    throw Problem("Cannot delete root")
+                }
+            }
+            let byDepth = Dictionary(grouping: rmdirs) { pathDepth($0.target.path) }
+            for depth in byDepth.keys.sorted(by: >) {
+                let level = byDepth[depth] ?? []
+                let workers = level.allSatisfy(\.target.local) ? 1 : 4
+                try runParallel(level, maxWorkers: workers) { c in
+                    try c.target.remove(folder: true)
+                    try self.finish(c)
+                }
+            }
         }
     }
 

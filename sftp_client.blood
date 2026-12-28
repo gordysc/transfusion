@@ -1089,6 +1089,56 @@ priv fn sftp_duplicate(mut c: SftpClient, src_path: str, dst_path: str) needs { 
 
 // --- Cross-file pipelined batch primitives (1-3 RTTs for 15-50+ ops!) ---
 
+priv fn sftp_batch_version(mut c: SftpClient, paths: Vec<str>) -> Vec<BatchVersion> needs { std.sys.Clock } fails { Invalid, TransferError } {
+    let n = paths.len()
+    for i in 0u64..n {
+        check_sftp_path(paths[i])?
+        let _ = split_sftp_file(paths[i])?
+    }
+    let out: Vec<BatchVersion> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(BatchVersion { ok: false, error: "Remote file not found" }) }
+    let sent: u64 = 0u64
+    let in_flight: Map<u32, u64> = Map.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while sent < n || !in_flight.is_empty() {
+        tx.clear()
+        while sent < n && in_flight.len() < SFTP_PIPELINE_DEPTH {
+            let id = sftp_next_id(mut c)
+            encode_lstat(mut tx, id, paths[sent])?
+            in_flight.insert(id, sent)
+            sent += 1u64
+        }
+        if !tx.is_empty() { sftp_write_all(mut c, tx.view_of())? }
+        while !in_flight.is_empty() && (sent == n || in_flight.len() >= SFTP_PIPELINE_DEPTH) {
+            let pkt = sftp_read_packet(mut c, c.io_timeout_ns)?
+            if pkt.kind == FXP_ATTRS {
+                let (rid, attrs) = decode_attrs_reply(pkt.payload.view_of())?
+                let .Some(idx) = in_flight.remove(rid) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP reply ID in batch version" }
+                }
+                if attrs_is_folder(attrs, "") || attrs_is_link(attrs, "") {
+                    out[idx] = BatchVersion { ok: false, error: "Expected a regular remote file" }
+                } else {
+                    out[idx] = BatchVersion { ok: true, etag: attrs_version_tag(attrs, ""), size: attrs.size }
+                }
+            } else if pkt.kind == FXP_STATUS {
+                let st = decode_status(pkt.payload.view_of())?
+                let .Some(idx) = in_flight.remove(st.id) else {
+                    c.broken = true
+                    fail TransferError { message: "Unexpected SFTP status ID in batch version" }
+                }
+                out[idx] = BatchVersion { ok: false, error: sftp_status_error(st).message }
+            } else {
+                c.broken = true
+                fail TransferError { message: "Expected SFTP attrs or status in batch version" }
+            }
+        }
+    }
+    out
+}
+
 priv fn sftp_batch_set_mode(mut c: SftpClient, paths: Vec<str>, modes: Vec<str>) -> Vec<str> needs { std.sys.Clock } fails { Invalid, TransferError } {
     let n = paths.len()
     let parsed_modes: Vec<u32> = Vec.with_capacity(n)
@@ -1715,6 +1765,17 @@ priv fn sftp_execute_on(mut c: SftpClient, path: str, operation: Operation) -> R
             Response {}
         },
         .Batch { steps, stop_on_error } => {
+            if !steps.is_empty() && steps[0].op is .Version {
+                let paths: Vec<str> = Vec.with_capacity(steps.len())
+                for step in steps {
+                    if !(step.op is .Version) {
+                        fail Invalid { message: "Cannot mix version checks with other batch operations." }
+                    }
+                    paths.push(resolve_batch_remote_path(step.remote, c.key.target, c.key.port)?)
+                }
+                let versions = sftp_batch_version(mut c, paths)?
+                return Response { text: std.json.encode(versions), completed: versions.len() }
+            }
             let ops = batch_steps_to_daemon_ops(steps)?
             let results = sftp_execute_batch_on(mut c, ops, c.key.target, c.key.port)?
             batch_results_to_response(results, stop_on_error)

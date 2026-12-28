@@ -175,22 +175,46 @@ echo "mock \$ecret ' test"
             assert (root / "got one").read_bytes() == data
             assert (root / "got cafe").read_bytes() == data
 
-            # 3. Batched set-mode updates all valid files and reports partial failures accurately.
-            await run("set-mode",
+            # 3. Batched set-mode updates all valid files and reports structured partial failures accurately.
+            sm_out, _ = await run("set-mode",
                 url + "/incoming/batch one.bin", "640",
                 url + "/incoming/no-such-file", "640",
                 url + "/incoming/-batch", "600",
                 expected=1, extra_env=mux_env)
+            sm_report = json.loads(sm_out)
+            assert sm_report["completed"] == 2, sm_report
+            assert len(sm_report["failures"]) == 1 and sm_report["failures"][0]["index"] == 1, sm_report
             assert ((remote / "incoming/batch one.bin").stat().st_mode & 0o777) == 0o640
             assert ((remote / "incoming/-batch").stat().st_mode & 0o777) == 0o600
 
-            # 4. Batched remove-file removes all valid files and reports partial failures accurately.
-            await run("remove-file",
+            # 4. Batched version-of checks regular files, missing paths, folders and symlinks in one mux call.
+            (remote / "incoming/sym-dir").symlink_to(remote / "incoming")
+            bv_out, _ = await run("version-of",
+                url + "/incoming/batch one.bin",
+                url + "/incoming/no-such-file",
+                url + "/incoming",
+                url + "/incoming/sym-dir",
+                url + "/incoming/-batch",
+                extra_env=mux_env)
+            bv = json.loads(bv_out)
+            assert len(bv) == 5, bv
+            assert bv[0]["ok"] and bv[0]["size"] == len(data) and ":640:" in bv[0]["etag"], bv[0]
+            assert not bv[1]["ok"] and ("not found" in bv[1]["error"].lower() or "no such" in bv[1]["error"].lower()), bv[1]
+            assert not bv[2]["ok"] and "regular" in bv[2]["error"].lower(), bv[2]
+            assert not bv[3]["ok"] and "regular" in bv[3]["error"].lower(), bv[3]
+            assert bv[4]["ok"] and bv[4]["size"] == len(data) and ":600:" in bv[4]["etag"], bv[4]
+            (remote / "incoming/sym-dir").unlink()
+
+            # 5. Batched remove-file removes all valid files and reports structured partial failures accurately.
+            rm_out, _ = await run("remove-file",
                 url + "/incoming/batch one.bin",
                 url + "/incoming/no-such-file",
                 url + "/incoming/-batch",
                 url + "/incoming/batch café",
                 expected=1, extra_env=mux_env)
+            rm_report = json.loads(rm_out)
+            assert rm_report["completed"] == 3, rm_report
+            assert len(rm_report["failures"]) == 1 and rm_report["failures"][0]["index"] == 1, rm_report
             assert not (remote / "incoming/batch one.bin").exists()
             assert not (remote / "incoming/-batch").exists()
             assert not (remote / "incoming/batch café").exists()

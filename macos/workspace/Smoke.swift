@@ -676,6 +676,78 @@ func smokeTest() throws {
         precondition(copyWithSym.conflicts && copyWithSym.changes.contains { $0.step == .conflict && $0.target.leaf == "sym.txt" })
     }
 
+    // Regression: O(1) remote Place.check(nil) eligibility, error classification, depth-ordered mkdir/rmdir, and batch models
+    do {
+        for addr in [
+            "s3://bucket/dir/file.txt",
+            "sftp://box/dir/file.txt",
+            "sftp://box/~/notes.txt",
+            "https://dav.example/dir/file.txt",
+            "ftp://user@host/dir/file.txt",
+            "azure://container/dir/file.txt",
+            "dropbox://work/dir/file.txt",
+        ] {
+            let p = try Place.parse(addr)
+            precondition(p.supportsO1VersionCheck, "Expected O(1) version check for \(addr)")
+        }
+        for addr in [
+            "sftp://box/dir/file*.txt",
+            "sftp://box/dir/a?b",
+            "sftp://box/dir/a[1]",
+            "sftp://box/dir/a\\b",
+            "sftp://box/",
+            "sftp://box/~",
+        ] {
+            let p = try Place.parse(addr)
+            precondition(!p.supportsO1VersionCheck, "Expected fallback for \(addr)")
+        }
+        precondition(!local.supportsO1VersionCheck)
+        precondition(Place.isRemoteConflictError("Not a regular file"))
+        precondition(Place.isRemoteConflictError("Expected a regular remote object."))
+        precondition(Place.isRemoteNotFoundError("Remote file not found"))
+        precondition(Place.isRemoteNotFoundError("S3 object or bucket not found (404)."))
+        precondition(Place.isRemoteNotFoundError("WebDAV PROPFIND failed (404 Not Found)."))
+        precondition(Place.isRemoteNotFoundError("550 No such file or directory."))
+        precondition(!Place.isRemoteNotFoundError("550 Permission denied"))
+        precondition(!Place.isRemoteNotFoundError("Access denied"))
+
+        precondition(pathDepth("/") == 0 && pathDepth("/a") == 1 && pathDepth("/a/b/c") == 3 && pathDepth("/~/sub/deep") == 3)
+
+        // Depth-ordered mkdir (shallower first even when queued out of order) and rmdir (deepest first even when queued out of order)
+        let depthRoot = try local.child("depth-order")
+        let d1 = try depthRoot.child("a")
+        let d2 = try depthRoot.child("b")
+        let d2sub = try d2.child("c")
+        let outOfOrderMkdir = [
+            Change(step: .mkdir, target: d2sub),
+            Change(step: .mkdir, target: d2),
+            Change(step: .mkdir, target: d1),
+            Change(step: .mkdir, target: depthRoot),
+        ]
+        try execute(outOfOrderMkdir)
+        precondition(fm.fileExists(atPath: d2sub.path) && fm.fileExists(atPath: d1.path))
+
+        let outOfOrderRmdir = [
+            Change(step: .rmdir, target: depthRoot),
+            Change(step: .rmdir, target: d2),
+            Change(step: .rmdir, target: d1),
+            Change(step: .rmdir, target: d2sub),
+        ]
+        try execute(outOfOrderRmdir)
+        precondition(!fm.fileExists(atPath: depthRoot.path))
+
+        // BatchReport / BatchVersion decoding and applyPermissionBatch unsafe-name attribution
+        let report = try JSONDecoder().decode(BatchReport.self, from: Data(#"{"completed":2,"failures":[{"index":1,"message":"denied"}]}"#.utf8))
+        precondition(report.completed == 2 && report.failures.count == 1 && report.failures[0].index == 1)
+        let vers = try JSONDecoder().decode([BatchVersion].self, from: Data(#"[{"ok":true,"etag":"e1","size":5,"error":""},{"ok":false,"etag":"","size":0,"error":"Remote file not found"}]"#.utf8))
+        precondition(vers.count == 2 && vers[0].ok && !vers[1].ok)
+        let (emptyFailed, emptyReason) = applyPermissionBatch(parent: fakeRemote, batch: [])
+        precondition(emptyFailed.isEmpty && emptyReason.isEmpty)
+        let badTarget = PermissionTarget(Item(name: "../escape", folder: false, size: "1", mode: "644"))
+        let (badFailed, badReason) = applyPermissionBatch(parent: fakeRemote, batch: [(badTarget, "600")])
+        precondition(badFailed.count == 1 && badFailed[0].item.name == "../escape" && !badReason.isEmpty)
+    }
+
     guard ProcessInfo.processInfo.environment["TF_TEST_SERVERS"] == "1" else { return }
     var checkout = binary.deletingLastPathComponent()
     if checkout

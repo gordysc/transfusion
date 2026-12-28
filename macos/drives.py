@@ -80,6 +80,8 @@ class Drive:
                 fail("Access denied. Check sharing permissions and app consent for this account.")
             if config:
                 fail("Sign-in failed. Check browser consent and the selected account.")
+            if proc.returncode in (3, 4) or any(s in error for s in (b"object not found", b"directory not found", b"file not found")):
+                fail("Remote file not found.")
             fail("Transfer failed. Refresh the folder and check the path, access and network.")
         return proc.stdout
 
@@ -367,6 +369,13 @@ class Drive:
         name = parts[-1]
         target = "account:" + (folder + "/" if folder else "") + name
         local = str(Path(value).absolute())
+        if action == "version" and self.scheme not in ("gdrive", "box"):
+            data = self.run("lsjson", "--stat", "--no-mimetype", *flags, target)
+            row = json.loads(data)
+            if row.get("IsDir"):
+                fail("Expected a regular remote file.")
+            print(json.dumps(dict(etag=self.item_version(row), size=int(row.get("Size") or 0)), ensure_ascii=False))
+            return
         row = None
         if self.scheme == "gdrive" or action == "version":
             rows = self.children(folder, flags)
@@ -377,8 +386,10 @@ class Drive:
                 if row and TAG in name and action not in ("get", "version"):
                     fail("Rename duplicate items in Google Drive before modifying them.")
         if action == "version":
-            if not row or row["IsDir"]:
+            if not row:
                 fail("Remote file not found.")
+            if row["IsDir"]:
+                fail("Expected a regular remote file.")
             print(json.dumps(dict(etag=self.item_version(row), size=int(row.get("Size") or 0)), ensure_ascii=False))
             return
         if action == "get":

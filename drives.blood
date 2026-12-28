@@ -495,7 +495,7 @@ priv fn drive_try_rcd(scheme: str, account: str, parts: Vec<str>, action: str, v
                 let .Some(row) = parsed.item else {
                     return .Error { message: "Remote file not found." }
                 }
-                if row.IsDir { return .Error { message: "Remote file not found." } }
+                if row.IsDir { return .Error { message: "Expected a regular remote file." } }
                 let ver = FileVersion { etag: drive_item_version(row), size: std.num.max(row.Size, 0i64).to_u64() }
                 return .Done { response: Response { text: std.json.encode(ver) } }
             },
@@ -541,7 +541,7 @@ priv fn drive_try_rcd(scheme: str, account: str, parts: Vec<str>, action: str, v
 
     if action == "version" {
         let .Some(row) = row_opt else { return .Error { message: "Remote file not found." } }
-        if row.IsDir { return .Error { message: "Remote file not found." } }
+        if row.IsDir { return .Error { message: "Expected a regular remote file." } }
         let ver = FileVersion { etag: drive_item_version(row), size: std.num.max(row.Size, 0i64).to_u64() }
         return .Done { response: Response { text: std.json.encode(ver) } }
     }
