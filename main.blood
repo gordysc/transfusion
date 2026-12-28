@@ -260,7 +260,12 @@ pub fn main() -> u8 {
                     request.env_password = std.sys.Env.var("TRANSFUSION_PASSWORD")
                 }
             }
-            if !(request.operation is .Browse || request.operation is .BrowseTree) && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
+            let machine_output = request.drive_auth == "sftp-batch" ||
+                request.operation is .Browse ||
+                request.operation is .BrowseTree ||
+                request.operation is .Version ||
+                request.operation is .Batch { .. }
+            if !machine_output && (request.remote.starts_with("ftp://") || request.remote.starts_with("http://")) {
                 std.sys.Stdio.eprintln("Warning: credentials and data travel unencrypted.")
             }
             if request.drive_auth == "sftp-batch" {

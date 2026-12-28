@@ -709,6 +709,7 @@ priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
     let cur_key = ""
     let cur_size = "0"
     let cur_etag = ""
+    let cur_modified = ""
 
     while pos < n {
         let lt = xml.find_from("<", pos) ?? n
@@ -742,7 +743,7 @@ priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
             while ce > cs && (bs[ce - 1] == 32 || bs[ce - 1] == 9) { ce -= 1 }
             if in_contents && xml_slice_eq_local(xml, cs, ce, "Contents") {
                 if !cur_key.is_empty() {
-                    page.files.push([cur_key.clone(), cur_size.clone(), cur_etag.clone()])
+                    page.files.push([cur_key.clone(), cur_size.clone(), cur_etag.clone(), cur_modified.clone()])
                 }
                 in_contents = false
             } else if in_common_prefixes && xml_slice_eq_local(xml, cs, ce, "CommonPrefixes") {
@@ -771,6 +772,7 @@ priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
                 cur_key = ""
                 cur_size = "0"
                 cur_etag = ""
+                cur_modified = ""
                 continue
             }
             if xml_slice_eq_local(xml, name_start, name_end, "CommonPrefixes") {
@@ -804,6 +806,10 @@ priv fn parse_list_objects_xml(xml: str) -> ListPage fails { TransferError } {
             } else if xml_slice_eq_local(xml, name_start, name_end, "ETag") {
                 let end_lt = xml.find_from("<", pos) ?? n
                 cur_etag = xml_unescape_slice(xml, pos, end_lt).trim()
+                pos = end_lt
+            } else if xml_slice_eq_local(xml, name_start, name_end, "LastModified") {
+                let end_lt = xml.find_from("<", pos) ?? n
+                cur_modified = xml_unescape_slice(xml, pos, end_lt).trim()
                 pos = end_lt
             }
         } else if in_common_prefixes && xml_slice_eq_local(xml, name_start, name_end, "Prefix") {
@@ -2186,7 +2192,7 @@ priv fn execute_s3_direct(
                     let names: Vec<str> = []
                     let jobs: Vec<S3TransferJob> = []
                     for row in objects.files {
-                        if row.len() != 2 && row.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
+                        if row.len() < 2 || row.len() > 4 { fail Invalid { message: "Invalid S3 object entry." } }
                         let rel = relative_key(row[0], base)?
                         names.push(rel.clone())
                         if !rel.is_empty() && !rel.ends_with("/") {

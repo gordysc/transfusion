@@ -190,3 +190,53 @@ test "O(1) check_destination eligibility and error classification" {
     assert sections[1].trim().is_empty()
     assert (try sftp_version(sections[2])).is_err()
 }
+
+test "persistent desktop SFTP management checks destination in O(1)" {
+    provide { std.sys.Host, S3Https, std.tasks.PoolTasks } {
+        let slot: Option<SftpClient> = .None
+        defer close_opt_sftp_client(move slot)
+        let disc = run_job_persistent(Request { drive_auth: "sftp-disconnect", remote: "sftp://box/~", operation: .List, options: SftpOptions {} }, mut slot)
+        assert disc.error.is_empty() && slot.is_none()
+        assert can_check_version_o1("sftp://tester@127.0.0.1:22/big/renamed.txt")
+        let .Some(port) = std.sys.Env.var("TF_PERSISTENT_SFTP_PORT") else { return }
+        let root = std.sys.Env.var("TF_PERSISTENT_SFTP_DIR") ?? "/tmp"
+        let known = std.sys.Env.var("TF_PERSISTENT_SFTP_KNOWN") ?? "$root/known_hosts"
+        let opts = SftpOptions { identity: "$root/id_ed25519", known_hosts: known }
+        let base = "sftp://tester@127.0.0.1:$port/big"
+
+        // Warm persistent SFTP v3 session with a single O(1) version check.
+        let warm = run_job_persistent(Request { remote: "$base/target.txt", operation: .Version, options: opts.clone() }, mut slot)
+        assert warm.error.is_empty() && slot.is_some()
+
+        // 1. Existing file destination must be rejected cleanly via O(1) lstat.
+        let t0 = std.sys.Clock.now()
+        let clash = run_job_persistent(
+            Request { remote: "$base/target.txt", operation: .Manage { kind: .Duplicate, value: "$base/file_0000.txt" }, options: opts.clone() },
+            mut slot,
+        )
+        let t1 = std.sys.Clock.now()
+        assert clash.error.contains("already exists")
+
+        // 2. Existing folder destination (if present) must also be rejected cleanly.
+        if std.sys.Env.var("TF_PERSISTENT_CHECK_SUBDIR") is .Some(_) {
+            let dir_clash = run_job_persistent(
+                Request { remote: "$base/target.txt", operation: .Manage { kind: .Rename, value: "$base/subdir" }, options: opts.clone() },
+                mut slot,
+            )
+            assert dir_clash.error.contains("already exists")
+        }
+
+        // 3. Missing destination must succeed with Rename.
+        let t2 = std.sys.Clock.now()
+        let renamed = run_job_persistent(
+            Request { remote: "$base/target.txt", operation: .Manage { kind: .Rename, value: "$base/renamed.txt" }, options: opts.clone() },
+            mut slot,
+        )
+        let t3 = std.sys.Clock.now()
+        assert renamed.error.is_empty()
+
+        let clash_us = (t1 - t0) / 1000u64
+        let rename_us = (t3 - t2) / 1000u64
+        std.sys.Stdio.eprintln("METRIC:{\"collision_us\":$clash_us,\"rename_us\":$rename_us}")
+    }
+}

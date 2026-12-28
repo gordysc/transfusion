@@ -196,6 +196,32 @@ priv fn worker_dispatch(request: Request, mut sftp_slot: Option<SftpClient>) -> 
     dispatch_other(scheme, address, request)?
 }
 
+priv fn check_destination_persistent(job: Request, target: str, mut sftp_slot: Option<SftpClient>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, S3Https, std.tasks.Tasks } fails { Invalid, TransferError, std.sys.IoError } {
+    if can_check_version_o1(target) {
+        let exists = try {
+            let _ = worker_dispatch(Request { remote: target.clone(), secret: job.secret.clone(), env_password: job.env_password.clone(), ca_file: job.ca_file.clone(), no_daemon: job.no_daemon, operation: .Version, options: job.options.clone(), s3: job.s3.clone() }, mut sftp_slot)?
+            true
+        } catch {
+            TransferError { message } => {
+                if is_existing_non_regular_error(message) {
+                    fail TransferError { message: "Destination already exists. Choose a different name or folder." }
+                }
+                if is_missing_remote_error(message) { return }
+                fail TransferError { message }
+            },
+            _ => ?,
+        }
+        if exists { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
+        return
+    }
+    let parent = remote_parent(target)
+    let name = std.path.file_name(target) ?? ""
+    let listing = worker_dispatch(Request { remote: parent, secret: job.secret.clone(), env_password: job.env_password.clone(), ca_file: job.ca_file.clone(), no_daemon: job.no_daemon, operation: .Browse, options: job.options.clone(), s3: job.s3.clone() }, mut sftp_slot)?
+    for entry in listing.items {
+        if entry.name == name { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
+    }
+}
+
 priv fn run_job_persistent(job: Request, mut sftp_slot: Option<SftpClient>) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, S3Https, std.tasks.Tasks } {
     if job.drive_auth == "sftp-disconnect" {
         let old = std.mem.replace(mut sftp_slot, .None)
@@ -205,12 +231,7 @@ priv fn run_job_persistent(job: Request, mut sftp_slot: Option<SftpClient>) -> R
     try {
         if job.operation is .Manage { kind, value } {
             if kind == .Rename || kind == .Move || kind == .Duplicate {
-                let parent = remote_parent(value)
-                let name = std.path.file_name(value) ?? ""
-                let listing = worker_dispatch(Request { remote: parent, secret: job.secret.clone(), env_password: job.env_password.clone(), ca_file: job.ca_file.clone(), no_daemon: job.no_daemon, operation: .Browse, options: job.options.clone(), s3: job.s3.clone() }, mut sftp_slot)?
-                for entry in listing.items {
-                    if entry.name == name { fail TransferError { message: "Destination already exists. Choose a different name or folder." } }
-                }
+                check_destination_persistent(job, value, mut sftp_slot)?
             }
         }
         if !job.options.askpass.is_empty() && !job.remote.starts_with("sftp://") {

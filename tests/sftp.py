@@ -124,6 +124,8 @@ echo "mock \$ecret ' test"
         entries = json.loads(entries_out)
         match = next(e for e in entries if e["name"] == "two words.bin")
         assert match["version"].startswith(f"sftp:{len(data)}:"), match
+        ver_parts = match["version"].split(":")
+        assert len(ver_parts) == 4 and ver_parts[3].isdigit() and int(ver_parts[3]) > 1_000_000_000, match
         ver_out, _ = await run("version-of", url + "/~/incoming/two words.bin")
         ver = json.loads(ver_out)
         assert ver["etag"] == match["version"] and ver["size"] == len(data), (ver, match)
@@ -292,6 +294,79 @@ echo "mock \$ecret ' test"
         # Legacy fallback via TF_SFTP_LEGACY=1 remains functional
         leg_out, _ = await run("ls", url + "/incoming", extra_env={"TF_SFTP_LEGACY": "1"})
         assert b"two words.bin" in leg_out
+
+        # Persistent desktop SFTP management uses O(1) lstat check (collision on file/dir + rename).
+        big = remote / "big"
+        big.mkdir()
+        (big / "file_0000.txt").write_bytes(b"existing")
+        (big / "target.txt").write_bytes(b"hello")
+        (big / "subdir").mkdir()
+        key_copy = root / "id_ed25519"
+        key_copy.write_bytes(identity.read_bytes())
+        key_copy.chmod(0o600)
+        mgmt = await asyncio.create_subprocess_exec(
+            "blood", "test", "-k", "persistent desktop SFTP management", "--show-output",
+            cwd=BINARY.parent,
+            env=dict(
+                os.environ,
+                TF_PERSISTENT_SFTP_DIR=str(root),
+                TF_PERSISTENT_SFTP_PORT=str(port),
+                TF_PERSISTENT_SFTP_KNOWN=str(known),
+                TF_PERSISTENT_CHECK_SUBDIR="1",
+                BLOOD_NO_VERDICT_CACHE="1",
+            ),
+        )
+        assert await mgmt.wait() == 0
+        assert (big / "renamed.txt").read_bytes() == b"hello" and not (big / "target.txt").exists()
+
+        # Plain http:// WebDAV version-of returns clean JSON on stdout without unencrypted stderr warning.
+        import http.server
+        import threading
+
+        dav_body = b"plain-http-dav-payload"
+
+        class DavHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, fmt, *args):
+                pass
+            def do_PROPFIND(self):
+                cl = int(self.headers.get("Content-Length", "0"))
+                if cl > 0:
+                    self.rfile.read(cl)
+                xml = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/report.txt</D:href>'
+                    '<D:propstat><D:prop><D:resourcetype/>'
+                    f'<D:getcontentlength>{len(dav_body)}</D:getcontentlength>'
+                    '<D:getlastmodified>Mon, 28 Dec 2026 04:15:00 GMT</D:getlastmodified>'
+                    '<D:getetag>"dav-1"</D:getetag></D:prop>'
+                    '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>'
+                ).encode()
+                self.send_response(207)
+                self.send_header("Content-Type", "application/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(xml)))
+                self.end_headers()
+                self.wfile.write(xml)
+
+        dav_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DavHandler)
+        dav_srv.daemon_threads = True
+        dav_thread = threading.Thread(target=dav_srv.serve_forever, daemon=True)
+        dav_thread.start()
+        try:
+            dav_proc = await asyncio.create_subprocess_exec(
+                BINARY, "version-of", f"http://127.0.0.1:{dav_srv.server_address[1]}/dav/report.txt",
+                cwd=root,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            dav_out, dav_err = await asyncio.wait_for(dav_proc.communicate(), 15)
+            assert dav_proc.returncode == 0, (dav_out, dav_err)
+            assert b"Warning:" not in dav_err, dav_err
+            dav_ver = json.loads(dav_out)
+            assert dav_ver["size"] == len(dav_body) and dav_ver["etag"].startswith("dav:"), dav_ver
+        finally:
+            dav_srv.shutdown()
+            dav_srv.server_close()
+
         print("SFTP integration passed")
 
 
