@@ -84,6 +84,7 @@ priv struct Desktop {
     remote: Pane = Pane {},
     pending: Option<Request> = .None,
     confirm: Option<Request> = .None,
+    wake_fd: i32 = -1,
     creating: bool = false,
     folder: str = "",
     status: str = "Ready",
@@ -110,23 +111,62 @@ priv fn run_job(job: Request) -> Reply needs { std.sys.Process, std.sys.Fs } {
     }
 }
 
-priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>) needs { std.sys.Process, std.sys.Fs } {
+priv fn open_wake_pipe() -> (Option<std.os.Fd>, Option<std.os.Fd>, i32) needs { std.sys.Unix } {
+    match try std.sys.Unix.pair_nonblocking() {
+        .Ok((rd, wr)) => {
+            let fd = rd.borrow().raw_fd()
+            (.Some(move rd), .Some(move wr), fd)
+        },
+        .Err(_) => (.None, .None, -1),
+    }
+}
+
+priv fn close_wake_fd(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+}
+
+priv fn drain_wake(rd: std.os.Fd, mut buf: std.bytes.Bytes) needs { std.sys.Net } {
+    loop {
+        buf.clear()
+        let got = std.sys.Net.recv_upto(rd, mut buf, 64) catch { std.sys.IoError { .. } => return }
+        if got == 0 { return }
+    }
+}
+
+priv fn signal_wake(wr: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(wr, [1u8])?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>, wake_wr: Option<std.os.Fd>) needs { std.sys.Process, std.sys.Fs, std.sys.Net } {
     loop {
         let job = input.recv() catch { std.sync.ChannelClosed {} => return }
         let _ = output.try_send(run_job(job))
+        if wake_wr is .Some(wr) { let _ = signal_wake(wr) }
     }
 }
 
 priv fn local_pane(path: str) -> Pane needs { std.sys.Fs } fails { std.sys.IoError } {
-    let items: Vec<Entry> = []
-    for file in std.sys.Fs.list(path)? {
+    let entries = std.sys.Fs.list(path)?
+    let items: Vec<Entry> = Vec.with_capacity(entries.len())
+    let slash = !path.ends_with("/")
+    let full = std.text.with_capacity(path.len() + 64)
+    for file in move entries {
         if file.kind == .Dir || file.kind == .File {
             let size = ""
             if file.kind == .File {
-                let info = try std.sys.Fs.stat(child_path(path, file.name))
+                std.text.clear(mut full)
+                full.push(path)
+                if slash { full.push("/") }
+                full.push(file.name)
+                let info = try std.sys.Fs.stat(full)
                 if info is .Ok(meta) { size = "${meta.len}" }
             }
-            items.push(Entry { name: file.name.clone(), folder: file.kind == .Dir, size })
+            items.push(Entry { name: move file.name, folder: file.kind == .Dir, size })
         }
     }
     order(mut items)
@@ -192,9 +232,8 @@ priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } f
     }
 }
 
-priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(job) = s.pending.clone() else { return }
-    s.pending = .None
+priv fn finish(mut s: Desktop, move reply: Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(job) = std.mem.replace(mut s.pending, .None) else { return }
     if job.operation is .Manage { kind, value } {
         if kind == .Permissions && !s.permissions.changes.is_empty() {
             finish_permission(mut s, value, reply.error)
@@ -204,7 +243,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     if !reply.error.is_empty() {
         s.error = true
         s.retry_after_refresh = false
-        s.status = if s.use_s3 || !s.scheme.is_empty() { reply.error.clone() } else if reply.error.contains("Host key verification failed") {
+        s.status = if s.use_s3 || !s.scheme.is_empty() { move reply.error } else if reply.error.contains("Host key verification failed") {
             if s.host == s.dev.host { "Docker host key changed. Run make sftp/up to refresh it, then reconnect." }
             else { "Untrusted server. Choose a verified known hosts file in SSH options." }
         } else if job.options.password && reply.error.contains("Permission denied (") {
@@ -217,7 +256,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
             if s.dev.host == s.host { "Local server offline. Run make sftp/up and try again." }
             else { "Connection refused. Check the server and port." }
         } else if reply.error.contains("Could not resolve hostname") { "Server not found. Check the hostname or SSH alias." }
-        else { reply.error.clone() }
+        else { move reply.error }
         if !s.batch.files.is_empty() {
             let reason = s.status.clone()
             record(mut s, "Failed", reason)
@@ -239,13 +278,12 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
     }
     match job.operation {
         .Browse => {
-            if s.remote.path.is_empty() { s.secret = reply.secret.clone() }
-            replace_pane(mut s.remote, Pane { path: job.remote.clone(), items: reply.data.items.clone() }, s.hidden)
+            if s.remote.path.is_empty() { s.secret = move reply.secret }
+            replace_pane(mut s.remote, Pane { path: move job.remote, items: move reply.data.items }, s.hidden)
             if s.retry_after_refresh {
                 s.retry_after_refresh = false
-                if s.resume.clone() is .Some(saved) {
-                    s.resume = .None
-                    s.batch = saved.batch
+                if std.mem.replace(mut s.resume, .None) is .Some(saved) {
+                    s.batch = move saved.batch
                     next_file(mut s)?
                 }
             }
@@ -254,6 +292,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
         },
         .Download { .. } | .Upload { .. } => {
             record(mut s, if job.operation is .Upload { "Uploaded" } else { "Downloaded" }, "")
+            mark_transferred(mut s)
             s.batch.index += 1
             next_file(mut s)?
         },
@@ -610,7 +649,7 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
     }
 }
 
-priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, Dock, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
+priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process, ui.WindowHost, Dock, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
     let home = std.sys.Env.var("HOME") ?? "/"
     let executable = std.sys.Process.self_path() ?? ""
     let dev = dev_server(executable)
@@ -635,19 +674,24 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                 act(mut model, if rustfs { .RustDev } else { .Dev })?
                 if model.pending is .Some(job) {
                     let reply = run_job(job)
-                    finish(mut model, reply)?
+                    finish(mut model, move reply)?
                 }
             } catch {
                 std.sys.IoError { .. } => { model.error = true; model.status = "Cannot open Docker connection files." },
             }
         }
     }
+    let (wake_rd, wake_wr, wake_fd) = open_wake_pipe()
+    defer close_wake_fd(move wake_rd)
+    defer close_wake_fd(move wake_wr)
+    model.wake_fd = wake_fd
+    let wake_buf = std.bytes.Bytes.with_capacity(64)
     let input = std.sync.Channel.new<Request>(0)
     let output = std.sync.Channel.new<Reply>(0)
     defer input.release()
     defer output.release()
     scope {
-        let worker = fork { work(input, output) }
+        let worker = fork { work(input, output, wake_wr) }
         let runner = ui.app.Runner.open<u8, Event>()
         defer runner.close()
         show_dock_icon(executable)
@@ -655,13 +699,16 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
             let running = runner.next(mut model, shell, draw_window) { mut s, move event, mut cmds =>
                 try {
                     if event is .Poll {
+                        if wake_rd is .Some(rd) { drain_wake(rd, mut wake_buf) }
                         if output.try_recv() is .Ok(reply) {
                             if s.scheme.is_empty() && !s.use_s3 && s.options.password && s.remote.path.is_empty() && !reply.error.is_empty() {
                                 close_session(socket)
                             }
-                            finish(mut s, reply)?
+                            finish(mut s, move reply)?
+                        } else {
+                            if s.wake_fd < 0 { cmds.after(std.time.millis(90), .Poll) }
+                            return
                         }
-                        else { cmds.after(std.time.millis(90), .Poll); return }
                     } else {
                         if event is .Scroll { remote, y } {
                             if remote { s.remote.scroll_y = y } else { s.local.scroll_y = y }
@@ -717,7 +764,7 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
                             _ => (),
                         }
                         let _ = input.try_send(job.clone())
-                        cmds.after(std.time.millis(90), .Poll)
+                        if s.wake_fd < 0 { cmds.after(std.time.millis(90), .Poll) }
                     }
                 } catch {
                     std.sys.IoError { kind, path } => { pause_batch(mut s); s.batch = Batch {}; s.error = true; s.status = "Cannot open $path ($kind)" },

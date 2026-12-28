@@ -17,11 +17,12 @@ priv fn update_cursor(mut runner: ui.app.Runner<u8, Event>) needs { ui.WindowHos
     }
 }
 
-priv fn shell(_s: Desktop, mut sh: ui.app.Shell<u8, Event>) {
+priv fn shell(s: Desktop, mut sh: ui.app.Shell<u8, Event>) {
     sh.window_with(0, "Transfusion", ui.app.WindowSpec { kind: .Standard {
         initial_size: ui.app.Size { w: 1160.0, h: 780.0 },
         min: .Some(ui.app.Size { w: 540.0, h: 570.0 }),
     } })
+    if s.pending.is_some() && s.wake_fd >= 0 { sh.fd(s.wake_fd, .Poll) }
 }
 
 priv fn draw_window(_id: u8, s: Desktop, mut v: ui.View<Event>) { draw(s, mut v) }

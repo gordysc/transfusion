@@ -1,18 +1,59 @@
 namespace transfusion
 
+priv const LOCAL_FILE: u8 = 1
+priv const LOCAL_CONFLICT: u8 = 2
+
 priv struct Batch {
     files: Vec<Entry> = [],
     upload: bool = false,
     index: u64 = 0,
     skipped: u64 = 0,
     stopping: bool = false,
+    indexed: bool = false,
+    remote_index: Map<str, bool> = Map.new(),
+    local_index: Map<str, u8> = Map.new(),
+}
+
+priv fn index_batch(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.batch.indexed { return }
+    if s.batch.upload {
+        let index: Map<str, bool> = Map.with_capacity(s.remote.items.len())
+        for item in s.remote.items {
+            let bad = item.folder || item.link
+            if index.lookup_str(item.name) is .Some(prev) {
+                if bad && !prev { index.insert(item.name.clone(), true) }
+            } else {
+                index.insert(item.name.clone(), bad)
+            }
+        }
+        s.batch.remote_index = move index
+    } else {
+        let entries = std.sys.Fs.list(s.local.path)?
+        let index: Map<str, u8> = Map.with_capacity(entries.len())
+        for item in move entries {
+            let kind = if item.kind == .File { LOCAL_FILE } else { LOCAL_CONFLICT }
+            index.insert(move item.name, kind)
+        }
+        s.batch.local_index = move index
+    }
+    s.batch.indexed = true
+}
+
+priv fn mark_transferred(mut s: Desktop) {
+    if !s.batch.indexed || s.batch.index >= s.batch.files.len() { return }
+    let file = s.batch.files[s.batch.index]
+    if s.batch.upload {
+        s.batch.remote_index.insert(file.name.clone(), file.folder)
+    } else {
+        s.batch.local_index.insert(file.name.clone(), if file.folder { LOCAL_CONFLICT } else { LOCAL_FILE })
+    }
 }
 
 priv fn begin_batch(mut s: Desktop, upload: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.remote.path.is_empty() { return }
     let source = if upload { s.local } else { s.remote }
     if source.selected.is_empty() { return }
-    let files: Vec<Entry> = []
+    let files: Vec<Entry> = Vec.with_capacity(source.selected.len())
     for index in source.selected { files.push(source.items[index].clone()) }
     s.resume = .None
     s.batch = Batch { files, upload }
@@ -49,43 +90,42 @@ priv fn next_file(mut s: Desktop) needs { std.sys.Fs } fails { std.sys.IoError }
         end_batch(mut s)?
         return
     }
+    index_batch(mut s)?
     let upload = s.batch.upload
-    let file = s.batch.files[s.batch.index].clone()
-    let local = child_path(s.local.path, file.name)
-    let remote = child_path(s.remote.path, file.name)
-    let operation: Operation = if upload { .Upload { local: local.clone(), recursive: file.folder } }
-        else { .Download { local: local.clone(), recursive: file.folder } }
-    let request = storage_request(s, remote, move operation)
+    let name = s.batch.files[s.batch.index].name.clone()
+    let folder = s.batch.files[s.batch.index].folder
+    let local = child_path(s.local.path, name)
     // Never pass an existing directory as a file target. OpenSSH would
     // silently change the destination by appending the source basename.
     let exists = false
     let conflict = false
     if upload {
-        for item in s.remote.items {
-            if item.name == file.name {
-                exists = true
-                conflict = conflict || item.folder || item.link
-            }
+        if s.batch.remote_index.lookup_str(name) is .Some(bad) {
+            exists = true
+            conflict = bad
         }
     } else {
-        for item in std.sys.Fs.list(s.local.path)? {
-            if item.name == file.name {
-                exists = true
-                conflict = item.kind != .File
-            }
+        if s.batch.local_index.lookup_str(name) is .Some(kind) {
+            exists = true
+            conflict = kind != LOCAL_FILE
+        } else if std.sys.Fs.exists(local)? {
+            conflict = true
         }
-        if !exists && std.sys.Fs.exists(local)? { conflict = true }
     }
-    if conflict || (exists && file.folder) {
+    if conflict || (exists && folder) {
         s.error = true
-        s.status = "“${file.name}” conflicts with a folder or link. Choose another destination."
+        s.status = "“$name” conflicts with a folder or link. Choose another destination."
         record(mut s, "Failed", "Folder or link conflict")
         pause_batch(mut s)
         end_batch(mut s)?
         return
     }
+    let remote = child_path(s.remote.path, name)
+    let operation: Operation = if upload { .Upload { local: move local, recursive: folder } }
+        else { .Download { local: move local, recursive: folder } }
+    let request = storage_request(s, remote, move operation)
     if exists {
-        s.status = "Replace the existing file “${file.name}”?"
-        s.confirm = .Some(request)
-    } else { s.pending = .Some(request) }
+        s.status = "Replace the existing file “$name”?"
+        s.confirm = .Some(move request)
+    } else { s.pending = .Some(move request) }
 }
