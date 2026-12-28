@@ -1,0 +1,252 @@
+namespace transfusion
+
+priv enum Event {
+    Poll, Connect, Disconnect, Settings, Hidden, Cancel, Confirm,
+    Host { value: str }, Identity { value: str }, Known { value: str },
+    Select { remote: bool, index: u64 }, Up { remote: bool }, Open { remote: bool },
+    Refresh { remote: bool }, Transfer { upload: bool },
+    NewFolder, FolderName { value: str }, Create,
+}
+
+priv struct Pane {
+    path: str = "",
+    items: Vec<Entry> = [],
+    selected: Option<u64> = .None,
+}
+
+priv struct Desktop {
+    host: str = "",
+    options: SftpOptions = SftpOptions {},
+    settings: bool = false,
+    hidden: bool = false,
+    local: Pane = Pane {},
+    remote: Pane = Pane {},
+    pending: Option<Request> = .None,
+    confirm: Option<Request> = .None,
+    creating: bool = false,
+    folder: str = "",
+    status: str = "Enter a server or SSH alias to connect.",
+    error: bool = false,
+}
+
+priv struct Reply { data: Response = Response {}, error: str = "" }
+
+priv fn run_job(job: Request) -> Reply needs { std.sys.Process } {
+    try { Reply { data: dispatch(job)? } } catch {
+        Invalid { message } => Reply { error: message },
+        TransferError { message } => Reply { error: message },
+        std.sys.IoError { kind, .. } => Reply { error: "I/O error $kind" },
+    }
+}
+
+priv fn work(input: std.sync.Channel<Request>, output: std.sync.Channel<Reply>) needs { std.sys.Process } {
+    loop {
+        let job = input.recv() catch { std.sync.ChannelClosed {} => return }
+        let _ = output.try_send(run_job(job))
+    }
+}
+
+priv fn local_pane(path: str) -> Pane needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: Vec<Entry> = []
+    for file in std.sys.Fs.list(path)? {
+        if file.kind == .Dir || file.kind == .File {
+            items.push(Entry { name: file.name.clone(), folder: file.kind == .Dir })
+        }
+    }
+    order(mut items)
+    Pane { path: path.clone(), items }
+}
+
+priv fn child_path(base: str, name: str) -> str {
+    if base.ends_with("/") { "$base$name" } else { "$base/$name" }
+}
+
+priv fn remote_parent(path: str) -> str {
+    let slash = path.find_from("/", 7) ?? path.len()
+    if slash == path.len() { return "$path/" }
+    if path.ends_with("/~") { return "${path[0..slash]}/" }
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() <= slash { "${path[0..slash]}/" } else { parent }
+}
+
+priv fn browse(mut s: Desktop, path: str) {
+    s.pending = .Some(Request { remote: path.clone(), operation: .Browse, options: s.options.clone() })
+}
+
+priv fn navigate(mut s: Desktop, remote: bool, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if remote { browse(mut s, path) } else { s.local = local_pane(path)? }
+}
+
+priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(job) = s.pending.clone() else { return }
+    s.pending = .None
+    if !reply.error.is_empty() {
+        s.error = true
+        s.status = if reply.error.contains("Host key verification failed") {
+            "Host key verification failed. Verify the server fingerprint and check your known hosts file."
+        } else if reply.error.contains("Permission denied (publickey") {
+            "Sign-in failed. Check the username and SSH key in SSH options."
+        } else { reply.error.clone() }
+        return
+    }
+    match job.operation {
+        .Browse => {
+            s.remote = Pane { path: job.remote.clone(), items: reply.data.items.clone() }
+            s.settings = false
+            if s.status == "Connecting…" || s.status == "Loading…" { s.status = "Connected" }
+        },
+        .Download { .. } => {
+            s.status = "Download complete"
+            s.local = local_pane(s.local.path)?
+        },
+        .Upload { .. } | .MakeDirectory => {
+            s.status = if job.operation is .Upload { "Upload complete" } else { "Folder created" }
+            let current = s.remote.path.clone()
+            browse(mut s, current)
+        },
+        .List => (),
+    }
+}
+
+priv fn transfer(mut s: Desktop, upload: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = if upload { s.local } else { s.remote }
+    let .Some(i) = source.selected else { return }
+    let file = source.items[i]
+    let local = child_path(s.local.path, file.name)
+    let remote = child_path(s.remote.path, file.name)
+    let operation: Operation = if upload { .Upload { local: local.clone(), recursive: file.folder } }
+        else { .Download { local: local.clone(), recursive: file.folder } }
+    let request = Request { remote, operation, options: s.options.clone() }
+    // Never pass an existing directory as a file target. OpenSSH would
+    // silently change the destination by appending the source basename.
+    let exists = false
+    let conflict = false
+    if upload {
+        for item in s.remote.items {
+            if item.name == file.name {
+                exists = true
+                conflict = item.folder || item.link
+            }
+        }
+    } else {
+        for item in std.sys.Fs.list(s.local.path)? {
+            if item.name == file.name {
+                exists = true
+                conflict = item.kind != .File
+            }
+        }
+        if !exists && std.sys.Fs.exists(local)? { conflict = true }
+    }
+    if conflict || (exists && file.folder) {
+        s.error = true
+        s.status = "A folder or link conflicts with this name. Choose another destination."
+        return
+    }
+    if exists {
+        s.status = "Replace the existing file “${file.name}”?"
+        s.confirm = .Some(request)
+    } else { s.pending = .Some(request) }
+}
+
+priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.error = false
+    match event {
+        .Host { value } => s.host = value.clone(),
+        .Identity { value } => s.options.identity = value.clone(),
+        .Known { value } => s.options.known_hosts = value.clone(),
+        .Settings => s.settings = !s.settings,
+        .Hidden => {
+            s.hidden = !s.hidden
+            s.local.selected = .None
+            s.remote.selected = .None
+        },
+        .Connect => {
+            let host = s.host.trim()
+            if host.contains("://") && !host.starts_with("sftp://") {
+                s.error = true
+                s.status = "Enter an SFTP host or SSH alias."
+                return
+            }
+            let url = if host.starts_with("sftp://") { host } else { "sftp://$host" }
+            let path = if (url.find_from("/", 7) ?? url.len()) == url.len() { "$url/~" } else { url }
+            s.status = "Connecting…"
+            browse(mut s, path)
+        },
+        .Disconnect => {
+            s.remote = Pane {}
+            s.status = "Disconnected"
+        },
+        .Select { remote, index } => {
+            if remote { s.remote.selected = .Some(index) } else { s.local.selected = .Some(index) }
+        },
+        .Up { remote } | .Open { remote } | .Refresh { remote } => {
+            let pane = if remote { s.remote } else { s.local }
+            let path = pane.path.clone()
+            if event is .Up {
+                path = if remote { remote_parent(path) } else { std.path.parent(path) ?? "/" }
+            }
+            if event is .Open {
+                let .Some(i) = pane.selected else { return }
+                if !pane.items[i].folder { return }
+                path = child_path(path, pane.items[i].name)
+            }
+            if remote { s.status = "Loading…" }
+            navigate(mut s, remote, path)?
+        },
+        .Transfer { upload } => transfer(mut s, upload)?,
+        .Confirm => { s.pending = s.confirm.clone(); s.confirm = .None },
+        .Cancel => { s.confirm = .None; s.creating = false; s.status = "Cancelled" },
+        .NewFolder => { s.creating = true; s.folder = "" },
+        .FolderName { value } => s.folder = value.clone(),
+        .Create => {
+            if s.folder.is_empty() || s.folder == "." || s.folder == ".." || s.folder.contains("/") {
+                s.error = true
+                s.status = "Enter a single folder name."
+                return
+            }
+            s.creating = false
+            s.pending = .Some(Request { remote: child_path(s.remote.path, s.folder), operation: .MakeDirectory, options: s.options.clone() })
+        },
+        .Poll => (),
+    }
+}
+
+priv fn desktop() -> u8 needs { std.sys.Process, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let initial = local_pane(home) ?? Pane { path: home }
+    let input = std.sync.Channel.new<Request>(0)
+    let output = std.sync.Channel.new<Reply>(0)
+    defer input.release()
+    defer output.release()
+    scope {
+        let worker = fork { work(input, output) }
+        let code = ui.app.run("Transfusion", 1060.0, 690.0, Desktop { local: initial }, draw) { mut s, move event, mut cmds =>
+            try {
+                if event is .Poll {
+                    if output.try_recv() is .Ok(reply) { finish(mut s, reply)? }
+                    else { cmds.after(std.time.millis(90), .Poll); return }
+                } else {
+                    if s.pending.is_some() { return }
+                    if s.confirm.is_some() && !(event is .Confirm) && !(event is .Cancel) { return }
+                    if s.creating && !(event is .FolderName) && !(event is .Create) && !(event is .Cancel) { return }
+                    act(mut s, event)?
+                }
+                if s.pending is .Some(job) {
+                    match job.operation {
+                        .Upload { .. } => s.status = "Uploading…",
+                        .Download { .. } => s.status = "Downloading…",
+                        .MakeDirectory => s.status = "Creating folder…",
+                        _ => (),
+                    }
+                    let _ = input.try_send(job.clone())
+                    cmds.after(std.time.millis(90), .Poll)
+                }
+            } catch {
+                std.sys.IoError { kind, path } => { s.error = true; s.status = "Cannot open $path ($kind)" },
+            }
+        }
+        input.close()
+        worker.join_ok()
+        code
+    }
+}

@@ -51,7 +51,17 @@ app/build:
 app/release:
 	blood build --release
 
-## app/run: build and run the client (ARGS='ls sftp://my-server')
+## app/bundle: build a double-clickable Transfusion.app for macOS
+.PHONY: app/bundle
+app/bundle: app/release
+	sh macos/bundle.sh
+
+## app/open: build and open Transfusion.app in Finder
+.PHONY: app/open
+app/open: app/bundle
+	open ./Transfusion.app
+
+## app/run: launch the GUI or pass CLI arguments (ARGS='ls sftp://my-server')
 .PHONY: app/run
 app/run: app/build
 	./transfusion $(ARGS)
@@ -60,6 +70,7 @@ app/run: app/build
 .PHONY: app/clean
 app/clean:
 	rm -f ./transfusion
+	rm -rf ./Transfusion.app
 
 # ==================================================================================== #
 # CHECKS

@@ -4,6 +4,7 @@ priv fn usage() -> str {
     """
     Transfusion — transfer files over SFTP
 
+      transfusion                  Open the desktop app
       transfusion [options] put LOCAL REMOTE
       transfusion [options] get REMOTE LOCAL
       transfusion [options] ls REMOTE
@@ -72,17 +73,19 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         try {
-            if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            if args.is_empty() { return provide { ui.WindowHost, std.tasks.PoolTasks } { desktop() } }
+            if args[0] == "--help" || args[0] == "-h" {
                 std.sys.Stdio.write_out("${usage()}\n")?
                 return 0
             }
             let request = parse(args)?
-            dispatch(request)?
+            let output = dispatch(request)?
             match request.operation {
                 .Upload { .. } => std.sys.Stdio.eprintln("Upload complete."),
                 .Download { .. } => std.sys.Stdio.eprintln("Download complete."),
                 .MakeDirectory => std.sys.Stdio.eprintln("Directory created."),
-                .List => (),
+                .List => std.sys.Stdio.write_out(output.text)?,
+                .Browse => (),
             }
             0
         } catch {

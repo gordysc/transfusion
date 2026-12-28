@@ -56,6 +56,7 @@ priv fn batch(operation: Operation, path: str) -> str fails { Invalid } {
             "get$flags $remote $file"
         },
         .List => "ls -la $remote",
+        .Browse => "cd $remote\n@ls -lan",
         .MakeDirectory => "mkdir $remote",
     }
     if line.len() > 2000 { fail Invalid { message: "SFTP command too long" } }
@@ -68,7 +69,7 @@ priv struct SftpOptions {
 }
 
 priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
-    fn execute(address: str, operation: Operation) fails { Invalid, TransferError, std.sys.IoError } {
+    fn execute(address: str, operation: Operation) -> Response fails { Invalid, TransferError, std.sys.IoError } {
         let server = endpoint(address)?
         let input = batch(operation, server.path)?
         let cmd = std.sys.command("/usr/bin/sftp")
@@ -88,7 +89,7 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
         }
         cmd.args.push(server.target.clone())
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
         })?
         try { child.write_all(input)? } catch {
             std.sys.IoError { .. } => {
@@ -96,10 +97,15 @@ priv layer OpenSftp(options: SftpOptions): Storage needs { std.sys.Process } {
                 fail TransferError { message: "Could not send command to OpenSSH" }
             },
         }
-        child.close_stdin()
-        let status = child.wait()?
-        if status != (std.sys.Exit.Code { code: 0 }) {
-            fail TransferError { message: "SFTP operation failed" }
+        let result = child.close()?
+        if result.status != (std.sys.Exit.Code { code: 0 }) {
+            let reason = result.stderr.trim()
+            fail TransferError { message: if reason.is_empty() { "SFTP operation failed" } else { reason } }
+        }
+        if operation is .Browse {
+            Response { items: listing(result.stdout)? }
+        } else {
+            Response { text: result.stdout }
         }
     }
 }
@@ -126,4 +132,34 @@ test "batch operands are literal single-line paths" {
     assert (try literal("")).is_err()
     assert (try literal("bad\nmkdir test")).is_err()
     assert (try literal("bad\rpath")).is_err()
+}
+
+// OpenSSH formats numeric long listings locally. Keep links for destination conflict checks.
+priv fn listing(text: str) -> Vec<Entry> fails { TransferError } {
+    let items: Vec<Entry> = []
+    for line in text.lines() {
+        if !line.starts_with("d") && !line.starts_with("-") && !line.starts_with("l") { continue }
+        let i: u64 = 0
+        let size = ""
+        for col in 0..8 {
+            while i < line.len() && line.byte(i) == 32 { i += 1 }
+            let start = i
+            while i < line.len() && line.byte(i) != 32 { i += 1 }
+            if i == line.len() { fail TransferError { message: "Unexpected SFTP listing format" } }
+            if col == 4 { size = line[start..i].clone() }
+        }
+        let name = line[i + 1..line.len()].clone()
+        let link = line.starts_with("l")
+        if link {
+            let arrow = name.find(" -> ") ?? name.len()
+            name = name[0..arrow].clone()
+        }
+        if name == "." || name == ".." { continue }
+        if name.is_empty() || name.contains("/") {
+            fail TransferError { message: "Unexpected SFTP filename" }
+        }
+        items.push(Entry { name, folder: line.starts_with("d"), size, link })
+    }
+    order(mut items)
+    items
 }

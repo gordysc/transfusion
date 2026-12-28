@@ -1,0 +1,78 @@
+namespace transfusion
+
+test "navigation protects server root" {
+    assert remote_parent("sftp://box/") == "sftp://box/"
+    assert remote_parent("sftp://me@box:2222/~/files") == "sftp://me@box:2222/~"
+    assert remote_parent("sftp://box/one") == "sftp://box/"
+    assert child_path("sftp://box/", "name") == "sftp://box/name"
+}
+
+test "browse keeps filenames intact" {
+    let files = listing("-rw-r--r--    1 1000 1000 10 Jan  2 08:30 two words.txt\ndrwxr-xr-x 2 1000 1000 0 Feb 20  2026 Folder\n")?
+    assert files.len() == 2
+    assert files[0].folder && files[0].name == "Folder"
+    assert files[1].name == "two words.txt" && files[1].size == "10"
+}
+
+test "desktop SFTP round trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fixture = std.sys.Env.var("TRANSFUSION_TEST_DIR")
+        let root = fixture ?? "/tmp"
+        let port = std.sys.Env.var("TRANSFUSION_TEST_PORT") ?? ""
+        let state = Desktop {
+            host: "tester@127.0.0.1:$port",
+            options: SftpOptions { identity: "$root/test key", known_hosts: "$root/known hosts" },
+            local: Pane { path: root.clone(), items: [Entry { name: "two words.bin", folder: false }] },
+        }
+        act(mut state, .Connect)?
+        let .Some(job) = state.pending.clone() else { assert false; return }
+        assert job.operation is .Browse
+        assert job.remote == "sftp://tester@127.0.0.1:$port/~"
+        if fixture.is_none() { return }
+        let input = std.sync.Channel.new<Request>(0)
+        let output = std.sync.Channel.new<Reply>(0)
+        defer input.release()
+        defer output.release()
+        let result = scope {
+            let worker = fork { work(input, output) }
+            let _ = input.try_send(job.clone())
+            input.close()
+            worker.join_ok()
+            output.recv()?
+        }
+        assert result.error.is_empty()
+        finish(mut state, result)?
+        assert state.remote.items[0].name == "incoming"
+        assert state.remote.items[0].folder
+        act(mut state, .Select { remote: false, index: 0 })?
+        act(mut state, .Transfer { upload: true })?
+        let .Some(upload) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(upload))?
+        let .Some(refresh) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(refresh))?
+        assert state.remote.items[1].name == "two words.bin"
+        act(mut state, .Transfer { upload: true })?
+        assert state.confirm.is_some() && state.pending.is_none()
+        act(mut state, .Cancel)?
+        state.local = Pane { path: "$root/downloads" }
+        act(mut state, .Select { remote: true, index: 1 })?
+        act(mut state, .Transfer { upload: false })?
+        let .Some(download) = state.pending.clone() else { assert false; return }
+        finish(mut state, run_job(download))?
+        assert state.local.items[0].name == "two words.bin"
+    }
+}
+
+test "refuse directory and link conflicts before starting upload" {
+    provide { std.sys.Host } {
+        let state = Desktop {
+            local: Pane { path: "/local", selected: .Some(0), items: [Entry { name: "photos", folder: false }] },
+            remote: Pane { path: "sftp://box/", items: [Entry { name: "photos", folder: true }] },
+        }
+        act(mut state, .Transfer { upload: true })?
+        assert state.error && state.pending.is_none() && state.confirm.is_none()
+        state.remote.items = [Entry { name: "photos", folder: false, link: true }]
+        act(mut state, .Transfer { upload: true })?
+        assert state.error && state.pending.is_none() && state.confirm.is_none()
+    }
+}

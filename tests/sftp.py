@@ -4,6 +4,7 @@
 # ///
 """Run with make test/integration."""
 import asyncio
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -64,6 +65,14 @@ async def exercise(root):
             await run("get", dest, "local copy")
             assert (root / "local copy").read_bytes() == data
             (root / "local copy").unlink()
+        (root / "downloads").mkdir()
+        gui = await asyncio.create_subprocess_exec(
+            "blood", "test", "-k", "desktop SFTP round trip", "--show-output",
+            cwd=BINARY.parent, env=dict(os.environ, TRANSFUSION_TEST_DIR=str(root),
+                TRANSFUSION_TEST_PORT=str(port), BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        assert await gui.wait() == 0
+        assert (root / "downloads/two words.bin").read_bytes() == data
         listing, _ = await run("ls", url + "/incoming")
         assert b"two words.bin" in listing
         await run("get", url + "/missing", "absent", expected=1)

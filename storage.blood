@@ -4,6 +4,7 @@ priv enum Operation {
     Upload { local: str, recursive: bool },
     Download { local: str, recursive: bool },
     List,
+    Browse,
     MakeDirectory,
 }
 
@@ -11,10 +12,10 @@ priv struct TransferError { message: str }
 
 /// The adapter owns address parsing, authentication and file streaming.
 priv service Storage {
-    fn execute(address: str, operation: Operation) from {} fails { Invalid, TransferError, std.sys.IoError }
+    fn execute(address: str, operation: Operation) -> Response from {} fails { Invalid, TransferError, std.sys.IoError }
 }
 
-priv fn dispatch(request: Request) needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
+priv fn dispatch(request: Request) -> Response needs { std.sys.Process } fails { Invalid, TransferError, std.sys.IoError } {
     let split = request.remote.find("://") ?? 0
     if split == 0 { fail Invalid { message: "Expected a remote address such as sftp://user@host/path" } }
     let scheme = request.remote[0..split]
@@ -22,5 +23,15 @@ priv fn dispatch(request: Request) needs { std.sys.Process } fails { Invalid, Tr
     match scheme {
         "sftp" => provide { OpenSftp(request.options) } { Storage.execute(address, request.operation)? },
         _ => fail Invalid { message: "Unsupported storage provider. Available provider is sftp" },
+    }
+}
+
+priv struct Entry { name: str, folder: bool, size: str = "", link: bool = false }
+priv struct Response { text: str = "", items: Vec<Entry> = [] }
+
+priv fn order(mut items: Vec<Entry>) {
+    items.sort_by { a, b =>
+        if a.folder == b.folder { std.text.cmp(a.name, b.name) }
+        else if a.folder { .Less } else { .Greater }
     }
 }
