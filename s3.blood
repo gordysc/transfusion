@@ -101,15 +101,27 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
 @derive(std.Json)
 priv struct Objects { folders: Vec<str>, files: Vec<Vec<str>> }
 
-priv fn list_objects(opts: S3Options, path: ObjectPath, deep: bool) -> Objects needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+priv fn list_objects_args(path: ObjectPath, deep: bool, max_items: u64) -> Vec<str> {
     // AWS CLI paginates before applying a JSON query. Preserve spaces and Unicode in keys.
     let args: Vec<str> = ["s3api", "list-objects-v2", "--bucket=${path.bucket}", "--prefix=${prefix(path.key)}",
         "--query", "{folders:CommonPrefixes[].Prefix || `[]`,files:Contents[].[Key,to_string(Size),ETag || `\"\"`] || `[]`}"]
     if !deep { args.push("--delimiter=/") }
-    let data = aws(opts, move args)?
+    if max_items > 0 {
+        args.push("--max-items=$max_items")
+        args.push("--page-size=$max_items")
+    }
+    args
+}
+
+priv fn list_objects_limited(opts: S3Options, path: ObjectPath, deep: bool, max_items: u64) -> Objects needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    let data = aws(opts, list_objects_args(path, deep, max_items))?
     std.json.decode<Objects>(data) catch {
         std.json.Bad { .. } => fail TransferError { message: "Invalid S3 listing from AWS CLI." },
     }
+}
+
+priv fn list_objects(opts: S3Options, path: ObjectPath, deep: bool) -> Objects needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError } {
+    list_objects_limited(opts, path, deep, 0)?
 }
 
 priv fn relative_key(key: str, base: str) -> str fails { Invalid } {
@@ -153,37 +165,64 @@ priv fn fold_case(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn download_prefix(opts: S3Options, path: ObjectPath, local: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
-    let objects = list_objects(opts, path, true)?
-    let base = prefix(path.key)
+priv struct DownloadPlan { has_files: bool, empty_dirs: Vec<str> }
+
+priv fn plan_download(objects: Objects, base: str, local: str) -> DownloadPlan fails { Invalid, TransferError } {
     if objects.files.is_empty() { fail TransferError { message: "No objects found under this prefix." } }
-    // Build a new tree. Never merge untrusted keys into existing symlinks.
-    let names: Vec<str> = []
+    let files = Set.new<str>()
+    let dirs = Map.new<str, str>()
+    let empty_dirs: Vec<str> = []
     let has_files = false
     for file in objects.files {
         if file.len() != 2 && file.len() != 3 { fail Invalid { message: "Invalid S3 object entry." } }
-        let rel = relative_key(file[0], base)?
-        if !rel.is_empty() && !rel.ends_with("/") { has_files = true }
-        names.push(rel)
-    }
-    std.sys.Fs.create_dir(local)?
-    // Materialize directories first and reject file/directory or case collisions before parallel download.
-    for name in names {
+        let name = relative_key(file[0], base)?
         if name.is_empty() { continue }
-        let dest = child_path(local, name)
-        if name.ends_with("/") { std.sys.Fs.make_dir_all(dest)?; continue }
-        std.sys.Fs.make_dir_all(std.path.parent(dest) ?? ".")?
-        if std.sys.Fs.exists(dest)? { fail TransferError { message: "Conflicting local path: $dest" } }
+        let is_dir = name.ends_with("/")
+        let clean = if is_dir { name[0..name.len() - 1].clone() } else { name.clone() }
+        let parts = clean.split("/")
+        let dir_count = if is_dir { parts.len() } else { parts.len() - 1 }
+        let cur = ""
+        let i: u64 = 0
+        while i < dir_count {
+            cur = if cur.is_empty() { parts[i].clone() } else { "$cur/${parts[i]}" }
+            let key = fold_case(cur)
+            if files.contains(key) {
+                fail TransferError { message: "Conflicting local path: ${child_path(local, cur)}" }
+            }
+            if dirs.lookup(key) is .Some(existing) {
+                if existing != cur {
+                    fail TransferError { message: "Conflicting local path: ${child_path(local, cur)}" }
+                }
+            } else {
+                dirs.insert(move key, cur.clone())
+            }
+            i += 1
+        }
+        if is_dir {
+            empty_dirs.push(clean)
+        } else {
+            let key = fold_case(clean)
+            if files.contains(key) || dirs.contains(key) {
+                fail TransferError { message: "Conflicting local path: ${child_path(local, clean)}" }
+            }
+            files.insert(move key)
+            has_files = true
+        }
     }
-    let seen: std.Set<str> = std.Set.new()
-    for name in names {
-        if name.is_empty() || name.ends_with("/") { continue }
-        let key = if std.os.macos() { fold_case(name) } else { name.clone() }
-        if seen.contains(key) { fail TransferError { message: "Conflicting local path: $name" } }
-        let _ = seen.insert(key)
-    }
-    if has_files {
+    DownloadPlan { has_files, empty_dirs }
+}
+
+priv fn download_prefix(opts: S3Options, path: ObjectPath, local: str) needs { std.sys.Process, std.sys.Fs } fails { Invalid, TransferError, std.sys.IoError } {
+    let objects = list_objects(opts, path, true)?
+    let base = prefix(path.key)
+    let plan = plan_download(objects, base, local)?
+    // Build a new tree. Never merge untrusted keys into existing symlinks.
+    std.sys.Fs.create_dir(local)?
+    if plan.has_files {
         let _ = aws(opts, ["s3", "cp", "s3://${path.bucket}/$base", local.clone(), "--recursive", "--exclude", "*/", "--only-show-errors"])?
+    }
+    for dir in plan.empty_dirs {
+        std.sys.Fs.make_dir_all(child_path(local, dir))?
     }
 }
 
@@ -238,7 +277,7 @@ priv layer OpenS3(opts: S3Options): Storage needs { std.sys.Process, std.sys.Fs 
             },
             .RemoveEmpty => {
                 if path.key.is_empty() { fail Invalid { message: "Cannot remove a bucket" } }
-                let objects = list_objects(opts, path, false)?
+                let objects = list_objects_limited(opts, path, false, 2)?
                 if !object_listing(objects, prefix(path.key))?.items.is_empty() { fail Invalid { message: "Folder no longer empty" } }
                 let _ = aws(opts, ["s3api", "delete-object", "--bucket=${path.bucket}", "--key=${prefix(path.key)}"])?
             },

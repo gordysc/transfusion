@@ -89,3 +89,60 @@ test "S3 favorites preserve profile, prefix and endpoint separately from SSH" {
         assert !request.options.password
     }
 }
+
+test "S3 download_prefix planning validates paths, empty markers and rejects collisions" {
+    let ok = plan_download(Objects {
+        folders: [],
+        files: [["p/", "0"], ["p/empty/", "0"], ["p/sub/", "0"], ["p/sub/a.txt", "5", "\"e1\""], ["p/sub/b.txt", "9", "\"e2\""]],
+    }, "p/", "/tmp/out")?
+    assert ok.has_files && ok.empty_dirs.len() == 2 && ok.empty_dirs[0] == "empty" && ok.empty_dirs[1] == "sub"
+
+    let markers_only = plan_download(Objects {
+        folders: [],
+        files: [["p/", "0"], ["p/empty/", "0"]],
+    }, "p/", "/tmp/out")?
+    assert !markers_only.has_files && markers_only.empty_dirs.len() == 1 && markers_only.empty_dirs[0] == "empty"
+
+    let bad_cases: Vec<Vec<Vec<str>>> = [
+        [],
+        [["other/a", "1"]],
+        [["p/../escape", "1"]],
+        // Case-insensitive file collision
+        [["p/Readme.md", "1"], ["p/readme.md", "2"]],
+        // Case-insensitive nested file collision
+        [["p/sub/A.txt", "1"], ["p/sub/a.txt", "2"]],
+        // Case-insensitive directory collision
+        [["p/Dir/a.txt", "1"], ["p/dir/b.txt", "2"]],
+        // File/directory prefix collisions (both orders and marker variants)
+        [["p/item", "1"], ["p/item/child", "2"]],
+        [["p/item/child", "2"], ["p/item", "1"]],
+        [["p/Dir/", "0"], ["p/dir", "1"]],
+        // Exact duplicate key
+        [["p/dup", "1"], ["p/dup", "1"]],
+    ]
+    for files in bad_cases {
+        let planned: Option<DownloadPlan> = try plan_download(Objects { folders: [], files: files.clone() }, "p/", "/tmp/out")
+        assert planned.is_none()
+    }
+}
+
+test "S3 list_objects_args bounds remove-empty checks without affecting full listings" {
+    let path = object_path("bucket/folder")?
+    let bounded = list_objects_args(path, false, 2)
+    assert bounded.contains("--delimiter=/")
+    assert bounded.contains("--max-items=2")
+    assert bounded.contains("--page-size=2")
+
+    let full_shallow = list_objects_args(path, false, 0)
+    assert full_shallow.contains("--delimiter=/")
+    assert !full_shallow.contains("--max-items=2")
+
+    let full_deep = list_objects_args(path, true, 0)
+    assert !full_deep.contains("--delimiter=/")
+    assert !full_deep.contains("--max-items=2")
+
+    // Verify empty vs non-empty detection with 2-item bounded responses
+    assert object_listing(Objects { folders: [], files: [["folder/", "0"]] }, "folder/")?.items.is_empty()
+    assert !object_listing(Objects { folders: [], files: [["folder/", "0"], ["folder/a", "1"]] }, "folder/")?.items.is_empty()
+    assert !object_listing(Objects { folders: ["folder/sub/"], files: [["folder/", "0"]] }, "folder/")?.items.is_empty()
+}
