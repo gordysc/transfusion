@@ -1,4 +1,5 @@
 SECTIONS := app docker check test
+SERVICES := sftp rustfs
 
 # $(call section,<ansi color code>,<title>): print a colored section header with dividers
 define section
@@ -25,6 +26,9 @@ help:
 	$(call print_targets,app/)
 	$(call section,34,🐳 DOCKER)
 	$(call print_targets,docker/)
+	$(call section,34,📦 SERVICES)
+	@printf ' \033[2m%s\033[0m\n' '$(SERVICES)'
+	$(call print_targets,<service>/)
 	$(call section,35,🔎 CHECKS)
 	$(call print_targets,check/)
 	$(call section,32,🧪 TESTS)
@@ -34,6 +38,11 @@ help:
 $(SECTIONS:%=%/help): %/help:
 	@echo 'Usage:'
 	$(call print_targets,$*/)
+
+.PHONY: $(SERVICES:%=%/help)
+$(SERVICES:%=%/help):
+	@echo 'Usage:'
+	$(call print_targets,<service>/)
 
 .DEFAULT_GOAL := help
 
@@ -88,69 +97,103 @@ app/clean:
 # DOCKER
 # ==================================================================================== #
 
-## docker/help: show help for the local SFTP and RustFS servers
+## docker/help: show the help for the docker section
 
-## docker/up: start the local SFTP server and prepare development SSH keys
+## docker/up: start the local SFTP and S3 servers
 .PHONY: docker/up
-docker/up:
-	docker compose up -d --build --wait sftp
-	@sh docker/setup-sftp.sh
+docker/up: $(SERVICES:%=%/up)
 
-## docker/open: start Docker and open a connected Transfusion window
-.PHONY: docker/open
-docker/open: docker/up app/bundle
-	open -n ./Transfusion.app --args --docker
-
-## docker/test: verify the GUI connection to Docker with SSH keys and password
-.PHONY: docker/test
-docker/test: docker/up app/bundle
-	sh docker/test-sftp.sh
-
-## docker/rustfs-up: start RustFS and prepare the local S3 bucket
-.PHONY: docker/rustfs-up
-docker/rustfs-up:
-	docker compose up -d --wait rustfs
-	@sh docker/setup-rustfs.sh
-
-## docker/rustfs-open: open the app connected to the local S3 bucket
-.PHONY: docker/rustfs-open
-docker/rustfs-open: docker/rustfs-up app/bundle
-	open -n ./Transfusion.app --args --rustfs
-
-## docker/rustfs-test: exercise the S3 adapter against RustFS
-.PHONY: docker/rustfs-test
-docker/rustfs-test: docker/rustfs-up app/build
-	sh docker/test-rustfs.sh
-
-## docker/manage-test: test file actions against both local servers
-.PHONY: docker/manage-test
-docker/manage-test: docker/up docker/rustfs-up app/build
-	sh docker/test-management.sh
-
-## docker/workspace-test: check sync, transfers, editing and recovery on both servers
-.PHONY: docker/workspace-test
-docker/workspace-test: docker/up docker/rustfs-up app/build
-	TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace
+## docker/kill: force-stop both servers immediately (SIGKILL, containers stay)
+.PHONY: docker/kill
+docker/kill:
+	docker compose kill
 
 ## docker/down: stop both servers and preserve data and host keys
 .PHONY: docker/down
 docker/down:
 	docker compose down
 
-## docker/status: show the server status and published port
+## docker/reset: destroy the volumes and start fresh
+.PHONY: docker/reset
+docker/reset:
+	docker compose down -v
+	$(MAKE) docker/up
+
+## docker/nuke: remove the containers, volumes, local images, and orphans (no restart)
+.PHONY: docker/nuke
+docker/nuke:
+	docker compose down -v --rmi local --remove-orphans
+
+## docker/logs: follow the logs of both servers
+.PHONY: docker/logs
+docker/logs:
+	docker compose logs -f
+
+## docker/status: show the status of both servers
 .PHONY: docker/status
 docker/status:
 	docker compose ps
 
-## docker/logs: follow the SFTP server logs
-.PHONY: docker/logs
-docker/logs:
-	docker compose logs -f sftp
+## docker/ps: alias for docker/status
+.PHONY: docker/ps
+docker/ps: docker/status
 
-## docker/ls: list the running server's files with Transfusion
-.PHONY: docker/ls
-docker/ls: app/build
-	./transfusion -i .dev/sftp/id_ed25519 --known-hosts .dev/sftp/known_hosts ls "sftp://dev@$$(docker compose port sftp 22)"
+# ==================================================================================== #
+# SERVICES
+# ==================================================================================== #
+
+## <service>/help: show the help for the services section
+## <service>/up: start one server and prepare its keys or bucket
+## <service>/open: start one server and open a connected Transfusion window
+## <service>/kill: force-stop one server immediately (SIGKILL, container stays)
+## <service>/down: stop one server and preserve its data
+## <service>/reset: destroy one server's volume and start fresh
+## <service>/nuke: remove one server's container and volume (no restart)
+## <service>/logs: follow the logs of one server
+## <service>/status: show the status of one server
+
+.PHONY: sftp/up
+sftp/up:
+	docker compose up -d --build --wait sftp
+	@sh docker/setup-sftp.sh
+
+.PHONY: rustfs/up
+rustfs/up:
+	docker compose up -d --wait rustfs
+	@sh docker/setup-rustfs.sh
+
+.PHONY: sftp/open
+sftp/open: sftp/up app/bundle
+	open -n ./Transfusion.app --args --docker
+
+.PHONY: rustfs/open
+rustfs/open: rustfs/up app/bundle
+	open -n ./Transfusion.app --args --rustfs
+
+.PHONY: $(SERVICES:%=%/kill)
+$(SERVICES:%=%/kill): %/kill:
+	docker compose kill $*
+
+.PHONY: $(SERVICES:%=%/down)
+$(SERVICES:%=%/down): %/down:
+	docker compose down $*
+
+.PHONY: $(SERVICES:%=%/reset)
+$(SERVICES:%=%/reset): %/reset:
+	docker compose down -v $*
+	$(MAKE) $*/up
+
+.PHONY: $(SERVICES:%=%/nuke)
+$(SERVICES:%=%/nuke): %/nuke:
+	docker compose down -v $*
+
+.PHONY: $(SERVICES:%=%/logs)
+$(SERVICES:%=%/logs): %/logs:
+	docker compose logs -f $*
+
+.PHONY: $(SERVICES:%=%/status)
+$(SERVICES:%=%/status): %/status:
+	docker compose ps $*
 
 # ==================================================================================== #
 # CHECKS
@@ -197,13 +240,12 @@ test/workspace: app/workspace
 .PHONY: test/all
 test/all: test/unit test/workspace test/integration
 
-## docker/classic-test: test FTP, both FTPS modes and WebDAV over HTTP and HTTPS
-.PHONY: docker/classic-test
-docker/classic-test: app/deps
-	blood build
+## test/docker: test every storage provider and the workspace against Docker servers
+.PHONY: test/docker
+test/docker: docker/up app/bundle
+	sh docker/test-sftp.sh
+	sh docker/test-rustfs.sh
+	sh docker/test-management.sh
+	TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace
 	sh docker/classic/test.sh
-
-## docker/objects-test: exercise all object providers with RustFS, Azurite and a Swift fixture
-.PHONY: docker/objects-test
-docker/objects-test: docker/rustfs-up app/build
 	sh docker/test-objects.sh

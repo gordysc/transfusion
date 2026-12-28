@@ -15,8 +15,8 @@ make app/open
 ```
 
 To try it with a sample server, start Docker Desktop and run
-`make docker/open` for SFTP. For S3, install AWS CLI v2 and run
-`make docker/rustfs-open`. Both open a connected window.
+`make sftp/open` for SFTP. For S3, install AWS CLI v2 and run
+`make rustfs/open`. Both open a connected window.
 
 ## Develop
 

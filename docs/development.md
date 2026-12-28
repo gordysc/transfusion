@@ -27,6 +27,8 @@ Run `make` for all targets or `make test/help` for one section.
 | `make check/all` | Check types, lint, run unit tests, build and test SFTP |
 | `make test/unit` | Run the Blood tests |
 | `make test/integration` | Exercise the compiled client against a temporary server |
+| `make test/docker` | Test every storage provider and the workspace against Docker servers |
+| `make docker/up` | Start the local SFTP and S3 servers (requires AWS CLI v2) |
 
 Integration tests use [uv](https://docs.astral.sh/uv/) to provision Python and
 AsyncSSH. The server binds to a random loopback port, uses disposable keys and
@@ -58,12 +60,12 @@ handles directories, including an explicit error for unsupported operations.
 Run this from the repository root with Docker Desktop running.
 
 ```sh
-make docker/open
+make sftp/open
 ```
 
 This starts the container, prepares local SSH keys, builds the app and opens
 a connected window with a sample `welcome.txt`. For a server without launching the app, run
-`make docker/up`. To reconnect, click **Local Docker server** in Transfusion.
+`make sftp/up`. To reconnect, click **Local Docker server** in Transfusion.
 
 To test password authentication, disconnect and enter `127.0.0.1:2222` in
 **Server** and `dev` in **Username**. Choose **Password**, leave **SSH options**
@@ -74,45 +76,65 @@ The app in the checkout uses the host key read directly from the container
 for that exact loopback address. Personal SSH files stay unchanged. A copy
 moved to Applications cannot discover the checkout’s keys. In that case,
 use **SSH options → Known hosts → Browse** to choose the file printed by
-`make docker/up`, or run `make docker/open` from the checkout.
+`make sftp/up`, or run `make sftp/open` from the checkout.
 
-- `make docker/test` checks both sign-in methods against Docker with a test password helper.
-- `make docker/ls` lists files through the Transfusion CLI using the test key.
-- `make docker/status` and `make docker/logs` show container health and logs.
-- `make docker/down` stops both servers. The Docker volume preserves uploads and
+- `make sftp/status` and `make sftp/logs` show container health and logs.
+- `make sftp/down` stops the server. The Docker volume preserves uploads and
   the server host key across restarts.
-- If port 2222 is busy, use `make docker/up SFTP_PORT=2223` and connect to
+- `make sftp/reset` deletes the uploads and host key, then starts a fresh server.
+  `make sftp/nuke` deletes them without restarting.
+- If port 2222 is busy, use `make sftp/up SFTP_PORT=2223` and connect to
   the address printed by the command.
 
-Run `make docker/manage-test` to exercise file operations against both
-the SFTP and S3 development servers.
+The same targets exist for `rustfs`. Use `docker/` in place of the service name
+to start, stop or inspect both servers at once.
+
+To list files through the command line using the test key:
+
+```sh
+./transfusion -i .dev/sftp/id_ed25519 --known-hosts .dev/sftp/known_hosts ls sftp://dev@127.0.0.1:2222
+```
 
 ## Local S3 server
 
-Run `make docker/rustfs-open` to start RustFS, create `s3://transfusion`
+Run `make rustfs/open` to start RustFS, create `s3://transfusion`
 and open the app. To reconnect, select **Storage** and click **Local RustFS**.
 The shortcut and `--rustfs` use isolated development credentials and the
 port recorded in `.dev/rustfs/port`. No real AWS account is required.
 
 ```sh
-make docker/rustfs-up
+make rustfs/up
 ./transfusion --rustfs ls s3://transfusion
-make docker/rustfs-test
 ```
 
 The [RustFS console](http://127.0.0.1:9001/rustfs/console/) uses access key
 `transfusion` and secret key `transfusion-local`. Both ports bind to loopback.
 These credentials are for local development only. To change ports, run
-`make docker/rustfs-open RUSTFS_PORT=9100 RUSTFS_CONSOLE_PORT=9101`.
-The integration test uses a temporary prefix and a temporary AWS profile
+`make rustfs/open RUSTFS_PORT=9100 RUSTFS_CONSOLE_PORT=9101`.
+
+## Docker integration tests
+
+Run `make test/docker` with Docker Desktop running and AWS CLI v2 and rclone installed.
+It builds the app, starts both local servers and runs every Docker test. To
+repeat one test afterwards, run its command from the repository root:
+
+| Command | Covers |
+| --- | --- |
+| `sh docker/test-sftp.sh` | SSH key and password sign-in |
+| `sh docker/test-rustfs.sh` | The S3 adapter |
+| `sh docker/test-management.sh` | File operations on both servers |
+| `TF_TEST_SERVERS=1 Workspace.app/Contents/MacOS/workspace --test-workspace` | Sync, transfers, editing and recovery on both servers |
+| `sh docker/classic/test.sh` | FTP, both FTPS modes and WebDAV |
+| `sh docker/test-objects.sh` | The S3 presets, Azure Blob and Swift |
+
+These use the last build, so rebuild with `make app/bundle` after a change.
+
+The S3 test uses a temporary prefix and a temporary AWS profile
 against RustFS. It checks the GUI model, binary files, Unicode names,
 recursive copies, empty directories and symlink exclusion.
 
-## FTP and WebDAV integration tests
-
-Run `make docker/classic-test` with Docker Desktop running. The test builds
-the Blood client and an isolated Compose service with vsftpd and Apache.
-It binds loopback ports 2121, 2990, 32100–32109, 8088 and 8443, generates
+The FTP and WebDAV test starts an isolated Compose service with vsftpd and
+Apache. It binds loopback ports 2121, 2990, 32100–32109, 8088 and 8443, generates
 a temporary certificate and removes the service on exit. It covers plain
 FTP, explicit and implicit FTPS, HTTP and HTTPS, including invalid logins,
 untrusted certificates, Unicode filenames and recursive binary transfers.
@@ -123,7 +145,8 @@ and uses only the standard library.
 
 ## Object storage integration tests
 
-Install Docker Desktop, AWS CLI v2 and rclone. Run `make docker/objects-test`.
+`make test/docker` includes this test. To run it alone, start RustFS with
+`make rustfs/up` and run `sh docker/test-objects.sh`.
 The test uses the Compose RustFS bucket, starts a disposable Azurite container
 on loopback port 10000 and serves a small Swift identity and object API on
 an ephemeral loopback port. It checks each S3 preset's generated endpoint,

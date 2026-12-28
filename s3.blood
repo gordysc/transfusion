@@ -65,7 +65,7 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
     let cmd = std.sys.command(aws_program(opts))
     let endpoint = opts.endpoint_url.clone()
     if opts.rustfs {
-        if !endpoint.starts_with("http://127.0.0.1:") { fail Invalid { message: "Run make docker/rustfs-up in the project first." } }
+        if !endpoint.starts_with("http://127.0.0.1:") { fail Invalid { message: "Run make rustfs/up in the project first." } }
         // Never give local RustFS a real AWS session or read the user's profile.
         cmd.env = .Some(["PATH=/usr/bin:/bin", "AWS_CONFIG_FILE=/dev/null", "AWS_SHARED_CREDENTIALS_FILE=/dev/null",
             "AWS_ACCESS_KEY_ID=transfusion", "AWS_SECRET_ACCESS_KEY=transfusion-local", "AWS_DEFAULT_REGION=us-east-1"])
@@ -91,7 +91,7 @@ priv fn aws(opts: S3Options, move args: Vec<str>) -> str needs { std.sys.Process
             fail TransferError { message: "Access denied. Check the AWS profile, signing region and bucket permissions." }
         }
         if error.contains("Unable to locate credentials") { fail TransferError { message: "Configure AWS credentials with aws configure or choose an AWS profile." } }
-        if opts.rustfs && error.contains("Could not connect") { fail TransferError { message: "RustFS is offline. Run make docker/rustfs-up." } }
+        if opts.rustfs && error.contains("Could not connect") { fail TransferError { message: "RustFS is offline. Run make rustfs/up." } }
         fail TransferError { message: if error.is_empty() { "S3 operation failed." } else { error } }
     }
     result.stdout

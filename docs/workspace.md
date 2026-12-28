@@ -9,7 +9,7 @@ forward. The quick-transfer window keeps its original queue.
 
 - Use either pane's location menu for a Mac folder, a saved SFTP or S3
   connection, Local Docker SFTP, or Local RustFS. For local servers run
-  `make docker/up` and `make docker/rustfs-up` first.
+  `make docker/up` first.
 - You can also paste an absolute Mac path, `sftp://user@host/~/`, or
   `s3://bucket/prefix` and click **Go**. New addresses use the SSH or AWS
   defaults. Save a connection in the main window for custom profiles,
@@ -76,7 +76,7 @@ The native window lives in `macos/workspace`. It uses SwiftUI and AppKit
 for Finder file promises, editor selection and tabs. Remote storage calls
 run through the Blood executable in the same bundle.
 
-Run `make docker/workspace-test` to check both local servers, including
+Run `make test/docker` to check both local servers, including
 server-side copies, a cross-provider transfer, a partial S3 download,
 edit conflicts, synchronization and queue recovery.
 

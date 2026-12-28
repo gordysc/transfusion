@@ -177,7 +177,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
         s.error = true
         s.retry_after_refresh = false
         s.status = if s.use_s3 || !s.scheme.is_empty() { reply.error.clone() } else if reply.error.contains("Host key verification failed") {
-            if s.host == s.dev.host { "Docker host key changed. Run make docker/up to refresh it, then reconnect." }
+            if s.host == s.dev.host { "Docker host key changed. Run make sftp/up to refresh it, then reconnect." }
             else { "Untrusted server. Choose a verified known hosts file in SSH options." }
         } else if job.options.password && reply.error.contains("Permission denied (") {
             "Sign-in failed or cancelled. Check your username and password."
@@ -186,7 +186,7 @@ priv fn finish(mut s: Desktop, reply: Reply) needs { std.sys.Fs } fails { std.sy
         } else if reply.error.contains("Permission denied") {
             "Access denied. Check the permissions for this folder."
         } else if reply.error.contains("Connection refused") {
-            if s.dev.host == s.host { "Local server offline. Run make docker/up and try again." }
+            if s.dev.host == s.host { "Local server offline. Run make sftp/up and try again." }
             else { "Connection refused. Check the server and port." }
         } else if reply.error.contains("Could not resolve hostname") { "Server not found. Check the hostname or SSH alias." }
         else { reply.error.clone() }
@@ -507,10 +507,10 @@ priv fn desktop(local_server: bool, rustfs: bool) -> u8 needs { std.sys.Process,
     if local_server {
         if rustfs && model.rustfs.is_empty() {
             model.error = true
-            model.status = "Run make docker/rustfs-open from the project folder."
+            model.status = "Run make rustfs/open from the project folder."
         } else if !rustfs && model.dev.host.is_empty() {
             model.error = true
-            model.status = "Docker setup missing. Run make docker/open from the project folder."
+            model.status = "Docker setup missing. Run make sftp/open from the project folder."
         } else {
             try {
                 act(mut model, if rustfs { .RustDev } else { .Dev })?
