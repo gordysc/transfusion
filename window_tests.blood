@@ -90,6 +90,18 @@ test "compact window keeps connection and transfer history reachable" {
         let id = ui.key("window").child("frame").child("connection").child("connect")
         let .Some(go) = scene.rect_of(id) else { assert false; return }
         assert go.y + go.h < 520.0 && go.h >= 38.0
+        let connection = ui.key("window").child("frame").child("connection")
+        let row = connection.child("details").child("form").child("saved-0")
+        let .Some(edit) = scene.rect_of(row.child("edit")) else { assert false; return }
+        let .Some(remove) = scene.rect_of(row.child("remove")) else { assert false; return }
+        assert edit.x + edit.w <= remove.x && remove.x + remove.w <= 540.0
+        act(mut app, .EditServer { index: 0 })?
+        scene.invalidate()
+        let _ = scene.step_host(app, mut sh)
+        assert scene.rect_of(row).is_none()
+        assert scene.rect_of(connection.child("cancel-edit")).is_some()
+        assert scene.rect_of(id).is_some()
+        act(mut app, .Cancel)?
         scene.invalidate()
         app.remote = Pane { path: "sftp://user@files.example.com/~/photos", items: [Entry { name: "file.txt", folder: false, size: "32" }], selected: [0] }
         app.drawer = true

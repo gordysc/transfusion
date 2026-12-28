@@ -78,15 +78,7 @@ priv fn toggle_server(mut s: Desktop, item: Favorite) needs { std.sys.Fs, std.sy
             let _ = servers.remove(i) catch { std.NotFound {} => return }
             s.status = "Server removed from favorites"
             save_servers(mut s, move servers)?
-            if item.password_mode && std.os.linux() && !s.saved_unavailable && std.sys.Fs.exists("/usr/bin/secret-tool")? {
-                let cmd = std.sys.command("/usr/bin/secret-tool")
-                cmd.args = ["clear", "application", "transfusion", "server", std.json.encode(item)]
-                let result = std.sys.Process.run_status(cmd)?
-                if result.status != (std.sys.Exit.Code { code: 0 }) && !result.stderr.is_empty() {
-                    s.error = true
-                    s.status = "Server removed. Check your keyring for a remaining password."
-                }
-            }
+            clear_server_password(mut s, item)?
             return
         }
     }
@@ -110,4 +102,38 @@ priv fn use_server(mut s: Desktop, item: Favorite) {
     s.options.password = item.password_mode
     s.options.identity = item.identity.clone()
     s.options.known_hosts = item.known_hosts.clone()
+}
+
+priv fn clear_server_password(mut s: Desktop, item: Favorite) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if item.password_mode && std.os.linux() && !s.saved_unavailable && std.sys.Fs.exists("/usr/bin/secret-tool")? {
+        let cmd = std.sys.command("/usr/bin/secret-tool")
+        cmd.args = ["clear", "application", "transfusion", "server", std.json.encode(item)]
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status != (std.sys.Exit.Code { code: 0 }) && !result.stderr.is_empty() {
+            s.error = true
+            s.status = "Check your keyring for a remaining password."
+        }
+    }
+}
+
+priv fn update_server(mut s: Desktop) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(index) = s.editing_server else { return }
+    let original = s.servers[index].clone()
+    let item = favorite(s)
+    if item != original {
+        if s.servers.contains(item) {
+            s.error = true
+            s.status = "That server is already saved."
+            return
+        }
+        let servers = s.servers.clone()
+        servers[index] = move item
+        save_servers(mut s, move servers)?
+        if s.error { return }
+    }
+    s.editing_server = .None
+    s.settings = false
+    s.choosing_provider = false
+    s.status = "Server updated"
+    if original != s.servers[index] { clear_server_password(mut s, original)? }
 }

@@ -10,7 +10,7 @@ priv enum Event {
     Tab, Activity, ClearActivity, Retry, EndDrag,
     Dragging { remote: bool, index: u64, over: bool },
     Drop { remote: bool, index: u64 }, Press { remote: bool, index: u64 },
-    ServerName { value: str }, Save, Forget { index: u64 }, Reconnect { index: u64 },
+    ServerName { value: str }, Save, EditServer { index: u64 }, UpdateServer, Forget { index: u64 }, Reconnect { index: u64 },
     Sort { remote: bool, size: bool }, Back { remote: bool },
     EditPath { remote: bool }, PathInput { value: str }, Go,
     NewLocal,
@@ -54,6 +54,7 @@ priv struct Desktop {
     retry_after_refresh: bool = false,
     server_name: str = "",
     servers: Vec<Favorite> = [],
+    editing_server: Option<u64> = .None,
     saved_unavailable: bool = false,
     editing_path: bool = false,
     path_remote: bool = false,
@@ -340,12 +341,20 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
             let item = favorite(s)
             toggle_server(mut s, item)?
         },
+        .EditServer { index } => {
+            if index >= s.servers.len() { return }
+            let item = s.servers[index].clone()
+            use_server(mut s, item)
+            s.editing_server = .Some(index)
+        },
         .Forget { index } => {
             if index >= s.servers.len() { return }
             let item = s.servers[index].clone()
             toggle_server(mut s, item)?
         },
-        .Dev | .RustDev | .Connect | .Reconnect { .. } => {
+        .Dev | .RustDev | .Connect | .Reconnect { .. } | .UpdateServer => {
+            let updating = event is .UpdateServer
+            if updating != s.editing_server.is_some() { return }
             if event is .Reconnect { index } {
                 if index >= s.servers.len() { return }
                 let server = s.servers[index].clone()
@@ -374,6 +383,21 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
                     s.status = "Enter a bucket or container and optional folder without credentials."
                     return
                 }
+                if updating {
+                    if !cloud {
+                        let opts = resolve_s3(s.aws_options) catch {
+                            Invalid { message } => { s.error = true; s.status = message.clone(); return },
+                        }
+                        let url = opts.endpoint_url
+                        if !url.is_empty() && ((!url.starts_with("https://") && !local_endpoint(opts)) || url.contains("@") || url.contains("?") || url.contains("#")) {
+                            s.error = true
+                            s.status = "Use an HTTPS endpoint without credentials."
+                            return
+                        }
+                    }
+                    update_server(mut s)?
+                    return
+                }
                 let end = remote_start(path)
                 if end == path.len() { path = "$path/" }
                 else if path.ends_with("/") && end + 1 < path.len() { path = path[0..path.len() - 1].clone() }
@@ -400,11 +424,12 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
                     s.status = "Check the server, port and path. Enter the username separately."
                     return
                 }
-                if server.user != user || user.contains("/") || (!user.is_empty() && s.options.askpass.is_empty()) {
+                if server.user != user || user.contains("/") || (!updating && !user.is_empty() && s.options.askpass.is_empty()) {
                     s.error = true
                     s.status = "Use the username field and ensure the password helper is installed."
                     return
                 }
+                if updating { update_server(mut s)?; return }
                 let authority = address[0..address.find("/") ?? address.len()].clone()
                 let path = "$prefix$login$authority${server.path}"
                 s.status = "Connecting…"
@@ -434,6 +459,13 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
                     }
                     url = "sftp://$user@${url[7..url.len()]}"
                 }
+            }
+            if updating {
+                let _ = endpoint(url[7..url.len()]) catch {
+                    Invalid { message } => { s.error = true; s.status = message.clone(); return },
+                }
+                update_server(mut s)?
+                return
             }
             if s.options.password {
                 // A failed shutdown must never send a new login to the old host.
@@ -505,6 +537,15 @@ priv fn act(mut s: Desktop, event: Event) needs { std.sys.Fs, std.sys.Process } 
         },
         .Confirm => { s.pending = s.confirm.clone(); s.confirm = .None },
         .Cancel => {
+            if idle(s) && s.editing_server is .Some(index) {
+                let item = s.servers[index].clone()
+                use_server(mut s, item)
+                s.editing_server = .None
+                s.settings = false
+                s.choosing_provider = false
+                s.status = "Ready"
+                return
+            }
             if editing_permissions(s) { s.permissions = Permissions {}; s.error = false }
             s.editing_file = .None
             s.confirm = .None

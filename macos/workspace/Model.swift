@@ -11,10 +11,12 @@ struct Saved: Codable, Equatable {
     let s3: Bool?
     let provider, account, project: String?
     let profile, aws_region, endpoint_url: String?
+    var kind: String {
+        let key = (s3 == true ? provider : scheme) ?? ""
+        return key.isEmpty ? (s3 == true ? "s3" : "sftp") : key
+    }
     var label: String {
         if let name, !name.isEmpty { return name }
-        let key = (s3 == true ? provider : scheme) ?? ""
-        let kind = key.isEmpty ? (s3 == true ? "s3" : "sftp") : key
         return [kind, host, username, profile ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 

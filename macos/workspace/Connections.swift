@@ -57,29 +57,42 @@ private struct ProviderPicker: View {
     }
 }
 
-struct ConnectionForm: View {
-    @ObservedObject var desk: Desk
-    let pane: PaneModel
-    var close: (() -> Void)? = nil
-    @State private var kind = "sftp"
-    @State private var name = ""
-    @State private var host = ""
-    @State private var user = ""
-    @State private var password = false
-    @State private var identity = ""
-    @State private var known = ""
-    @State private var profile = ""
-    @State private var region = ""
-    @State private var endpoint = ""
-    @State private var account = ""
-    @State private var project = ""
-    @State private var error = ""
-    private var drive: Bool { ["dropbox", "gdrive", "onedrive", "business", "box"].contains(kind) }
-    private var classic: Bool { classicSchemes.contains(kind) }
-    private var storage: Bool { !classic && kind != "sftp" }
-    private var custom: Bool { ["s3", "minio", "rustfs"].contains(kind) }
-    private var openStack: Bool { ["swift", "rackspace"].contains(kind) }
-    private var server: Saved {
+struct ConnectionDraft {
+    var kind = "sftp"
+    var name = ""
+    var host = ""
+    var user = ""
+    var password = false
+    var identity = ""
+    var known = ""
+    var profile = ""
+    var region = ""
+    var endpoint = ""
+    var account = ""
+    var project = ""
+
+    init(_ item: Saved? = nil) {
+        guard let item else { return }
+        kind = item.kind
+        name = item.name ?? ""
+        host = item.host
+        user = item.username
+        password = item.password_mode
+        identity = item.identity
+        known = item.known_hosts
+        profile = item.profile ?? ""
+        region = item.aws_region ?? ""
+        endpoint = item.endpoint_url ?? ""
+        account = item.account ?? ""
+        project = item.project ?? ""
+    }
+
+    var drive: Bool { ["dropbox", "gdrive", "onedrive", "business", "box"].contains(kind) }
+    var classic: Bool { classicSchemes.contains(kind) }
+    var storage: Bool { !classic && kind != "sftp" }
+    var custom: Bool { ["s3", "minio", "rustfs"].contains(kind) }
+    var openStack: Bool { ["swift", "rackspace"].contains(kind) }
+    var server: Saved {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return Saved(name: title.isEmpty ? nil : title, scheme: classic ? kind : "", host: host.trimmingCharacters(in: .whitespaces),
               username: storage ? "" : user, identity: kind == "sftp" && !password ? identity : "",
@@ -89,16 +102,44 @@ struct ConnectionForm: View {
               aws_region: storage && !drive ? region : "", endpoint_url: custom ? endpoint : "")
     }
 
+    func updating(_ original: Saved, in servers: [Saved]) throws -> [Saved] {
+        guard let index = servers.firstIndex(of: original) else { throw Problem("Saved server changed.") }
+        let item = server
+        guard !servers.indices.contains(where: { $0 != index && servers[$0] == item })
+        else { throw Problem("That server is already saved.") }
+        var updated = servers
+        updated[index] = item
+        return updated
+    }
+}
+
+struct ConnectionForm: View {
+    @ObservedObject var desk: Desk
+    let pane: PaneModel
+    let close: (() -> Void)?
+    let original: Saved?
+    @State private var draft: ConnectionDraft
+    @State private var error = ""
+
+    init(desk: Desk, pane: PaneModel, original: Saved? = nil, close: (() -> Void)? = nil) {
+        self.desk = desk
+        self.pane = pane
+        self.original = original
+        self.close = close
+        _draft = State(initialValue: ConnectionDraft(original))
+    }
+
     func submit(_ action: String) {
         do {
-            let item = server
-            guard !item.host.contains("://"), !item.host.contains("@"),
+            let item = draft.server
+            guard !item.host.isEmpty, !item.host.contains("://"), !item.host.contains("@"),
                   !item.username.contains("/"), !item.username.contains(":"),
                   !(item.endpoint_url ?? "").contains(where: { "@?#".contains($0) })
             else { throw Problem("Enter a host or location without a scheme or credentials.") }
             let place = try item.place(saved: desk.servers.contains(item))
             if action == "Save" {
-                if !desk.servers.contains(item) { try desk.save(desk.servers + [item]) }
+                if let original { try desk.save(draft.updating(original, in: desk.servers)) }
+                else if !desk.servers.contains(item) { try desk.save(desk.servers + [item]) }
             } else if action == "Connect" {
                 pane.load(place)
             } else {
@@ -113,45 +154,53 @@ struct ConnectionForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("New connection").font(.title2.bold())
-            ProviderPicker(kind: $kind)
-                .onChange(of: kind) { error = ""; host = ""; name = "" }
+            Text(original == nil ? "New connection" : "Edit saved server").font(.title2.bold())
+            ProviderPicker(kind: $draft.kind)
+                .onChange(of: draft.kind) { error = ""; draft.host = ""; if original == nil { draft.name = "" } }
             Form {
-                TextField(drive ? "Account label" : storage ? "Bucket or container" : "Host", text: $host,
-                          prompt: Text(drive ? "work" : storage ? "photos/folder" : "server:port/folder"))
-                if !storage {
-                    TextField("Username", text: $user)
-                    if classic {
-                        if kind == "http" || kind == "ftp" {
+                TextField(draft.drive ? "Account label" : draft.storage ? "Bucket or container" : "Host", text: $draft.host,
+                          prompt: Text(draft.drive ? "work" : draft.storage ? "photos/folder" : "server:port/folder"))
+                if !draft.storage {
+                    TextField("Username", text: $draft.user)
+                    if draft.classic {
+                        if draft.kind == "http" || draft.kind == "ftp" {
                             Text("Credentials and files travel unencrypted.").foregroundStyle(red)
                         }
                         Text("Leave the username blank for anonymous access.").foregroundStyle(.secondary)
                     } else {
-                        Toggle("Ask for password", isOn: $password)
-                        if !password { file("SSH key", $identity) }
-                        file("Known hosts", $known)
+                        Toggle("Ask for password", isOn: $draft.password)
+                        if !draft.password { file("SSH key", $draft.identity) }
+                        file("Known hosts", $draft.known)
                     }
-                } else if !drive {
-                    TextField("Profile", text: $profile)
-                    TextField("Region", text: $region)
-                    if custom { TextField("Endpoint URL", text: $endpoint) }
-                    if kind == "r2" { TextField("Account ID", text: $account) }
-                    if openStack { TextField("Project", text: $project) }
+                } else if !draft.drive {
+                    TextField("Profile", text: $draft.profile)
+                    TextField("Region", text: $draft.region)
+                    if draft.custom { TextField("Endpoint URL", text: $draft.endpoint) }
+                    if draft.kind == "r2" { TextField("Account ID", text: $draft.account) }
+                    if draft.openStack { TextField("Project", text: $draft.project) }
                 }
-                TextField("Server name", text: $name, prompt: Text("Optional"))
+                TextField("Server name", text: $draft.name, prompt: Text("Optional"))
+            }
+            if let original, let account = try? original.place().passwordAccount,
+               account != (try? draft.server.place().passwordAccount) {
+                Text("Saving these changes clears the remembered password.").foregroundStyle(.secondary)
             }
             if !error.isEmpty { Text(error).foregroundStyle(red) }
             HStack {
                 if let close { Button("Cancel", role: .cancel, action: close) }
                 Spacer()
                 Group {
-                    if drive {
-                        Button("Sign out") { submit("Sign out") }
-                        Button("Sign in") { submit("Sign in") }
+                    if original != nil {
+                        Button("Save changes") { submit("Save") }.keyboardShortcut(.defaultAction)
+                    } else {
+                        if draft.drive {
+                            Button("Sign out") { submit("Sign out") }
+                            Button("Sign in") { submit("Sign in") }
+                        }
+                        Button("Save server") { submit("Save") }
+                        Button("Connect") { submit("Connect") }.keyboardShortcut(.defaultAction)
                     }
-                    Button("Save server") { submit("Save") }
-                    Button("Connect") { submit("Connect") }.keyboardShortcut(.defaultAction)
-                }.disabled(host.isEmpty || !desk.busy.isEmpty)
+                }.disabled(draft.host.isEmpty || !desk.busy.isEmpty)
             }
         }.padding(24).frame(width: 500)
     }
@@ -171,6 +220,11 @@ struct ConnectionForm: View {
 struct ConnectionStart: View {
     @ObservedObject var desk: Desk
     @ObservedObject var pane: PaneModel
+    private struct EditServer: Identifiable {
+        let id = UUID()
+        let server: Saved
+    }
+    @State private var editing: EditServer?
 
     var body: some View {
         ScrollView {
@@ -179,13 +233,19 @@ struct ConnectionStart: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Saved servers").font(.headline)
                         ForEach(Array(desk.servers.enumerated()), id: \.offset) { index, server in
-                            Button {
-                                do { try pane.load(server.place()) }
-                                catch { pane.error = error.localizedDescription }
-                            } label: {
-                                Label(server.label, systemImage: "server.rack")
-                                    .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                            }.hand().contextMenu {
+                            HStack {
+                                Button {
+                                    do { try pane.load(server.place()) }
+                                    catch { pane.error = error.localizedDescription }
+                                } label: {
+                                    Label(server.label, systemImage: "server.rack")
+                                        .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                }.hand()
+                                Button { editing = EditServer(server: server) } label: {
+                                    Image(systemName: "pencil")
+                                }.help("Edit saved server").accessibilityLabel("Edit " + server.label)
+                            }.contextMenu {
+                                Button("Edit saved server…") { editing = EditServer(server: server) }
                                 Button("Remove saved server", role: .destructive) {
                                     var next = desk.servers
                                     next.remove(at: index)
@@ -219,5 +279,8 @@ struct ConnectionStart: View {
             }.disabled(pane.loading || !desk.busy.isEmpty)
                 .padding(.vertical, 48).frame(maxWidth: .infinity)
         }.background(Color.black)
+        .sheet(item: $editing) { edit in
+            ConnectionForm(desk: desk, pane: pane, original: edit.server) { editing = nil }
+        }
     }
 }
